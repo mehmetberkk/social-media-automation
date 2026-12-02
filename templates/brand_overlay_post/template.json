@@ -1,0 +1,80 @@
+{
+  "code": "brand_overlay_post",
+  "name": "Hazır Tasarım Şube Giydirme (Post)",
+  "version": "1.0.0",
+  "description": "Logosuz ana tasarım görselinin üzerine şube logosu, opsiyonel telefon kutuları ve başvuru adresini basan 1080x1350 post şablonu.",
+  "media_type": "post_image",
+  "renderer_composition_id": "BrandOverlayPost",
+  "width": 1080,
+  "height": 1350,
+  "fps": 30,
+  "duration_frames": 1,
+  "shared_fields": [
+    {
+      "name": "base_image_path",
+      "label": "Ana Tasarım Görseli",
+      "type": "asset_path",
+      "required": true,
+      "placeholder": "data/assets/base_poster.jpg"
+    },
+    {
+      "name": "background_tone",
+      "label": "Zemin Tonu",
+      "type": "select",
+      "options": ["dark", "light"],
+      "required": true,
+      "default": "dark"
+    },
+    {
+      "name": "show_phones",
+      "label": "Telefon Kutularını Göster",
+      "type": "bool",
+      "required": false,
+      "default": true
+    },
+    {
+      "name": "show_url",
+      "label": "Başvuru Web Adresini Göster",
+      "type": "bool",
+      "required": false,
+      "default": true
+    },
+    {
+      "name": "logo_position",
+      "label": "Logo Konumu",
+      "type": "select",
+      "options": ["bottom_center", "bottom_left", "bottom_right"],
+      "required": false,
+      "default": "bottom_center"
+    }
+  ],
+  "text_fields": [
+    {
+      "name": "caption_hook",
+      "label": "Açıklama Kanca Cümlesi",
+      "type": "textarea",
+      "max_chars": 120,
+      "required": true,
+      "placeholder": "Yeni dönem kayıt fırsatları için şubemizle hemen iletişime geçin."
+    }
+  ],
+  "branch_bindings": [
+    "logo_path",
+    "logo_dark_path",
+    "display_name",
+    "brand_tagline",
+    "phone_primary",
+    "phone_secondary",
+    "application_url",
+    "address"
+  ],
+  "caption_rules": {
+    "include_contact_block": true,
+    "include_address": true,
+    "include_brand_tagline": true,
+    "max_hashtags": 6
+  },
+  "reference_screenshots": [],
+  "overflow_validated": false,
+  "is_active": false
+}

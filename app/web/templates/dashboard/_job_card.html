@@ -1,0 +1,103 @@
+{% set job = item.job %}
+<article
+  id="dashboard-card-{{ job.id }}"
+  class="studio-card {% if job.status.value == 'REVIZE_GEREKLI' %}revise-highlight{% elif job.status.value == 'HATA' %}error-highlight{% endif %}"
+>
+  <div class="card-top">
+    <div>
+      <strong>{{ item.branch_display_name }}</strong>
+      <div class="muted-meta">@{{ item.branch_handle }} &middot; {{ item.target_date }}</div>
+      <div class="muted-meta">{{ item.concept_name }}</div>
+    </div>
+    <div class="card-badges">
+      <span class="badge badge-format">{{ item.media_type | media_type_badge }}</span>
+      <span class="badge {{ job.status | status_css_class }}">{{ job.status | status_label }}</span>
+    </div>
+  </div>
+
+  {% if job.status.value in ['RENDER_EDILDI', 'ONAYLANDI', 'PAYLASILDI'] and job.output_media_path %}
+  <div class="media-preview">
+    {% if (job.output_media_path | is_video_path) or item.media_type.value in ['REELS', 'VIDEO_STORY'] %}
+    <video controls preload="metadata" src="/jobs/{{ job.id }}/media?v={{ job.revision }}"></video>
+    {% else %}
+    <img src="/jobs/{{ job.id }}/media?v={{ job.revision }}" alt="{{ item.branch_display_name }} — {{ item.concept_name }}" />
+    {% endif %}
+  </div>
+  {% elif job.status.value == 'HATA' %}
+  <div class="alert alert-error" style="margin: 0;">
+    <strong>Render / Üretim Hatası:</strong>
+    <div>{{ job.error_log or job.error_message or 'Bilinmeyen hata.' }}</div>
+    <form
+      method="post"
+      action="/jobs/{{ job.id }}/retry-render"
+      hx-post="/jobs/{{ job.id }}/retry-render"
+      hx-target="#dashboard-card-{{ job.id }}"
+      hx-swap="outerHTML"
+      style="margin-top: 0.6rem; margin-bottom: 0;"
+    >
+      <button type="submit" style="width: auto; padding: 0.35rem 0.7rem; font-size: 0.82rem;">Tekrar Render Et</button>
+    </form>
+  </div>
+  {% else %}
+  <div class="media-preview">
+    <div class="media-placeholder">
+      {% if job.status.value == 'RENDER_KUYRUKTA' %}
+        Render kuyruğunda işleniyor...
+      {% elif job.status.value == 'METIN_HAZIR' %}
+        Metin hazır — render onayı bekleniyor (<a href="/batches/{{ job.batch_id }}">Partiye git</a>)
+      {% else %}
+        Önizleme henüz hazır değil ({{ job.status | status_label }}).
+      {% endif %}
+    </div>
+  </div>
+  {% endif %}
+
+  <div>
+    <small class="muted-meta"><strong>Instagram Açıklaması (Caption):</strong></small>
+    <pre id="caption-text-{{ job.id }}" class="caption-box">{{ job.caption or 'Henüz açıklama üretilmedi.' }}</pre>
+  </div>
+
+  {% if job.published_at %}
+  <div class="muted-meta">
+    <strong>Paylaşım Zamanı:</strong> {{ job.published_at | format_dt }}
+  </div>
+  {% endif %}
+
+  <div class="card-actions">
+    <button
+      type="button"
+      class="outline"
+      onclick="copyCaption(this, 'caption-text-{{ job.id }}')"
+    >
+      Caption Kopyala
+    </button>
+
+    <button
+      type="button"
+      class="outline secondary"
+      hx-post="/jobs/{{ job.id }}/open-folder"
+      hx-target="#folder-feedback-{{ job.id }}"
+      hx-swap="innerHTML"
+    >
+      Klasörde Göster
+    </button>
+
+    {% if job.status.value != 'RENDER_KUYRUKTA' %}
+    <form method="post" action="/jobs/{{ job.id }}/revise">
+      <button type="submit" class="outline secondary">Revize İste</button>
+    </form>
+    {% endif %}
+
+    {% if job.status.value in ['RENDER_EDILDI', 'ONAYLANDI'] %}
+    <button
+      type="button"
+      hx-post="/jobs/{{ job.id }}/mark-published"
+      hx-target="#dashboard-card-{{ job.id }}"
+      hx-swap="outerHTML"
+    >
+      Paylaşıldı İşaretle
+    </button>
+    {% endif %}
+  </div>
+  <div id="folder-feedback-{{ job.id }}"></div>
+</article>

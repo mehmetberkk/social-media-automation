@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Şubeler — Yerel İçerik Stüdyosu{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Şube ve Marka Yönetimi</h1>
+    <p class="page-subtitle">Şube logoları, kurumsal renkler, telefonlar ve yerel hashtag profilleri buradan yönetilir.</p>
+  </div>
+  <div>
+    <a href="/branches/new" role="button">+ Yeni Şube Ekle</a>
+  </div>
+</div>
+
+{% if items %}
+<div class="table-scroll">
+  <table>
+    <thead>
+      <tr>
+        <th>Logo</th>
+        <th>Şube / @Hesap</th>
+        <th>İl / İlçe &amp; İletişim</th>
+        <th>Renkler</th>
+        <th>Durum</th>
+        <th>İşlemler</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in items %}
+        {% set branch = item.branch %}
+        {% set validation = item.validation %}
+        {% include "branches/_branch_row.html" %}
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<article>
+  <p>Henüz kayıtlı şube bulunmuyor. İlk şubeyi ekleyerek başlayın.</p>
+  <a href="/branches/new" role="button">+ Yeni Şube Ekle</a>
+</article>
+{% endif %}
+{% endblock %}

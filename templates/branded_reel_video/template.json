@@ -1,0 +1,76 @@
+{
+  "code": "branded_reel_video",
+  "name": "Markalı 3 Sahneli Reels Videosu",
+  "version": "1.0.0",
+  "description": "Giriş klipleri + bant metni, tema fotoğrafı + alıntı ve şube logosu/slogan kapanışından oluşan 18 saniyelik 1080x1920 Reels şablonu.",
+  "media_type": "reels",
+  "renderer_composition_id": "BrandedReelVideo",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "duration_frames": 540,
+  "shared_fields": [
+    {
+      "name": "intro_media_paths",
+      "label": "Giriş Medya Dosyaları",
+      "type": "asset_list",
+      "required": false,
+      "placeholder": "data/assets/reel_intro_1.mp4"
+    },
+    {
+      "name": "mid_image_path",
+      "label": "Orta Sahne Tema Görseli",
+      "type": "asset_path",
+      "required": false,
+      "placeholder": "data/assets/reel_mid.jpg"
+    },
+    {
+      "name": "audio_path",
+      "label": "Arka Plan Müziği (Opsiyonel)",
+      "type": "asset_path",
+      "required": false,
+      "placeholder": "data/assets/music.mp3"
+    }
+  ],
+  "text_fields": [
+    {
+      "name": "intro_banner_text",
+      "label": "Giriş Bant Metni",
+      "type": "text",
+      "max_chars": 60,
+      "required": true,
+      "placeholder": "Hayallerine giden yolda seninleyiz!"
+    },
+    {
+      "name": "mid_quote_text",
+      "label": "Orta Sahne Alıntı / Mesaj",
+      "type": "textarea",
+      "max_chars": 120,
+      "required": true,
+      "placeholder": "Bugün attığın her adım yarının büyük başarısını kurar."
+    },
+    {
+      "name": "mid_quote_author",
+      "label": "Alıntı Sahibi",
+      "type": "text",
+      "max_chars": 45,
+      "required": false,
+      "placeholder": "Eğitim Kadromuz"
+    }
+  ],
+  "branch_bindings": [
+    "logo_path",
+    "display_name",
+    "primary_color",
+    "brand_tagline"
+  ],
+  "caption_rules": {
+    "include_contact_block": false,
+    "include_address": false,
+    "include_brand_tagline": true,
+    "max_hashtags": 5
+  },
+  "reference_screenshots": [],
+  "overflow_validated": false,
+  "is_active": false
+}

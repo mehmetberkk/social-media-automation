@@ -1,0 +1,259 @@
+"""Yayın adaptörü sınırı (PublisherAdapter) ve Faz 1 yerel teslim adaptörü (LocalPanelPublisher)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from abc import ABC, abstractmethod
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from app.config import EXPORTS_DIR
+from app.db.models import (
+    BranchAccount,
+    ConceptTemplateRecord,
+    ContentJob,
+    JobStatus,
+)
+
+
+class PublisherError(Exception):
+    """Teslim veya yayın işaretleme sırasında oluşan hata."""
+
+
+class PublishResult(BaseModel):
+    """Teslim adaptörünün döndürdüğü yerel/harici çıktı özeti."""
+
+    job_id: int
+    adapter_name: str
+    output_dir: Path
+    caption_path: Path
+    metadata_path: Path
+    media_path: Path | None = None
+    delivered_at: datetime
+
+
+class PublisherAdapter(ABC):
+    """Çekirdek üretim motorunu teslim/yayın hedefinden izole eden soyut arayüz."""
+
+    @property
+    @abstractmethod
+    def adapter_name(self) -> str:
+        """Adaptörün kısa teknik adını döndürür."""
+
+    @abstractmethod
+    def deliver(
+        self,
+        job: ContentJob,
+        branch: BranchAccount,
+        template: ConceptTemplateRecord,
+        *,
+        target_date: str | date | None = None,
+        conn: sqlite3.Connection | None = None,
+        now: datetime | None = None,
+    ) -> PublishResult:
+        """Hazır içerik işini hedef ortama teslim eder."""
+
+    @abstractmethod
+    def mark_published(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        *,
+        note: str | None = None,
+        now: datetime | None = None,
+    ) -> ContentJob:
+        """Onaylı işi PAYLASILDI durumuna geçirir ve paylaşım zamanını kaydeder."""
+
+
+class LocalPanelPublisher(PublisherAdapter):
+    """Faz 1: Çıktıları exports/YYYY-AA-GG/<sube_slug>/ altına yazan yerel adaptör."""
+
+    def __init__(
+        self,
+        exports_dir: Path | None = None,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        self.exports_dir: Path = exports_dir if exports_dir is not None else EXPORTS_DIR
+        self._conn = conn
+
+    @property
+    def adapter_name(self) -> str:
+        return "local_panel"
+
+    def _resolve_target_date(
+        self,
+        job: ContentJob,
+        *,
+        target_date: str | date | None,
+        conn: sqlite3.Connection | None,
+        fallback_now: datetime,
+    ) -> str:
+        if isinstance(target_date, date):
+            return target_date.isoformat()
+        if isinstance(target_date, str) and target_date.strip():
+            return target_date.strip()
+        if conn is not None:
+            row = conn.execute(
+                "SELECT target_date FROM campaign_batches WHERE id = ?",
+                (job.batch_id,),
+            ).fetchone()
+            if row is not None and row["target_date"]:
+                return str(row["target_date"])
+        if job.created_at is not None:
+            return job.created_at.date().isoformat()
+        return fallback_now.date().isoformat()
+
+    def deliver(
+        self,
+        job: ContentJob,
+        branch: BranchAccount,
+        template: ConceptTemplateRecord,
+        *,
+        target_date: str | date | None = None,
+        conn: sqlite3.Connection | None = None,
+        now: datetime | None = None,
+    ) -> PublishResult:
+        if job.id is None:
+            raise PublisherError("Veritabanı kimliği (id) olmayan iş teslim edilemez.")
+
+        timestamp = now or datetime.now(timezone.utc)
+        active_conn = conn if conn is not None else self._conn
+        date_folder = self._resolve_target_date(
+            job,
+            target_date=target_date,
+            conn=active_conn,
+            fallback_now=timestamp,
+        )
+
+        output_dir = self.exports_dir / date_folder / branch.slug
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        caption_path = output_dir / "caption.txt"
+        metadata_path = output_dir / "metadata.json"
+        media_path = Path(job.output_media_path) if job.output_media_path else None
+
+        caption_path.write_text(job.caption, encoding="utf-8")
+
+        metadata: dict[str, Any] = {
+            "job_id": job.id,
+            "batch_id": job.batch_id,
+            "branch_id": branch.id,
+            "branch_slug": branch.slug,
+            "branch_display_name": branch.display_name,
+            "branch_handle": branch.handle,
+            "concept_code": template.code,
+            "concept_name": template.name,
+            "concept_version": template.version,
+            "media_type": template.media_type.value,
+            "target_date": date_folder,
+            "status": job.status.value,
+            "revision": job.revision,
+            "adapter": self.adapter_name,
+            "output_dir": str(output_dir),
+            "files": {
+                "caption": str(caption_path),
+                "metadata": str(metadata_path),
+                "media": str(media_path) if media_path is not None else None,
+            },
+            "delivered_at": timestamp.isoformat(),
+            "published_at": job.published_at.isoformat() if job.published_at else None,
+            "external_post_id": None,
+        }
+        metadata_path.write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        if active_conn is not None:
+            with active_conn:
+                active_conn.execute(
+                    """
+                    UPDATE content_jobs
+                    SET output_dir = ?,
+                        output_caption_path = ?,
+                        output_metadata_path = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(output_dir),
+                        str(caption_path),
+                        str(metadata_path),
+                        timestamp.isoformat(),
+                        job.id,
+                    ),
+                )
+
+        return PublishResult(
+            job_id=job.id,
+            adapter_name=self.adapter_name,
+            output_dir=output_dir,
+            caption_path=caption_path,
+            metadata_path=metadata_path,
+            media_path=media_path,
+            delivered_at=timestamp,
+        )
+
+    def mark_published(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        *,
+        note: str | None = None,
+        now: datetime | None = None,
+    ) -> ContentJob:
+        row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise PublisherError(f"İçerik işi bulunamadı (id={job_id}).")
+
+        job = ContentJob.from_row(row)
+        timestamp = now or datetime.now(timezone.utc)
+        updated = job.transition_to(
+            JobStatus.PAYLASILDI,
+            by_operator=True,
+            note=note or "Yerel panel üzerinden paylaşıldı olarak işaretlendi.",
+            now=timestamp,
+        ).model_copy(update={"published_at": timestamp})
+
+        history_payload = [
+            entry.model_dump(mode="json") for entry in updated.status_history
+        ]
+        with conn:
+            conn.execute(
+                """
+                UPDATE content_jobs
+                SET status = ?,
+                    published_at = ?,
+                    status_history = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    updated.status.value,
+                    timestamp.isoformat(),
+                    json.dumps(history_payload, ensure_ascii=False),
+                    timestamp.isoformat(),
+                    job_id,
+                ),
+            )
+
+        if updated.output_metadata_path:
+            meta_file = Path(updated.output_metadata_path)
+            if meta_file.is_file():
+                meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
+                meta_data["status"] = updated.status.value
+                meta_data["published_at"] = timestamp.isoformat()
+                meta_file.write_text(
+                    json.dumps(meta_data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+
+        return updated

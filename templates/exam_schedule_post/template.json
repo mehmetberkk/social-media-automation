@@ -1,0 +1,62 @@
+{
+  "code": "exam_schedule_post",
+  "name": "Sınav / Deneme Takvimi Tablosu (Post)",
+  "version": "1.0.0",
+  "description": "ÖSYM veya kurum deneme takvimlerini gruplu tarih satırlarıyla sunan 1080x1350 dikey post şablonu.",
+  "media_type": "post_image",
+  "renderer_composition_id": "ExamSchedulePost",
+  "width": 1080,
+  "height": 1350,
+  "fps": 30,
+  "duration_frames": 1,
+  "shared_fields": [
+    {
+      "name": "background_asset_path",
+      "label": "Arka Plan Görseli (Opsiyonel)",
+      "type": "asset_path",
+      "required": false,
+      "placeholder": "data/assets/schedule_bg.jpg"
+    },
+    {
+      "name": "sections_json",
+      "label": "Takvim Grupları ve Satırları (JSON)",
+      "type": "json",
+      "required": true,
+      "placeholder": "[{\"title\":\"YKS 2026\",\"rows\":[{\"label\":\"TYT\",\"date\":\"20 Haziran\"}]}]"
+    }
+  ],
+  "text_fields": [
+    {
+      "name": "headline",
+      "label": "Ana Başlık",
+      "type": "text",
+      "max_chars": 45,
+      "required": true,
+      "placeholder": "2026 Sınav Takvimi"
+    },
+    {
+      "name": "footer_tagline",
+      "label": "Alt Bilgi Notu",
+      "type": "text",
+      "max_chars": 60,
+      "required": false,
+      "placeholder": "Detaylı bilgi için şubemize bekliyoruz."
+    }
+  ],
+  "branch_bindings": [
+    "logo_path",
+    "display_name",
+    "brand_tagline",
+    "primary_color",
+    "secondary_color"
+  ],
+  "caption_rules": {
+    "include_contact_block": false,
+    "include_address": false,
+    "include_brand_tagline": true,
+    "max_hashtags": 5
+  },
+  "reference_screenshots": [],
+  "overflow_validated": false,
+  "is_active": false
+}

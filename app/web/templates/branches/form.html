@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% block title %}
+  {% if mode == 'edit' %}Şubeyi Düzenle{% else %}Yeni Şube Ekle{% endif %} — Yerel İçerik Stüdyosu
+{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>{% if mode == 'edit' %}Şubeyi Düzenle: {{ branch.display_name }}{% else %}Yeni Şube Ekle{% endif %}</h1>
+    <p class="page-subtitle">Sabit marka varlıkları SQLite veritabanında tutulur; LLM bu alanları değiştiremez.</p>
+  </div>
+  <div>
+    <a href="/branches" role="button" class="outline secondary">Listeye Dön</a>
+  </div>
+</div>
+
+{% if error_message %}
+<div class="alert alert-error" role="alert">{{ error_message }}</div>
+{% endif %}
+
+<article>
+  <form
+    method="post"
+    action="{% if mode == 'edit' %}/branches/{{ branch.id }}{% else %}/branches{% endif %}"
+    enctype="multipart/form-data"
+  >
+    <input type="hidden" name="is_active_present" value="1" />
+
+    <div class="grid">
+      <label>
+        Şube Görünen Adı *
+        <input type="text" name="display_name" required maxlength="120" value="{{ values.display_name }}" placeholder="Örn: Kadıköy Final VIP" />
+      </label>
+      <label>
+        Instagram Kullanıcı Adı (@handle) *
+        <input type="text" name="ig_handle" required maxlength="31" value="{{ values.ig_handle }}" placeholder="kadikoy_final_vip" />
+      </label>
+    </div>
+
+    <div class="grid">
+      <label>
+        İl / İlçe *
+        <input type="text" name="city_district" required value="{{ values.city_district }}" placeholder="İstanbul / Kadıköy" />
+      </label>
+      <label>
+        Kısa Ad (slug — boş bırakılırsa otomatik üretilir)
+        <input type="text" name="slug" maxlength="64" value="{{ values.slug }}" placeholder="kadikoy-final-vip" />
+      </label>
+    </div>
+
+    <div class="grid">
+      <label>
+        Birincil Renk (#RRGGBB) *
+        <input type="color" name="primary_color" required value="{{ values.primary_color }}" />
+      </label>
+      <label>
+        İkincil Renk (#RRGGBB) *
+        <input type="color" name="secondary_color" required value="{{ values.secondary_color }}" />
+      </label>
+    </div>
+
+    <div class="grid">
+      <label>
+        Birincil Telefon
+        <input type="text" name="phone_primary" value="{{ values.phone_primary }}" placeholder="0216 555 11 22" />
+      </label>
+      <label>
+        İkincil Telefon
+        <input type="text" name="phone_secondary" value="{{ values.phone_secondary }}" placeholder="0532 555 11 22" />
+      </label>
+    </div>
+
+    <div class="grid">
+      <label>
+        Başvuru / Web Adresi
+        <input type="text" name="application_url" value="{{ values.application_url }}" placeholder="https://basvuru.kurum.edu.tr/kadikoy" />
+      </label>
+      <label>
+        Kurumsal Slogan (Tagline)
+        <input type="text" name="brand_tagline" value="{{ values.brand_tagline }}" placeholder="47 yıllık tecrübeyle başarıya..." />
+      </label>
+    </div>
+
+    <label>
+      Şube Adresi
+      <input type="text" name="address" value="{{ values.address }}" placeholder="Söğütlüçeşme Cad. No:12 Kadıköy / İstanbul" />
+    </label>
+
+    <div class="grid">
+      <label>
+        Dil ve Ton Notları
+        <textarea name="tone_notes" rows="2" placeholder="Samimi, veli ve öğrenci odaklı, motive edici">{{ values.tone_notes }}</textarea>
+      </label>
+      <label>
+        Yerel Hashtag'ler (virgül veya boşlukla ayırın)
+        <textarea name="local_hashtags" rows="2" placeholder="#kadikoy, #yks2026, #kadikoydershane">{{ values.local_hashtags }}</textarea>
+      </label>
+    </div>
+
+    <div class="grid">
+      <div>
+        <label>
+          Ana Logo (Koyu Zemin / Varsayılan)
+          <input type="file" name="logo_file" accept=".png,.jpg,.jpeg,.webp,.svg" />
+        </label>
+        {% if branch and branch.logo_path %}
+        <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem;">
+          <img class="logo-thumb" src="/branches/{{ branch.id }}/logo/light" alt="Mevcut Logo" />
+          <small class="muted-meta">Mevcut: <code>{{ branch.logo_path }}</code></small>
+        </div>
+        {% endif %}
+      </div>
+      <div>
+        <label>
+          Koyu Renkli Logo (Açık Zemin İçin — Opsiyonel)
+          <input type="file" name="logo_dark_file" accept=".png,.jpg,.jpeg,.webp,.svg" />
+        </label>
+        {% if branch and branch.logo_dark_path %}
+        <div style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem;">
+          <img class="logo-thumb logo-thumb-dark" src="/branches/{{ branch.id }}/logo/dark" alt="Mevcut Koyu Logo" />
+          <small class="muted-meta">Mevcut: <code>{{ branch.logo_dark_path }}</code></small>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+
+    <label style="margin-bottom: 1rem;">
+      <input type="checkbox" name="is_active" value="1" {% if values.is_active %}checked{% endif %} />
+      Şube aktif (toplu üretim seçimlerinde görünsün)
+    </label>
+
+    <div style="display: flex; gap: 0.75rem;">
+      <button type="submit">{% if mode == 'edit' %}Değişiklikleri Kaydet{% else %}Şubeyi Oluştur{% endif %}</button>
+      <a href="/branches" role="button" class="outline secondary">İptal</a>
+    </div>
+  </form>
+</article>
+{% endblock %}

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="tr" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{% block title %}Yerel İçerik Stüdyosu{% endblock %}</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css" />
+  <link rel="stylesheet" href="/static/studio.css" />
+  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <script src="/static/studio.js" defer></script>
+</head>
+<body>
+  <header class="studio-header">
+    <div class="container">
+      <nav aria-label="Ana Menü">
+        <ul>
+          <li><a href="/" class="brand-link"><strong>Yerel İçerik Stüdyosu</strong></a></li>
+        </ul>
+        <ul>
+          <li>
+            <a href="/" class="{% if active_nav == 'dashboard' %}nav-active{% endif %}">Dağıtım Panosu</a>
+          </li>
+          <li>
+            <a href="/batches/new" class="{% if active_nav == 'batches' %}nav-active{% endif %}">Yeni Kampanya / Üret</a>
+          </li>
+          <li>
+            <a href="/branches" class="{% if active_nav == 'branches' %}nav-active{% endif %}">Şubeler</a>
+          </li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container studio-main">
+    {% if flash_error %}
+    <div class="alert alert-error" role="alert">{{ flash_error }}</div>
+    {% endif %}
+    {% if flash_success %}
+    <div class="alert alert-success" role="status">{{ flash_success }}</div>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

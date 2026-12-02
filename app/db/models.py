@@ -1,0 +1,506 @@
+"""Pydantic veri modelleri, çıktı profilleri ve ContentJob durum makinesi."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from datetime import date, datetime, timezone
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_TR_CHAR_MAP = str.maketrans(
+    {
+        "ç": "c",
+        "Ç": "c",
+        "ğ": "g",
+        "Ğ": "g",
+        "ı": "i",
+        "I": "i",
+        "İ": "i",
+        "ö": "o",
+        "Ö": "o",
+        "ş": "s",
+        "Ş": "s",
+        "ü": "u",
+        "Ü": "u",
+    }
+)
+
+_HANDLE_PATTERN = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+
+
+class JobStatus(StrEnum):
+    """Üretim işinin yaşam döngüsü durumları."""
+
+    TASLAK = "TASLAK"
+    METIN_HAZIR = "METIN_HAZIR"
+    RENDER_KUYRUKTA = "RENDER_KUYRUKTA"
+    RENDER_EDILDI = "RENDER_EDILDI"
+    ONAYLANDI = "ONAYLANDI"
+    PAYLASILDI = "PAYLASILDI"
+    REVIZE_GEREKLI = "REVIZE_GEREKLI"
+    HATA = "HATA"
+
+
+ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
+    JobStatus.TASLAK: frozenset(
+        {JobStatus.METIN_HAZIR, JobStatus.HATA, JobStatus.REVIZE_GEREKLI}
+    ),
+    JobStatus.METIN_HAZIR: frozenset(
+        {JobStatus.RENDER_KUYRUKTA, JobStatus.REVIZE_GEREKLI}
+    ),
+    JobStatus.RENDER_KUYRUKTA: frozenset({JobStatus.RENDER_EDILDI, JobStatus.HATA}),
+    JobStatus.RENDER_EDILDI: frozenset(
+        {JobStatus.ONAYLANDI, JobStatus.REVIZE_GEREKLI}
+    ),
+    JobStatus.ONAYLANDI: frozenset({JobStatus.PAYLASILDI, JobStatus.REVIZE_GEREKLI}),
+    JobStatus.PAYLASILDI: frozenset({JobStatus.REVIZE_GEREKLI}),
+    JobStatus.REVIZE_GEREKLI: frozenset({JobStatus.METIN_HAZIR}),
+    JobStatus.HATA: frozenset({JobStatus.RENDER_KUYRUKTA, JobStatus.METIN_HAZIR}),
+}
+
+OPERATOR_ONLY_TRANSITIONS: frozenset[tuple[JobStatus, JobStatus]] = frozenset(
+    {
+        (JobStatus.METIN_HAZIR, JobStatus.RENDER_KUYRUKTA),
+        (JobStatus.RENDER_EDILDI, JobStatus.ONAYLANDI),
+        (JobStatus.ONAYLANDI, JobStatus.PAYLASILDI),
+        (JobStatus.PAYLASILDI, JobStatus.REVIZE_GEREKLI),
+    }
+)
+
+
+class InvalidTransitionError(ValueError):
+    """İzin verilmeyen veya operatör onayı eksik durum geçişi hatası."""
+
+
+def can_transition(current: JobStatus, target: JobStatus) -> bool:
+    """Hedef duruma geçişin durum makinesi tarafından tanımlanıp tanımlanmadığını döndürür."""
+    if current == target:
+        return False
+    return target in ALLOWED_TRANSITIONS.get(current, frozenset())
+
+
+def validate_transition(
+    current: JobStatus,
+    target: JobStatus,
+    *,
+    by_operator: bool = False,
+) -> None:
+    """Durum geçişini doğrular; geçersizse InvalidTransitionError fırlatır."""
+    if not can_transition(current, target):
+        raise InvalidTransitionError(
+            f"Geçersiz durum geçişi: '{current.value}' -> '{target.value}' izinli değil."
+        )
+    if (current, target) in OPERATOR_ONLY_TRANSITIONS and not by_operator:
+        raise InvalidTransitionError(
+            f"Operatör onayı gerekli: '{current.value}' -> '{target.value}' "
+            "yalnızca açık operatör eylemiyle tetiklenebilir."
+        )
+
+
+class MediaType(StrEnum):
+    """Desteklenen içerik formatı profilleri."""
+
+    REELS = "REELS"
+    VIDEO_STORY = "VIDEO_STORY"
+    STATIC_STORY = "STATIC_STORY"
+    POST = "POST"
+
+    @classmethod
+    def _missing_(cls, value: object) -> MediaType | None:
+        if isinstance(value, str):
+            return _MEDIA_TYPE_ALIASES.get(value.strip().lower())
+        return None
+
+
+_MEDIA_TYPE_ALIASES: dict[str, MediaType] = {
+    "reels": MediaType.REELS,
+    "story_video": MediaType.VIDEO_STORY,
+    "video_story": MediaType.VIDEO_STORY,
+    "story_image": MediaType.STATIC_STORY,
+    "static_story": MediaType.STATIC_STORY,
+    "post_image": MediaType.POST,
+    "post": MediaType.POST,
+}
+
+
+def normalize_media_type(value: Any) -> MediaType:
+    """Farklı medya tipi adlandırmalarını (ör. post_image, story_video) MediaType değerine çevirir."""
+    if isinstance(value, MediaType):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        alias = _MEDIA_TYPE_ALIASES.get(cleaned.lower())
+        if alias is not None:
+            return alias
+    raise ValueError(
+        f"Desteklenmeyen medya tipi: {value!r}. "
+        "Geçerli tipler: reels, story_video, story_image, post_image."
+    )
+
+
+class OutputProfile(BaseModel):
+    """Standart çıktı çözünürlüğü ve dosya uzantısı tanımı."""
+
+    model_config = ConfigDict(frozen=True)
+
+    width: int
+    height: int
+    extension: str
+
+
+OUTPUT_PROFILES: dict[MediaType | str, OutputProfile] = {
+    MediaType.REELS: OutputProfile(width=1080, height=1920, extension="mp4"),
+    MediaType.VIDEO_STORY: OutputProfile(width=1080, height=1920, extension="mp4"),
+    MediaType.STATIC_STORY: OutputProfile(width=1080, height=1920, extension="jpg"),
+    MediaType.POST: OutputProfile(width=1080, height=1350, extension="jpg"),
+    "reels": OutputProfile(width=1080, height=1920, extension="mp4"),
+    "story_video": OutputProfile(width=1080, height=1920, extension="mp4"),
+    "story_image": OutputProfile(width=1080, height=1920, extension="jpg"),
+    "post_image": OutputProfile(width=1080, height=1350, extension="jpg"),
+}
+
+
+def get_output_profile(media_type: MediaType | str) -> OutputProfile:
+    """Verilen medya tipi veya takma adı için standart çıktı profilini döndürür."""
+    normalized = normalize_media_type(media_type)
+    return OUTPUT_PROFILES[normalized]
+
+
+def slugify_tr(text: str) -> str:
+    """Türkçe metni küçük ASCII harf, rakam ve tire içeren slug değerine dönüştürür."""
+    normalized = text.translate(_TR_CHAR_MAP).lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", normalized).strip("-")
+    if not slug:
+        raise ValueError("Geçerli bir slug oluşturulamadı: metin en az bir harf veya rakam içermelidir.")
+    return slug
+
+
+class StatusHistoryEntry(BaseModel):
+    """ContentJob üzerindeki tek bir durum geçişi kaydı."""
+
+    from_status: JobStatus | None = None
+    to_status: JobStatus
+    at: datetime
+    note: str | None = None
+
+
+class BranchAccountBase(BaseModel):
+    """Şube marka profili ve Instagram hesap bilgileri."""
+
+    slug: str = Field(..., max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+    handle: str
+    display_name: str = Field(..., min_length=1, max_length=120)
+    city: str = Field(..., min_length=1)
+    district: str = Field(..., min_length=1)
+    phone: str = ""
+    phone_primary: str = ""
+    phone_secondary: str = ""
+    address: str = ""
+    application_url: str = ""
+    brand_tagline: str = ""
+    logo_path: str | None = None
+    logo_dark_path: str | None = None
+    primary_color: str = Field(..., pattern=r"^#[0-9A-Fa-f]{6}$")
+    secondary_color: str = Field(..., pattern=r"^#[0-9A-Fa-f]{6}$")
+    font_family: str | None = None
+    tone_notes: str = ""
+    default_hashtags: list[str] = Field(default_factory=list)
+    is_active: bool = True
+
+    @property
+    def ig_handle(self) -> str:
+        """Instagram kullanıcı adı takma özelliği."""
+        return self.handle
+
+    @field_validator("handle", mode="before")
+    @classmethod
+    def _normalize_handle(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Instagram kullanıcı adı metin olmalıdır.")
+        cleaned = value.strip().lstrip("@")
+        if not _HANDLE_PATTERN.match(cleaned):
+            raise ValueError(
+                "Instagram kullanıcı adı yalnızca harf, rakam, nokta ve alt çizgi "
+                "içerebilir (1-30 karakter)."
+            )
+        return cleaned.lower()
+
+
+class BranchAccountCreate(BranchAccountBase):
+    """Yeni şube oluşturma modeli."""
+
+
+class BranchAccount(BranchAccountBase):
+    """Veritabanında saklanan şube kaydı."""
+
+    id: int
+    created_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> BranchAccount:
+        """SQLite satırından BranchAccount modeli oluşturur."""
+        keys = set(row.keys())
+        raw_hashtags = row["default_hashtags"]
+        hashtags = (
+            json.loads(raw_hashtags) if isinstance(raw_hashtags, str) else list(raw_hashtags)
+        )
+        return cls(
+            id=row["id"],
+            slug=row["slug"],
+            handle=row["handle"],
+            display_name=row["display_name"],
+            city=row["city"],
+            district=row["district"],
+            phone=row["phone"],
+            phone_primary=row["phone_primary"] if "phone_primary" in keys and row["phone_primary"] is not None else "",
+            phone_secondary=row["phone_secondary"] if "phone_secondary" in keys and row["phone_secondary"] is not None else "",
+            address=row["address"] if "address" in keys and row["address"] is not None else "",
+            application_url=row["application_url"] if "application_url" in keys and row["application_url"] is not None else "",
+            brand_tagline=row["brand_tagline"] if "brand_tagline" in keys and row["brand_tagline"] is not None else "",
+            logo_path=row["logo_path"],
+            logo_dark_path=row["logo_dark_path"] if "logo_dark_path" in keys else None,
+            primary_color=row["primary_color"],
+            secondary_color=row["secondary_color"],
+            font_family=row["font_family"],
+            tone_notes=row["tone_notes"],
+            default_hashtags=hashtags,
+            is_active=bool(row["is_active"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+
+class ConceptTemplateRecord(BaseModel):
+    """Eklenti konsept şablonu kaydı."""
+
+    id: int | None = None
+    code: str = Field(..., min_length=1, pattern=r"^[a-z0-9_]+$")
+    name: str = Field(..., min_length=1)
+    version: str = Field(..., min_length=1)
+    media_type: MediaType
+    width: int = Field(..., gt=0)
+    height: int = Field(..., gt=0)
+    duration_seconds: float | None = None
+    fps: int | None = None
+    manifest: dict[str, Any] = Field(default_factory=dict)
+    manifest_path: str | None = None
+    is_active: bool = False
+    overflow_validated: bool = False
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    @field_validator("media_type", mode="before")
+    @classmethod
+    def _normalize_media_type(cls, value: Any) -> MediaType:
+        return normalize_media_type(value)
+
+    @model_validator(mode="after")
+    def _ensure_overflow_validated_when_active(self) -> ConceptTemplateRecord:
+        if self.is_active and not self.overflow_validated:
+            raise ValueError(
+                "Taşma ve güvenli alan doğrulamasından geçmeyen konsept şablonu aktif edilemez."
+            )
+        return self
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> ConceptTemplateRecord:
+        """SQLite satırından ConceptTemplateRecord modeli oluşturur."""
+        keys = set(row.keys())
+        if "manifest" in keys and row["manifest"] is not None:
+            raw_manifest = row["manifest"]
+        else:
+            raw_manifest = row["manifest_json"]
+        manifest = (
+            json.loads(raw_manifest)
+            if isinstance(raw_manifest, str)
+            else dict(raw_manifest)
+        )
+
+        created_at = (
+            datetime.fromisoformat(row["created_at"]) if row["created_at"] else None
+        )
+        updated_at = (
+            datetime.fromisoformat(row["updated_at"]) if row["updated_at"] else None
+        )
+        return cls(
+            id=row["id"],
+            code=row["code"],
+            name=row["name"],
+            version=row["version"],
+            media_type=MediaType(row["media_type"]),
+            width=row["width"],
+            height=row["height"],
+            duration_seconds=row["duration_seconds"],
+            fps=row["fps"],
+            manifest=manifest,
+            manifest_path=row["manifest_path"],
+            is_active=bool(row["is_active"]),
+            overflow_validated=bool(row["overflow_validated"]),
+            created_at=created_at,
+            updated_at=updated_at,
+        )
+
+
+class CampaignBatch(BaseModel):
+    """Belirli bir tarih ve konsept için toplu üretim partisi."""
+
+    id: int | None = None
+    concept_code: str = Field(..., min_length=1)
+    concept_version: str = Field(..., min_length=1)
+    target_date: date
+    shared_params: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime | None = None
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> CampaignBatch:
+        """SQLite satırından CampaignBatch modeli oluşturur."""
+        raw_params = row["shared_params"]
+        shared_params = (
+            json.loads(raw_params) if isinstance(raw_params, str) else dict(raw_params)
+        )
+        raw_date = row["target_date"]
+        target_date = (
+            raw_date if isinstance(raw_date, date) else date.fromisoformat(raw_date)
+        )
+        created_at = (
+            datetime.fromisoformat(row["created_at"]) if row["created_at"] else None
+        )
+        return cls(
+            id=row["id"],
+            concept_code=row["concept_code"],
+            concept_version=row["concept_version"],
+            target_date=target_date,
+            shared_params=shared_params,
+            created_at=created_at,
+        )
+
+
+class ContentJob(BaseModel):
+    """Tek bir şube için içerik üretim işi (sabit marka alanları içermez)."""
+
+    id: int | None = None
+    batch_id: int
+    branch_id: int
+    status: JobStatus = JobStatus.TASLAK
+    text_fields: dict[str, str] = Field(default_factory=dict)
+    caption: str = ""
+    hashtags: list[str] = Field(default_factory=list)
+    generated_props: dict[str, Any] = Field(default_factory=dict)
+    revision: int = Field(0, ge=0)
+    error_message: str | None = None
+    error_log: str | None = None
+    output_dir: str | None = None
+    output_media_path: str | None = None
+    output_caption_path: str | None = None
+    output_metadata_path: str | None = None
+    published_at: datetime | None = None
+    status_history: list[StatusHistoryEntry] = Field(default_factory=list)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    @property
+    def generated_props_json(self) -> str:
+        """Render için hazırlanan birleşik props sözlüğünü JSON metni olarak döndürür."""
+        return json.dumps(self.generated_props, ensure_ascii=False)
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> ContentJob:
+        """SQLite satırından ContentJob modeli oluşturur."""
+        keys = set(row.keys())
+        text_fields = (
+            json.loads(row["text_fields"])
+            if isinstance(row["text_fields"], str)
+            else dict(row["text_fields"])
+        )
+        hashtags = (
+            json.loads(row["hashtags"])
+            if isinstance(row["hashtags"], str)
+            else list(row["hashtags"])
+        )
+        if "generated_props_json" in keys and row["generated_props_json"] is not None:
+            raw_props = row["generated_props_json"]
+            generated_props = (
+                json.loads(raw_props) if isinstance(raw_props, str) else dict(raw_props)
+            )
+        elif "generated_props" in keys and row["generated_props"] is not None:
+            raw_props = row["generated_props"]
+            generated_props = (
+                json.loads(raw_props) if isinstance(raw_props, str) else dict(raw_props)
+            )
+        else:
+            generated_props = {}
+
+        raw_history = (
+            json.loads(row["status_history"])
+            if isinstance(row["status_history"], str)
+            else list(row["status_history"])
+        )
+        history = [StatusHistoryEntry.model_validate(item) for item in raw_history]
+        published_at = (
+            datetime.fromisoformat(row["published_at"]) if row["published_at"] else None
+        )
+        created_at = datetime.fromisoformat(row["created_at"]) if row["created_at"] else None
+        updated_at = datetime.fromisoformat(row["updated_at"]) if row["updated_at"] else None
+
+        return cls(
+            id=row["id"],
+            batch_id=row["batch_id"],
+            branch_id=row["branch_id"],
+            status=JobStatus(row["status"]),
+            text_fields=text_fields,
+            caption=row["caption"],
+            hashtags=hashtags,
+            generated_props=generated_props,
+            revision=row["revision"],
+            error_message=row["error_message"],
+            error_log=row["error_log"] if "error_log" in keys else None,
+            output_dir=row["output_dir"] if "output_dir" in keys else None,
+            output_media_path=row["output_media_path"],
+            output_caption_path=row["output_caption_path"],
+            output_metadata_path=row["output_metadata_path"],
+            published_at=published_at,
+            status_history=history,
+            created_at=created_at,
+            updated_at=updated_at,
+        )
+
+    def transition_to(
+        self,
+        target: JobStatus,
+        *,
+        note: str | None = None,
+        by_operator: bool = False,
+        now: datetime | None = None,
+    ) -> ContentJob:
+        """Durum geçişini doğrular ve güncellenmiş yeni bir ContentJob kopyası döndürür."""
+        validate_transition(self.status, target, by_operator=by_operator)
+        timestamp = now or datetime.now(timezone.utc)
+        entry = StatusHistoryEntry(
+            from_status=self.status,
+            to_status=target,
+            at=timestamp,
+            note=note,
+        )
+        next_error = note if target == JobStatus.HATA else (
+            None if self.status == JobStatus.HATA else self.error_message
+        )
+        if target in (JobStatus.HATA, JobStatus.REVIZE_GEREKLI) and note:
+            next_error_log: str | None = note
+        elif target == JobStatus.METIN_HAZIR:
+            next_error_log = None
+        else:
+            next_error_log = self.error_log
+        return self.model_copy(
+            update={
+                "status": target,
+                "status_history": [*self.status_history, entry],
+                "error_message": next_error,
+                "error_log": next_error_log,
+                "updated_at": timestamp,
+            }
+        )

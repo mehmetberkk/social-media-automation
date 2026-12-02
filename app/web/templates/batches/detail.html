@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Metin Onayı (#{{ batch.id }}) — Yerel İçerik Stüdyosu{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>{{ template.name }} — Metin İnceleme ve Onay</h1>
+    <p class="page-subtitle">
+      Parti #{{ batch.id }} &middot;
+      Hedef Tarih: <strong>{{ batch.target_date.isoformat() }}</strong> &middot;
+      <span class="badge badge-format">{{ template.media_type | media_type_badge }}</span>
+    </p>
+  </div>
+  <div style="display: flex; gap: 0.5rem;">
+    <a href="/?target_date={{ batch.target_date.isoformat() }}" role="button" class="outline">Dağıtım Panosunu Aç</a>
+    <a href="/batches/new" role="button" class="outline secondary">Yeni Kampanya</a>
+  </div>
+</div>
+
+{% include "batches/_queue_status.html" %}
+
+<article style="margin-bottom: 1.25rem;">
+  <form id="enqueue-form" method="post" action="/batches/{{ batch.id }}/enqueue" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; margin: 0;">
+    <div>
+      <strong>Operatör Onayı ve Render Kuyruğu</strong><br />
+      <small class="muted-meta">Seçili ve <em>Metin Hazır</em> durumundaki şubeler sırayla render edilir.</small>
+    </div>
+    <button type="submit" style="width: auto; margin: 0;">Onayla ve Render Kuyruğuna Gönder</button>
+  </form>
+</article>
+
+<div class="cards-grid">
+  {% for item in jobs %}
+    {% set job = item.job %}
+    {% set branch = item.branch %}
+    {% set card_error = None %}
+    {% set saved_notice = None %}
+    {% include "batches/_job_card.html" %}
+  {% endfor %}
+</div>
+{% endblock %}

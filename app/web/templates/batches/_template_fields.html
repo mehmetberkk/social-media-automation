@@ -1,0 +1,170 @@
+<article>
+  <header>
+    <strong>{{ manifest.name }}</strong>
+    <span class="badge badge-format">{{ manifest.media_type | media_type_badge }}</span>
+    <small class="muted-meta">{{ manifest.width }}x{{ manifest.height }}</small>
+    {% if manifest.description %}
+    <p class="muted-meta" style="margin: 0.35rem 0 0 0;">{{ manifest.description }}</p>
+    {% endif %}
+  </header>
+
+  {% if manifest.shared_fields %}
+    {% for field in manifest.shared_fields %}
+      {% set current_val = shared_params.get(field.name, '') %}
+      <div style="margin-bottom: 1rem;">
+        {% if field.type == 'select' %}
+        <label>
+          {{ field.label }}{% if field.required %} *{% endif %}
+          <select name="shared__{{ field.name }}" {% if field.required %}required{% endif %}>
+            {% for opt in field.options %}
+            <option value="{{ opt }}" {% if current_val == opt %}selected{% endif %}>{{ opt }}</option>
+            {% endfor %}
+          </select>
+        </label>
+
+        {% elif field.type == 'bool' %}
+        <label>
+          <input type="checkbox" name="shared__{{ field.name }}" value="1" {% if current_val %}checked{% endif %} />
+          {{ field.label }}
+        </label>
+
+        {% elif field.type == 'textarea' %}
+        <label>
+          {{ field.label }}{% if field.required %} *{% endif %}
+          <textarea
+            name="shared__{{ field.name }}"
+            rows="3"
+            placeholder="{{ field.placeholder }}"
+            {% if field.max_chars %}maxlength="{{ field.max_chars }}"{% endif %}
+            {% if field.required %}required{% endif %}
+          >{{ current_val or '' }}</textarea>
+        </label>
+
+        {% elif field.type == 'json' %}
+        <label>
+          {{ field.label }}{% if field.required %} *{% endif %}
+          <textarea
+            name="shared__{{ field.name }}"
+            rows="5"
+            placeholder='{{ field.placeholder }}'
+            {% if field.required %}required{% endif %}
+          >{% if current_val %}{{ current_val | to_json_pretty }}{% endif %}</textarea>
+          {% if field.placeholder %}
+          <small class="char-hint">Örnek: <code>{{ field.placeholder }}</code></small>
+          {% endif %}
+        </label>
+
+        {% elif field.type == 'asset_path' %}
+        <label>
+          {{ field.label }}{% if field.required %} *{% endif %}
+          <input type="file" name="shared_file__{{ field.name }}" accept=".png,.jpg,.jpeg,.webp,.mp4,.mov,.webm,.mp3,.wav,.aac" />
+          <input
+            type="text"
+            name="shared__{{ field.name }}"
+            value="{{ current_val or '' }}"
+            placeholder="{{ field.placeholder }}"
+          />
+          <small class="char-hint">Dosya yükleyebilir veya mevcut göreceli varlık yolunu yazabilirsiniz (<code>data/campaign_assets</code> altına kaydedilir).</small>
+        </label>
+
+        {% elif field.type == 'asset_list' %}
+        <label>
+          {{ field.label }}{% if field.required %} *{% endif %}
+          <input type="file" name="shared_files__{{ field.name }}" multiple accept=".png,.jpg,.jpeg,.webp,.mp4,.mov,.webm" />
+          <textarea
+            name="shared__{{ field.name }}"
+            rows="2"
+            placeholder="{{ field.placeholder }}"
+          >{% if current_val is iterable and current_val is not string %}{{ current_val | join('\n') }}{% else %}{{ current_val or '' }}{% endif %}</textarea>
+          <small class="char-hint">Birden fazla dosya seçebilir veya her satıra bir yol girebilirsiniz.</small>
+        </label>
+
+        {% elif field.type == 'integer' %}
+        <label>
+          {{ field.label }}{% if field.required %} *{% endif %}
+          <input
+            type="number"
+            name="shared__{{ field.name }}"
+            value="{{ current_val if current_val is not none else '' }}"
+            placeholder="{{ field.placeholder }}"
+            {% if field.required %}required{% endif %}
+          />
+        </label>
+
+        {% elif field.type == 'date' %}
+        <label>
+          {{ field.label }}{% if field.required %} *{% endif %}
+          <input
+            type="date"
+            name="shared__{{ field.name }}"
+            value="{{ current_val or '' }}"
+            {% if field.required %}required{% endif %}
+          />
+        </label>
+
+        {% else %}
+        <label>
+          {{ field.label }}{% if field.required %} *{% endif %}
+          <input
+            type="text"
+            name="shared__{{ field.name }}"
+            value="{{ current_val or '' }}"
+            placeholder="{{ field.placeholder }}"
+            {% if field.max_chars %}maxlength="{{ field.max_chars }}"{% endif %}
+            {% if field.required %}required{% endif %}
+          />
+        </label>
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% else %}
+  <p class="muted-meta">Bu şablon için ortak kampanya parametresi gerekmiyor.</p>
+  {% endif %}
+</article>
+
+<article style="margin-top: 1rem;">
+  <header>
+    <strong>Hedef Aktif Şubeler</strong>
+    <p class="muted-meta" style="margin: 0.2rem 0 0 0;">Her şube için seçilen konseptin marka gereksinimleri aşağıda kontrol edilir.</p>
+  </header>
+
+  {% if branch_items %}
+    {% for item in branch_items %}
+      {% set b = item.branch %}
+      {% set v = item.validation %}
+      <div class="branch-checkbox-item">
+        <label>
+          <input
+            type="checkbox"
+            name="branch_ids"
+            value="{{ b.id }}"
+            {% if item.selected %}checked{% endif %}
+          />
+          <span>
+            <strong>{{ b.display_name }}</strong>
+            <span class="muted-meta">@{{ b.handle }} &middot; {{ b.city }} / {{ b.district }}</span>
+            {% if v.is_valid and not v.warnings %}
+              <span class="badge badge-active">Hazır</span>
+            {% elif v.is_valid and v.warnings %}
+              <span class="badge badge-kuyrukta">Uyarılı</span>
+            {% else %}
+              <span class="badge badge-hata">Eksik</span>
+            {% endif %}
+          </span>
+        </label>
+        {% if v.errors or v.warnings %}
+        <ul class="validation-list">
+          {% for err in v.errors %}
+          <li class="err">{{ err }}</li>
+          {% endfor %}
+          {% for warn in v.warnings %}
+          <li class="warn">{{ warn }}</li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% else %}
+    <p>Aktif şube bulunamadı. Önce <a href="/branches/new">şube ekleyin</a>.</p>
+  {% endif %}
+</article>

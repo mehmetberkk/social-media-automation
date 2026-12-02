@@ -1,0 +1,22 @@
+<div
+  id="batch-queue-status"
+  class="alert {% if summary.has_queued %}alert-warning{% else %}alert-success{% endif %}"
+  {% if summary.has_queued %}
+  hx-get="/batches/{{ batch.id }}/status"
+  hx-trigger="every 2s"
+  hx-swap="outerHTML"
+  {% endif %}
+>
+  <strong>Kuyruk Durumu:</strong>
+  Toplam {{ summary.total }} şube &middot;
+  Metin Hazır: {{ summary.ready_count }} &middot;
+  Kuyrukta: {{ summary.queued_count }} &middot;
+  Render Edildi: {{ summary.rendered_count }} &middot;
+  Revize Gerekli: {{ summary.revision_count }} &middot;
+  Hata: {{ summary.error_count }}
+  {% if summary.has_queued %}
+    — <em>Render işlemleri devam ediyor, otomatik güncelleniyor...</em>
+  {% elif summary.rendered_count > 0 %}
+    — <a href="/?target_date={{ batch.target_date.isoformat() }}">Dağıtım Panosunda Görüntüle</a>
+  {% endif %}
+</div>

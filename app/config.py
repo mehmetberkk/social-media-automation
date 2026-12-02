@@ -1,0 +1,79 @@
+"""Uygulama yol sabitleri ve .env tabanlı yapılandırma ayarları."""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import AliasChoices, Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+EXPORTS_DIR = BASE_DIR / "exports"
+TEMPLATES_DIR = BASE_DIR / "templates"
+RENDERER_DIR = BASE_DIR / "renderer"
+LOGOS_DIR = DATA_DIR / "assets" / "logos"
+DB_PATH = DATA_DIR / "studio.db"
+
+
+class Settings(BaseSettings):
+    """Ortam değişkenlerinden ve .env dosyasından yüklenen uygulama ayarları."""
+
+    model_config = SettingsConfigDict(
+        env_file=BASE_DIR / ".env",
+        env_file_encoding="utf-8",
+        env_prefix="STUDIO_",
+        extra="ignore",
+    )
+
+    env: str = "development"
+    db_path: Path = DB_PATH
+    exports_dir: Path = EXPORTS_DIR
+    llm_provider: Literal[
+        "mock", "gemini", "openai_compatible", "openai", "ollama"
+    ] = Field(
+        default="mock",
+        validation_alias=AliasChoices(
+            "STUDIO_LLM_PROVIDER", "LLM_PROVIDER", "llm_provider"
+        ),
+    )
+    llm_model: str = Field(
+        default="",
+        validation_alias=AliasChoices("STUDIO_LLM_MODEL", "LLM_MODEL", "llm_model"),
+    )
+    llm_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "STUDIO_LLM_API_KEY", "LLM_API_KEY", "llm_api_key"
+        ),
+    )
+    llm_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "STUDIO_LLM_BASE_URL", "LLM_BASE_URL", "llm_base_url"
+        ),
+    )
+    llm_timeout_sec: float = Field(
+        default=30.0,
+        gt=0,
+        validation_alias=AliasChoices(
+            "STUDIO_LLM_TIMEOUT_SEC", "LLM_TIMEOUT_SEC", "llm_timeout_sec"
+        ),
+    )
+    ollama_base_url: str = "http://localhost:11434"
+    host: str = "127.0.0.1"
+    port: int = 8765
+    render_timeout_seconds: int = 600
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Önbelleklenmiş uygulama ayarları örneğini döndürür."""
+    return Settings()
+
+
+def ensure_directories(settings: Settings | None = None) -> None:
+    """Çalışma zamanı için gerekli yerel veri ve çıktı dizinlerini oluşturur."""
+    active = settings or get_settings()
+    for directory in (DATA_DIR, LOGOS_DIR, active.db_path.parent, active.exports_dir):
+        directory.mkdir(parents=True, exist_ok=True)

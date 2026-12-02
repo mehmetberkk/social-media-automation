@@ -1,0 +1,108 @@
+<article
+  id="job-{{ job.id }}"
+  class="studio-card {% if job.status.value == 'REVIZE_GEREKLI' %}revise-highlight{% elif job.status.value == 'HATA' %}error-highlight{% endif %}"
+>
+  <div class="card-top">
+    <div>
+      <label style="display: flex; align-items: center; gap: 0.45rem; margin: 0;">
+        {% if job.status.value in ['METIN_HAZIR', 'HATA'] %}
+        <input type="checkbox" form="enqueue-form" name="job_ids" value="{{ job.id }}" checked style="margin: 0;" />
+        {% endif %}
+        <strong>{{ branch.display_name }}</strong>
+      </label>
+      <div class="muted-meta">@{{ branch.handle }} &middot; {{ branch.city }} / {{ branch.district }}</div>
+    </div>
+    <div class="card-badges">
+      <span class="badge {{ job.status | status_css_class }}">{{ job.status | status_label }}</span>
+    </div>
+  </div>
+
+  {% if card_error %}
+  <div class="alert alert-error" style="margin: 0;">{{ card_error }}</div>
+  {% endif %}
+
+  {% if saved_notice %}
+  <div class="alert alert-success" style="margin: 0;">{{ saved_notice }}</div>
+  {% endif %}
+
+  {% if job.status.value == 'REVIZE_GEREKLI' %}
+  <div class="alert alert-warning" style="margin: 0;">
+    <strong>Revize Gerekli:</strong> {{ job.error_log or job.error_message or 'Lütfen metni düzenleyin veya yeniden üretin.' }}
+  </div>
+  {% elif job.status.value == 'HATA' %}
+  <div class="alert alert-error" style="margin: 0;">
+    <strong>Hata:</strong> {{ job.error_log or job.error_message or 'Üretim sırasında hata oluştu.' }}
+  </div>
+  {% endif %}
+
+  <form
+    method="post"
+    action="/batches/{{ batch.id }}/jobs/{{ job.id }}/save"
+    hx-post="/batches/{{ batch.id }}/jobs/{{ job.id }}/save"
+    hx-target="#job-{{ job.id }}"
+    hx-swap="outerHTML"
+    style="margin: 0;"
+  >
+    {% for spec in manifest.text_fields %}
+      {% set val = job.text_fields.get(spec.name, '') %}
+      <label style="font-size: 0.88rem;">
+        {{ spec.label }}
+        <span class="char-hint">(maks. {{ spec.max_chars }} karakter{% if spec.required %}, zorunlu{% endif %})</span>
+        {% if spec.type == 'textarea' %}
+        <textarea
+          name="field__{{ spec.name }}"
+          rows="2"
+          maxlength="{{ spec.max_chars }}"
+          {% if spec.required %}required{% endif %}
+          {% if job.status.value == 'RENDER_KUYRUKTA' %}disabled{% endif %}
+        >{{ val }}</textarea>
+        {% else %}
+        <input
+          type="text"
+          name="field__{{ spec.name }}"
+          value="{{ val }}"
+          maxlength="{{ spec.max_chars }}"
+          {% if spec.required %}required{% endif %}
+          {% if job.status.value == 'RENDER_KUYRUKTA' %}disabled{% endif %}
+        />
+        {% endif %}
+      </label>
+    {% endfor %}
+
+    <label style="font-size: 0.88rem;">
+      Instagram Açıklaması (Caption)
+      <textarea
+        name="caption"
+        rows="4"
+        {% if manifest.caption_rules.required %}required{% endif %}
+        {% if job.status.value == 'RENDER_KUYRUKTA' %}disabled{% endif %}
+      >{{ job.caption }}</textarea>
+    </label>
+
+    <div class="card-actions">
+      <button type="submit" {% if job.status.value == 'RENDER_KUYRUKTA' %}disabled{% endif %}>
+        Metni Kaydet
+      </button>
+    </div>
+  </form>
+
+  <div class="card-actions">
+    <form
+      method="post"
+      action="/batches/{{ batch.id }}/jobs/{{ job.id }}/regenerate"
+      hx-post="/batches/{{ batch.id }}/jobs/{{ job.id }}/regenerate"
+      hx-target="#job-{{ job.id }}"
+      hx-swap="outerHTML"
+    >
+      <button type="submit" class="outline secondary" {% if job.status.value == 'RENDER_KUYRUKTA' %}disabled{% endif %}>
+        Metni Yeniden Üret
+      </button>
+    </form>
+
+    {% if job.status.value in ['RENDER_EDILDI', 'ONAYLANDI', 'PAYLASILDI'] %}
+    <a href="/?target_date={{ batch.target_date.isoformat() }}&branch_id={{ branch.id }}" role="button" class="outline">
+      Panoda Önizle
+    </a>
+    {% endif %}
+  </div>
+</article>

@@ -1,0 +1,594 @@
+"""Tek tüketici arka plan render kuyruğu, MockRenderer ve RemotionRenderer köprüsü."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import queue
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from pydantic import BaseModel
+
+from app.config import BASE_DIR, EXPORTS_DIR, RENDERER_DIR, get_settings
+from app.db.database import get_connection
+from app.db.models import (
+    BranchAccount,
+    CampaignBatch,
+    ConceptTemplateRecord,
+    ContentJob,
+    JobStatus,
+    MediaType,
+    can_transition,
+    get_output_profile,
+)
+from app.services.branch_service import get_branch
+from app.services.publisher import LocalPanelPublisher
+from app.services.template_registry import get_template, parse_template_manifest
+from app.services.variation_agent import build_brand_props
+
+
+class RenderError(Exception):
+    """Medya render işlemi sırasında oluşan hata."""
+
+
+class RenderResult(BaseModel):
+    """Tek bir render çağrısının çıktısı."""
+
+    job_id: int
+    output_media_path: Path
+    composition_id: str
+    media_type: MediaType
+    duration_ms: int
+
+
+class RendererBackend(ABC):
+    """Deterministik medya render motoru soyut arayüzü."""
+
+    @abstractmethod
+    def render(
+        self,
+        *,
+        job: ContentJob,
+        template: ConceptTemplateRecord,
+        props: Mapping[str, Any],
+        output_path: Path,
+        frame_range: str | None = None,
+    ) -> RenderResult:
+        """Verilen iş ve props ile medya çıktısını hedef yola üretir."""
+
+
+class MockRenderer(RendererBackend):
+    """Çevrimdışı testler için geçici dosya + atomik taşıma kullanan sahte renderer."""
+
+    def __init__(
+        self,
+        *,
+        failing_branch_ids: set[int] | None = None,
+        failing_job_ids: set[int] | None = None,
+        on_render: Callable[
+            [ContentJob, ConceptTemplateRecord, Mapping[str, Any], Path], None
+        ]
+        | None = None,
+    ) -> None:
+        self.failing_branch_ids: set[int] = failing_branch_ids or set()
+        self.failing_job_ids: set[int] = failing_job_ids or set()
+        self.on_render = on_render
+        self.calls: list[dict[str, Any]] = []
+
+    def render(
+        self,
+        *,
+        job: ContentJob,
+        template: ConceptTemplateRecord,
+        props: Mapping[str, Any],
+        output_path: Path,
+        frame_range: str | None = None,
+    ) -> RenderResult:
+        start = time.monotonic()
+        manifest = parse_template_manifest(template)
+        composition_id = manifest.renderer_composition_id
+        self.calls.append(
+            {
+                "job_id": job.id,
+                "branch_id": job.branch_id,
+                "composition_id": composition_id,
+                "output_path": output_path,
+                "props": copy.deepcopy(dict(props)),
+            }
+        )
+
+        if job.branch_id in self.failing_branch_ids or (
+            job.id is not None and job.id in self.failing_job_ids
+        ):
+            raise RenderError(
+                f"Simüle edilmiş render hatası (job_id={job.id}, branch_id={job.branch_id})."
+            )
+
+        if self.on_render is not None:
+            self.on_render(job, template, props, output_path)
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = output_path.parent / f".tmp_mock_{job.id}_{uuid4().hex[:8]}{output_path.suffix}"
+        try:
+            payload = (
+                b"\xff\xd8\xff\xe0\x00\x10JFIFMOCKJPEG\xff\xd9"
+                if template.media_type in (MediaType.POST, MediaType.STATIC_STORY)
+                else b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomMOCKMP4"
+            )
+            tmp_path.write_bytes(payload)
+            os.replace(tmp_path, output_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+        duration_ms = max(1, int((time.monotonic() - start) * 1000))
+        return RenderResult(
+            job_id=job.id or 0,
+            output_media_path=output_path,
+            composition_id=composition_id,
+            media_type=template.media_type,
+            duration_ms=duration_ms,
+        )
+
+
+class RemotionRenderer(RendererBackend):
+    """subprocess + Remotion CLI (still / render) çalıştıran gerçek render motoru."""
+
+    _BRAND_ASSET_KEYS: tuple[str, ...] = (
+        "logo_path",
+        "logo_dark_path",
+        "effective_logo_path",
+    )
+    _SHARED_ASSET_KEYS: tuple[str, ...] = (
+        "base_image_path",
+        "background_asset_path",
+        "mid_image_path",
+        "audio_path",
+    )
+
+    def __init__(
+        self,
+        *,
+        renderer_dir: Path = RENDERER_DIR,
+        base_dir: Path = BASE_DIR,
+        timeout_seconds: int | None = None,
+    ) -> None:
+        self.renderer_dir = Path(renderer_dir)
+        self.base_dir = Path(base_dir)
+        self.timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else get_settings().render_timeout_seconds
+        )
+
+    def _resolve_npx(self) -> str:
+        npx_bin = shutil.which("npx")
+        if not npx_bin:
+            raise RenderError(
+                "Node.js 'npx' ikilisi PATH içinde bulunamadı; Remotion render çalıştırılamıyor."
+            )
+        return npx_bin
+
+    def _resolve_local_file(self, raw_path: str) -> Path | None:
+        trimmed = raw_path.strip()
+        if not trimmed or trimmed.startswith(("http://", "https://", "data:")):
+            return None
+        candidate = Path(trimmed)
+        if not candidate.is_absolute():
+            candidate = self.base_dir / candidate
+        return candidate if candidate.is_file() else None
+
+    def _stage_job_assets(
+        self,
+        job_id: int,
+        props: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], Path]:
+        staged = copy.deepcopy(dict(props))
+        stage_rel = Path("_job_assets") / f"job_{job_id}_{uuid4().hex[:6]}"
+        stage_dir = self.renderer_dir / "public" / stage_rel
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        counter = 0
+
+        def stage_path_value(raw_val: Any) -> Any:
+            nonlocal counter
+            if not isinstance(raw_val, str):
+                return raw_val
+            local_file = self._resolve_local_file(raw_val)
+            if local_file is None:
+                return raw_val
+            counter += 1
+            staged_filename = f"{counter:02d}_{local_file.name}"
+            shutil.copy2(local_file, stage_dir / staged_filename)
+            return (stage_rel / staged_filename).as_posix()
+
+        brand_props = staged.get("brand_props")
+        if isinstance(brand_props, dict):
+            for key in self._BRAND_ASSET_KEYS:
+                if key in brand_props:
+                    brand_props[key] = stage_path_value(brand_props[key])
+
+        shared_params = staged.get("shared_params")
+        if isinstance(shared_params, dict):
+            for key in self._SHARED_ASSET_KEYS:
+                if key in shared_params:
+                    shared_params[key] = stage_path_value(shared_params[key])
+
+            intro_media = shared_params.get("intro_media_paths")
+            if isinstance(intro_media, list):
+                shared_params["intro_media_paths"] = [
+                    stage_path_value(item) for item in intro_media
+                ]
+            elif isinstance(intro_media, str) and intro_media.strip():
+                try:
+                    parsed_list = json.loads(intro_media)
+                    if isinstance(parsed_list, list):
+                        shared_params["intro_media_paths"] = [
+                            stage_path_value(item) for item in parsed_list
+                        ]
+                except json.JSONDecodeError:
+                    shared_params["intro_media_paths"] = stage_path_value(intro_media)
+
+        return staged, stage_dir
+
+    def render(
+        self,
+        *,
+        job: ContentJob,
+        template: ConceptTemplateRecord,
+        props: Mapping[str, Any],
+        output_path: Path,
+        frame_range: str | None = None,
+    ) -> RenderResult:
+        if not self.renderer_dir.is_dir():
+            raise RenderError(f"Remotion renderer dizini bulunamadı: {self.renderer_dir}")
+
+        npx_bin = self._resolve_npx()
+        manifest = parse_template_manifest(template)
+        composition_id = manifest.renderer_composition_id
+        job_id_num = job.id or 0
+        start = time.monotonic()
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_output = output_path.parent / (
+            f".tmp_render_{job_id_num}_{uuid4().hex[:8]}{output_path.suffix}"
+        )
+
+        staged_props, stage_dir = self._stage_job_assets(job_id_num, props)
+        tmp_props_path: Path | None = None
+
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".json",
+                prefix=f"remotion_props_{job_id_num}_",
+                encoding="utf-8",
+                delete=False,
+            ) as tmp_file:
+                json.dump(staged_props, tmp_file, ensure_ascii=False)
+                tmp_props_path = Path(tmp_file.name)
+
+            is_still = template.media_type in (MediaType.POST, MediaType.STATIC_STORY)
+            if is_still:
+                cmd = [
+                    npx_bin,
+                    "remotion",
+                    "still",
+                    "src/index.ts",
+                    composition_id,
+                    str(tmp_output),
+                    "--image-format=jpeg",
+                    f"--props={tmp_props_path}",
+                ]
+            else:
+                cmd = [
+                    npx_bin,
+                    "remotion",
+                    "render",
+                    "src/index.ts",
+                    composition_id,
+                    str(tmp_output),
+                    "--codec=h264",
+                    f"--props={tmp_props_path}",
+                ]
+                if frame_range:
+                    cmd.append(f"--frames={frame_range}")
+
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(self.renderer_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout_seconds,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RenderError(
+                    f"Remotion render zaman aşımına uğradı ({self.timeout_seconds}s): "
+                    f"composition={composition_id}"
+                ) from exc
+            except OSError as exc:
+                raise RenderError(
+                    f"Remotion alt süreci başlatılamadı: {exc}"
+                ) from exc
+
+            if proc.returncode != 0:
+                stderr_tail = (proc.stderr or "").strip()[-800:]
+                stdout_tail = (proc.stdout or "").strip()[-400:]
+                details = stderr_tail or stdout_tail or "Bilinmeyen Remotion hatası"
+                raise RenderError(
+                    f"Remotion render başarısız (kod={proc.returncode}, "
+                    f"composition={composition_id}): {details}"
+                )
+
+            if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
+                raise RenderError(
+                    f"Remotion çıktı dosyası oluşturulamadı veya boş: {tmp_output}"
+                )
+
+            os.replace(tmp_output, output_path)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            if tmp_props_path is not None:
+                tmp_props_path.unlink(missing_ok=True)
+            if tmp_output.exists():
+                tmp_output.unlink(missing_ok=True)
+
+        duration_ms = max(1, int((time.monotonic() - start) * 1000))
+        return RenderResult(
+            job_id=job_id_num,
+            output_media_path=output_path,
+            composition_id=composition_id,
+            media_type=template.media_type,
+            duration_ms=duration_ms,
+        )
+
+
+class RenderWorker:
+    """Tek tüketici thread üzerinde sıralı arka plan render kuyruğu yöneticisi."""
+
+    def __init__(
+        self,
+        *,
+        db_path: Path,
+        renderer: RendererBackend,
+        exports_dir: Path | None = None,
+        publisher: LocalPanelPublisher | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.renderer = renderer
+        self.exports_dir = Path(exports_dir) if exports_dir is not None else EXPORTS_DIR
+        self.publisher = publisher or LocalPanelPublisher(exports_dir=self.exports_dir)
+        self._queue: queue.Queue[int | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+
+    def start(self) -> None:
+        """Arka plan tüketici thread'ini başlatır."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="render-worker",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, *, wait: bool = True, timeout: float | None = 10.0) -> None:
+        """Tüketici thread'ine durma sinyali gönderir."""
+        self._stop_event.set()
+        self._queue.put(None)
+        if wait and self._thread is not None:
+            self._thread.join(timeout=timeout)
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Kuyruktaki tüm işlerin tamamlanmasını bekler."""
+        if timeout is None:
+            self._queue.join()
+            return True
+
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._queue.unfinished_tasks == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            item = self._queue.get()
+            try:
+                if item is None:
+                    return
+                self.process_job(item)
+            finally:
+                self._queue.task_done()
+
+    def enqueue_job(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        *,
+        by_operator: bool = True,
+        now: datetime | None = None,
+    ) -> ContentJob:
+        """İşi RENDER_KUYRUKTA durumuna alır ve kuyruğa ekler."""
+        row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise RenderError(f"Kuyruğa alınacak iş bulunamadı (job_id={job_id}).")
+
+        job = ContentJob.from_row(row)
+        timestamp = now or datetime.now(timezone.utc)
+
+        if job.status != JobStatus.RENDER_KUYRUKTA:
+            updated = job.transition_to(
+                JobStatus.RENDER_KUYRUKTA,
+                by_operator=by_operator,
+                note="Render kuyruğuna alındı.",
+                now=timestamp,
+            ).model_copy(update={"error_message": None, "error_log": None})
+            _persist_render_job(conn, updated)
+        else:
+            updated = job
+
+        self._queue.put(job_id)
+        return updated
+
+    def process_job(
+        self,
+        job_id: int,
+        *,
+        now: datetime | None = None,
+    ) -> ContentJob:
+        """Tek bir render işini izole biçimde yürütür; hata yalnız bu işi HATA yapar."""
+        conn = get_connection(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT * FROM content_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise RenderError(f"İş bulunamadı (job_id={job_id}).")
+
+            job = ContentJob.from_row(row)
+            timestamp = now or datetime.now(timezone.utc)
+
+            try:
+                batch_row = conn.execute(
+                    "SELECT * FROM campaign_batches WHERE id = ?",
+                    (job.batch_id,),
+                ).fetchone()
+                if batch_row is None:
+                    raise RenderError(f"Kampanya partisi bulunamadı (batch_id={job.batch_id}).")
+
+                batch = CampaignBatch.from_row(batch_row)
+                branch = get_branch(conn, job.branch_id)
+                template = get_template(conn, batch.concept_code)
+                profile = get_output_profile(template.media_type)
+                target_path = (
+                    self.exports_dir
+                    / batch.target_date.isoformat()
+                    / branch.slug
+                    / f"{template.code}.{profile.extension}"
+                )
+
+                render_props = _build_render_props(job, batch, branch)
+                self.renderer.render(
+                    job=job,
+                    template=template,
+                    props=render_props,
+                    output_path=target_path,
+                )
+
+                updated_job = job.transition_to(
+                    JobStatus.RENDER_EDILDI,
+                    note="Render tamamlandı.",
+                    now=timestamp,
+                ).model_copy(
+                    update={
+                        "revision": job.revision + 1,
+                        "output_media_path": str(target_path),
+                        "error_message": None,
+                        "error_log": None,
+                    }
+                )
+                _persist_render_job(conn, updated_job)
+
+                self.publisher.deliver(
+                    updated_job,
+                    branch,
+                    template,
+                    target_date=batch.target_date,
+                    conn=conn,
+                    now=timestamp,
+                )
+                refreshed = conn.execute(
+                    "SELECT * FROM content_jobs WHERE id = ?",
+                    (job_id,),
+                ).fetchone()
+                return ContentJob.from_row(refreshed)
+            except Exception as exc:
+                err_msg = str(exc)
+                if can_transition(job.status, JobStatus.HATA):
+                    failed_job = job.transition_to(
+                        JobStatus.HATA,
+                        note=err_msg,
+                        now=timestamp,
+                    )
+                else:
+                    failed_job = job.model_copy(
+                        update={
+                            "error_message": err_msg,
+                            "error_log": err_msg,
+                            "updated_at": timestamp,
+                        }
+                    )
+                _persist_render_job(conn, failed_job)
+                return failed_job
+        finally:
+            conn.close()
+
+
+def _build_render_props(
+    job: ContentJob,
+    batch: CampaignBatch,
+    branch: BranchAccount,
+) -> dict[str, Any]:
+    base_props = copy.deepcopy(job.generated_props) if job.generated_props else {}
+    shared_params = base_props.get("shared_params") or dict(batch.shared_params)
+    text_fields = base_props.get("text_fields") or dict(job.text_fields)
+    brand_props = build_brand_props(branch, shared_params=shared_params)
+    return {
+        "shared_params": dict(shared_params),
+        "text_fields": dict(text_fields),
+        "brand_props": brand_props,
+    }
+
+
+def _persist_render_job(conn: sqlite3.Connection, job: ContentJob) -> None:
+    timestamp_iso = (job.updated_at or datetime.now(timezone.utc)).isoformat()
+    history_payload = [entry.model_dump(mode="json") for entry in job.status_history]
+    with conn:
+        conn.execute(
+            """
+            UPDATE content_jobs
+            SET status = ?,
+                revision = ?,
+                output_media_path = ?,
+                error_message = ?,
+                error_log = ?,
+                status_history = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                job.status.value,
+                job.revision,
+                job.output_media_path,
+                job.error_message,
+                job.error_log,
+                json.dumps(history_payload, ensure_ascii=False),
+                timestamp_iso,
+                job.id,
+            ),
+        )

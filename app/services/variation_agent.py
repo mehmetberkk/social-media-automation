@@ -1,0 +1,955 @@
+"""Şube bazlı metin varyasyon ajan katmanı, marka izolasyonu ve kopya koruması."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from app.config import Settings, get_settings
+from app.db.models import (
+    BranchAccount,
+    CampaignBatch,
+    ContentJob,
+    InvalidTransitionError,
+    JobStatus,
+    can_transition,
+)
+from app.services.branch_service import get_branch
+from app.services.template_registry import (
+    FORBIDDEN_TEXT_FIELD_NAMES,
+    CaptionRules,
+    ConceptManifest,
+    get_template_manifest,
+)
+
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+class VariationError(Exception):
+    """Metin varyasyonu üretiminde oluşan temel hata."""
+
+
+class VariationProviderError(VariationError):
+    """LLM/HTTP sağlayıcı çağrısı veya yanıt ayrıştırması başarısız olduğunda fırlatılır."""
+
+
+class VariationSchemaError(VariationError):
+    """Üretilen metin manifest kurallarına veya karakter sınırlarına uymadığında fırlatılır."""
+
+
+class VariationOutput(BaseModel):
+    """Varyasyon sağlayıcısından beklenen yapılandırılmış çıktı şeması."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    text_fields: dict[str, str] = Field(default_factory=dict)
+    caption_body: str = ""
+    hashtags: list[str] = Field(default_factory=list)
+
+
+class BranchVariationResult(BaseModel):
+    """Tek bir şube işi için varyasyon üretim sonucu."""
+
+    job: ContentJob
+    branch_id: int
+    branch_slug: str
+    attempts: int
+    succeeded: bool
+    duplicate_detected: bool = False
+    error: str | None = None
+
+
+class BatchVariationResult(BaseModel):
+    """Bir CampaignBatch içindeki tüm şubelerin varyasyon üretim özeti."""
+
+    batch_id: int
+    results: list[BranchVariationResult] = Field(default_factory=list)
+
+    @property
+    def ready_count(self) -> int:
+        """METIN_HAZIR durumuna geçen iş sayısı."""
+        return sum(1 for item in self.results if item.job.status == JobStatus.METIN_HAZIR)
+
+    @property
+    def revision_required_count(self) -> int:
+        """REVIZE_GEREKLI durumuna düşen iş sayısı."""
+        return sum(
+            1 for item in self.results if item.job.status == JobStatus.REVIZE_GEREKLI
+        )
+
+    @property
+    def error_count(self) -> int:
+        """HATA durumuna düşen iş sayısı."""
+        return sum(1 for item in self.results if item.job.status == JobStatus.HATA)
+
+
+def normalize_for_dedup(text: str) -> str:
+    """Türkçe duyarlı küçük harf, noktalama ve boşluk temizliği ile metni normalize eder."""
+    lowered = text.replace("İ", "i").replace("I", "ı").lower()
+    without_punct = re.sub(r"[^\w\s]|_", " ", lowered)
+    return re.sub(r"\s+", " ", without_punct).strip()
+
+
+def get_primary_text_field_name(manifest: ConceptManifest) -> str:
+    """Çakışma kontrolünde esas alınacak birincil metin alanı adını döndürür."""
+    for field in manifest.text_fields:
+        if field.name == "headline":
+            return field.name
+    for field in manifest.text_fields:
+        if field.required:
+            return field.name
+    return manifest.text_fields[0].name
+
+
+def merge_hashtags(
+    local_hashtags: Sequence[str],
+    llm_hashtags: Sequence[str],
+    *,
+    max_hashtags: int,
+) -> list[str]:
+    """Şubenin yerel hashtag'lerini önceliklendirerek temizler ve sınırlar."""
+    if max_hashtags <= 0:
+        return []
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in (*local_hashtags, *llm_hashtags):
+        cleaned = str(raw).strip()
+        if not cleaned:
+            continue
+        if not cleaned.startswith("#"):
+            cleaned = f"#{cleaned}"
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(cleaned)
+        if len(merged) >= max_hashtags:
+            break
+    return merged
+
+
+def compose_caption(
+    caption_body: str,
+    branch: BranchAccount,
+    caption_rules: CaptionRules,
+    llm_hashtags: Sequence[str] = (),
+) -> str:
+    """LLM gövde metnini, şablon kurallarını ve SQLite şube bilgilerini deterministik birleştirir."""
+    blocks: list[str] = []
+
+    body = caption_body.strip()
+    if body:
+        blocks.append(body)
+
+    if caption_rules.include_brand_tagline and branch.brand_tagline.strip():
+        blocks.append(branch.brand_tagline.strip())
+
+    if caption_rules.include_contact_block:
+        contact_lines: list[str] = []
+        p1 = branch.phone_primary.strip() or branch.phone.strip()
+        p2 = branch.phone_secondary.strip()
+        if p1 and p2:
+            contact_lines.append(f"📞 {p1} | {p2}")
+        elif p1:
+            contact_lines.append(f"📞 {p1}")
+
+        if branch.application_url.strip():
+            contact_lines.append(f"🌐 {branch.application_url.strip()}")
+
+        if contact_lines:
+            blocks.append("\n".join(contact_lines))
+
+    if caption_rules.include_address and branch.address.strip():
+        blocks.append(f"📍 {branch.address.strip()}")
+
+    if caption_rules.max_hashtags > 0:
+        tags = merge_hashtags(
+            branch.default_hashtags,
+            llm_hashtags,
+            max_hashtags=caption_rules.max_hashtags,
+        )
+        if tags:
+            blocks.append(" ".join(tags))
+
+    return "\n\n".join(blocks)
+
+
+def build_brand_props(
+    branch: BranchAccount,
+    *,
+    shared_params: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Yalnızca SQLite BranchAccount kaydından sabit marka varlıkları sözlüğünü üretir."""
+    tone = (shared_params or {}).get("background_tone")
+    effective_logo = (
+        branch.logo_dark_path
+        if tone == "light" and branch.logo_dark_path
+        else branch.logo_path
+    )
+    return {
+        "branch_id": branch.id,
+        "slug": branch.slug,
+        "handle": branch.handle,
+        "ig_handle": branch.ig_handle,
+        "display_name": branch.display_name,
+        "city": branch.city,
+        "district": branch.district,
+        "phone": branch.phone,
+        "phone_primary": branch.phone_primary or branch.phone,
+        "phone_secondary": branch.phone_secondary,
+        "address": branch.address,
+        "application_url": branch.application_url,
+        "brand_tagline": branch.brand_tagline,
+        "logo_path": branch.logo_path,
+        "logo_dark_path": branch.logo_dark_path,
+        "effective_logo_path": effective_logo,
+        "primary_color": branch.primary_color,
+        "secondary_color": branch.secondary_color,
+        "font_family": branch.font_family,
+        "default_hashtags": list(branch.default_hashtags),
+    }
+
+
+def validate_variation_output(
+    output: VariationOutput,
+    manifest: ConceptManifest,
+) -> VariationOutput:
+    """Sağlayıcı çıktısını manifest kurallarına göre doğrular; marka alanlarını yok sayar."""
+    allowed_names = {field.name for field in manifest.text_fields} - FORBIDDEN_TEXT_FIELD_NAMES
+    cleaned_fields: dict[str, str] = {}
+
+    for spec in manifest.text_fields:
+        if spec.name not in allowed_names:
+            continue
+        raw_value = output.text_fields.get(spec.name, "")
+        if not isinstance(raw_value, str):
+            raise VariationSchemaError(
+                f"'{spec.name}' alanı metin olmalıdır (alınan: {type(raw_value).__name__})."
+            )
+        value = raw_value.strip()
+        if spec.required and not value:
+            raise VariationSchemaError(
+                f"Zorunlu metin alanı '{spec.name}' boş olamaz."
+            )
+        if len(value) > spec.max_chars:
+            raise VariationSchemaError(
+                f"'{spec.name}' alanı maksimum {spec.max_chars} karakter sınırını "
+                f"aşıyor ({len(value)} karakter)."
+            )
+        cleaned_fields[spec.name] = value
+
+    caption_body = output.caption_body.strip()
+    if manifest.caption_rules.required and not caption_body:
+        raise VariationSchemaError("caption_body alanı zorunludur ve boş olamaz.")
+
+    cleaned_hashtags = merge_hashtags(
+        (),
+        output.hashtags,
+        max_hashtags=max(manifest.caption_rules.max_hashtags, 0),
+    )
+
+    return VariationOutput(
+        text_fields=cleaned_fields,
+        caption_body=caption_body,
+        hashtags=cleaned_hashtags,
+    )
+
+
+def build_generated_props(
+    branch: BranchAccount,
+    manifest: ConceptManifest,
+    shared_params: Mapping[str, Any],
+    validated_output: VariationOutput,
+    caption_text: str,
+) -> dict[str, Any]:
+    """Render ve önizleme için birleşik generated_props yapısını oluşturur."""
+    return {
+        "concept_code": manifest.code,
+        "concept_version": manifest.version,
+        "composition_id": manifest.renderer_composition_id,
+        "shared_params": dict(shared_params),
+        "text_fields": dict(validated_output.text_fields),
+        "brand_props": build_brand_props(branch, shared_params=shared_params),
+        "caption_body": validated_output.caption_body,
+        "caption_text": caption_text,
+        "hashtags": merge_hashtags(
+            branch.default_hashtags,
+            validated_output.hashtags,
+            max_hashtags=manifest.caption_rules.max_hashtags,
+        ),
+    }
+
+
+def _fit_text(text: str, max_chars: int) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[:max_chars]
+    return cleaned[: max_chars - 3].rstrip() + "..."
+
+
+class VariationProvider(ABC):
+    """Şube bazlı metin varyasyonu üreten sağlayıcı arayüzü."""
+
+    @abstractmethod
+    def generate(
+        self,
+        *,
+        branch: BranchAccount,
+        manifest: ConceptManifest,
+        shared_params: Mapping[str, Any],
+        avoid_texts: Sequence[str] = (),
+        attempt: int = 1,
+    ) -> VariationOutput:
+        """Verilen şube ve konsept manifesti için metin varyasyonu üretir."""
+
+
+class MockVariationProvider(VariationProvider):
+    """Çevrimdışı, sıfır maliyetli ve şubeye özel deterministik metin üreticisi."""
+
+    _ANGLE_PHRASES: tuple[str, ...] = (
+        "hedefe odaklı çalışma planıyla",
+        "birebir rehberlik ve deneme analiziyle",
+        "disiplinli konu tekrarıyla",
+        "güçlü akademik kadro desteğiyle",
+        "planlı soru çözüm seanslarıyla",
+    )
+
+    def generate(
+        self,
+        *,
+        branch: BranchAccount,
+        manifest: ConceptManifest,
+        shared_params: Mapping[str, Any],
+        avoid_texts: Sequence[str] = (),
+        attempt: int = 1,
+    ) -> VariationOutput:
+        district = branch.district.strip()
+        city = branch.city.strip()
+        tone = branch.tone_notes.strip() or "samimi ve motive edici"
+        variant_idx = (branch.id + attempt + len(avoid_texts)) % len(self._ANGLE_PHRASES)
+        angle = self._ANGLE_PHRASES[variant_idx]
+        retry_tag = f" [V{attempt}.{len(avoid_texts) + 1}]" if attempt > 1 or avoid_texts else ""
+
+        topic = str(
+            shared_params.get("occasion_name")
+            or shared_params.get("exam_name")
+            or shared_params.get("card_mode")
+            or manifest.name
+        ).strip()
+
+        text_fields: dict[str, str] = {}
+        for spec in manifest.text_fields:
+            if spec.name in ("headline", "intro_banner_text"):
+                candidate = f"{district}: {topic}{retry_tag}"
+            elif spec.name == "caption_hook":
+                candidate = f"{district} şubemizde {angle} yeni döneme hazırız.{retry_tag}"
+            elif spec.name == "subheadline":
+                candidate = f"{city} / {district} öğrencileri için özel program"
+            elif spec.name in ("body_or_quote", "mid_quote_text"):
+                candidate = (
+                    f"{branch.display_name} ile {district} merkezde {angle} "
+                    f"hedeflerine emin adımlarla ilerle.{retry_tag}"
+                )
+            elif spec.name in ("quote_author", "mid_quote_author"):
+                candidate = f"{district} Eğitim Kadrosu"
+            elif spec.name == "pill_tags":
+                candidate = f"#{branch.slug.replace('-', '')} #{manifest.code[:12]}"
+            elif spec.name == "footer_tagline":
+                candidate = f"{district} şubemizden bilgi alabilirsiniz."
+            else:
+                candidate = f"{district} {spec.label}{retry_tag}"
+
+            text_fields[spec.name] = _fit_text(candidate, spec.max_chars)
+
+        caption_body = (
+            f"{branch.display_name} ({district}/{city}) olarak {topic} kapsamında "
+            f"{angle} yanınızdayız. İletişim tonu: {tone}.{retry_tag}"
+        )
+
+        district_tag = re.sub(r"[^a-z0-9]", "", branch.slug.split("-")[0]) or "sube"
+        hashtags = [f"#{district_tag}egitim", "#yks2026", "#basari"]
+
+        return VariationOutput(
+            text_fields=text_fields,
+            caption_body=caption_body,
+            hashtags=hashtags,
+        )
+
+
+class HttpLLMVariationProvider(VariationProvider):
+    """httpx REST istemcisi ile Gemini, OpenAI-uyumlu veya Ollama uç noktalarını çağırır."""
+
+    def __init__(
+        self,
+        *,
+        provider: str,
+        api_key: str = "",
+        model: str = "",
+        base_url: str = "",
+        timeout_sec: float = 30.0,
+        client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.provider = provider.strip().lower()
+        self.api_key = api_key
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.timeout_sec = timeout_sec
+        self._client = client
+        self._transport = transport
+
+    def _build_prompts(
+        self,
+        *,
+        branch: BranchAccount,
+        manifest: ConceptManifest,
+        shared_params: Mapping[str, Any],
+        avoid_texts: Sequence[str],
+        attempt: int,
+    ) -> tuple[str, str]:
+        system_prompt = (
+            "Sen bir eğitim kurumu (dershane) sosyal medya metin yazarısın. "
+            "Yalnızca geçerli JSON üret. Şube logosu, telefon numarası, adres, renk veya "
+            "URL gibi sabit marka alanlarını üretme; bunları sistem veritabanından ekler. "
+            "JSON anahtarları: text_fields (nesne), caption_body (metin), hashtags (dizi)."
+        )
+        fields_desc = [
+            {
+                "name": f.name,
+                "label": f.label,
+                "required": f.required,
+                "max_chars": f.max_chars,
+            }
+            for f in manifest.text_fields
+        ]
+        user_payload: dict[str, Any] = {
+            "concept_code": manifest.code,
+            "concept_name": manifest.name,
+            "branch_context": {
+                "city": branch.city,
+                "district": branch.district,
+                "tone_notes": branch.tone_notes,
+            },
+            "shared_params": dict(shared_params),
+            "required_text_fields": fields_desc,
+            "max_hashtags": manifest.caption_rules.max_hashtags,
+            "attempt": attempt,
+        }
+        if avoid_texts:
+            user_payload["avoid_exact_texts"] = list(avoid_texts)
+        return system_prompt, json.dumps(user_payload, ensure_ascii=False)
+
+    def _post_json(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        if self._client is not None:
+            response = self._client.post(url, headers=headers, json=payload)
+            response.raise_for_status()
+            return response.json()
+
+        with httpx.Client(
+            timeout=self.timeout_sec,
+            transport=self._transport,
+        ) as client:
+            response = client.post(url, headers=headers, json=payload)
+            response.raise_for_status()
+            return response.json()
+
+    def _extract_raw_content(self, data: dict[str, Any]) -> str:
+        if self.provider == "gemini":
+            return data["candidates"][0]["content"]["parts"][0]["text"]
+        if self.provider in ("openai_compatible", "openai"):
+            return data["choices"][0]["message"]["content"]
+        if self.provider == "ollama":
+            return data["message"]["content"]
+        raise VariationProviderError(f"Desteklenmeyen LLM sağlayıcı: '{self.provider}'.")
+
+    def generate(
+        self,
+        *,
+        branch: BranchAccount,
+        manifest: ConceptManifest,
+        shared_params: Mapping[str, Any],
+        avoid_texts: Sequence[str] = (),
+        attempt: int = 1,
+    ) -> VariationOutput:
+        system_prompt, user_prompt = self._build_prompts(
+            branch=branch,
+            manifest=manifest,
+            shared_params=shared_params,
+            avoid_texts=avoid_texts,
+            attempt=attempt,
+        )
+
+        if self.provider == "gemini":
+            base = self.base_url or "https://generativelanguage.googleapis.com"
+            model = self.model or "gemini-2.0-flash"
+            url = f"{base}/v1beta/models/{model}:generateContent?key={self.api_key}"
+            headers = {"Content-Type": "application/json"}
+            payload: dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"parts": [{"text": user_prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"},
+            }
+        elif self.provider in ("openai_compatible", "openai"):
+            base = self.base_url or "https://api.openai.com/v1"
+            model = self.model or "gpt-4o-mini"
+            url = f"{base}/chat/completions"
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            }
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "response_format": {"type": "json_object"},
+            }
+        elif self.provider == "ollama":
+            base = self.base_url or "http://localhost:11434"
+            model = self.model or "llama3.1"
+            url = f"{base}/api/chat"
+            headers = {"Content-Type": "application/json"}
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "format": "json",
+                "stream": False,
+            }
+        else:
+            raise VariationProviderError(
+                f"Desteklenmeyen LLM sağlayıcı: '{self.provider}'."
+            )
+
+        try:
+            response_data = self._post_json(url, headers=headers, payload=payload)
+            raw_text = self._extract_raw_content(response_data)
+            cleaned_json = _CODE_FENCE_RE.sub("", raw_text.strip()).strip()
+            parsed = json.loads(cleaned_json)
+            return VariationOutput.model_validate(parsed)
+        except (
+            httpx.HTTPError,
+            KeyError,
+            IndexError,
+            TypeError,
+            json.JSONDecodeError,
+            ValidationError,
+        ) as exc:
+            raise VariationProviderError(
+                f"LLM sağlayıcı yanıtı alınamadı veya doğrulanamadı ({self.provider}): {exc}"
+            ) from exc
+
+
+def create_variation_provider(settings: Settings | None = None) -> VariationProvider:
+    """Yapılandırma ayarlarına göre uygun VariationProvider örneğini oluşturur."""
+    active = settings or get_settings()
+    if active.llm_provider == "mock":
+        return MockVariationProvider()
+    base_url = active.llm_base_url or (
+        active.ollama_base_url if active.llm_provider == "ollama" else ""
+    )
+    return HttpLLMVariationProvider(
+        provider=active.llm_provider,
+        api_key=active.llm_api_key.get_secret_value(),
+        model=active.llm_model,
+        base_url=base_url,
+        timeout_sec=active.llm_timeout_sec,
+    )
+
+
+class VariationService:
+    """CampaignBatch içindeki şubeler için metin üretimi ve kopya koruma servisi."""
+
+    def __init__(
+        self,
+        provider: VariationProvider,
+        *,
+        max_duplicate_retries: int = 2,
+    ) -> None:
+        self.provider = provider
+        self.max_duplicate_retries = max_duplicate_retries
+
+    def generate_for_batch(
+        self,
+        conn: sqlite3.Connection,
+        batch_id: int,
+        *,
+        now: datetime | None = None,
+    ) -> BatchVariationResult:
+        """Partideki bekleyen işler için özgün metinler üretir; çakışmada tekrar dener."""
+        batch_row = conn.execute(
+            "SELECT * FROM campaign_batches WHERE id = ?",
+            (batch_id,),
+        ).fetchone()
+        if batch_row is None:
+            raise VariationError(f"Üretim partisi bulunamadı (batch_id={batch_id}).")
+
+        batch = CampaignBatch.from_row(batch_row)
+        manifest = get_template_manifest(conn, batch.concept_code)
+        primary_field = get_primary_text_field_name(manifest)
+
+        job_rows = conn.execute(
+            "SELECT * FROM content_jobs WHERE batch_id = ? ORDER BY id ASC",
+            (batch_id,),
+        ).fetchall()
+        jobs = [ContentJob.from_row(row) for row in job_rows]
+
+        seen_primary: set[str] = set()
+        seen_captions: set[str] = set()
+        target_statuses = {
+            JobStatus.TASLAK,
+            JobStatus.REVIZE_GEREKLI,
+            JobStatus.HATA,
+        }
+
+        for existing_job in jobs:
+            if existing_job.status not in target_statuses:
+                p_val = existing_job.text_fields.get(primary_field, "")
+                if p_val:
+                    seen_primary.add(normalize_for_dedup(p_val))
+                c_val = str(
+                    existing_job.generated_props.get("caption_body")
+                    or existing_job.caption
+                )
+                if c_val:
+                    seen_captions.add(normalize_for_dedup(c_val))
+
+        results: list[BranchVariationResult] = []
+        for job in jobs:
+            if job.status not in target_statuses:
+                continue
+
+            finished_result = self._generate_for_single_job(
+                conn,
+                job=job,
+                batch=batch,
+                manifest=manifest,
+                primary_field=primary_field,
+                seen_primary=seen_primary,
+                seen_captions=seen_captions,
+                initial_avoid_texts=(),
+                now=now,
+            )
+            results.append(finished_result)
+
+        return BatchVariationResult(batch_id=batch_id, results=results)
+
+    def generate_for_job(
+        self,
+        conn: sqlite3.Connection,
+        job_id: int,
+        *,
+        now: datetime | None = None,
+    ) -> BranchVariationResult:
+        """Tek bir şube işi için kopya-korumalı metin yeniden üretimi yapar."""
+        row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise VariationError(f"İçerik işi bulunamadı (job_id={job_id}).")
+
+        job = ContentJob.from_row(row)
+        if job.status == JobStatus.RENDER_KUYRUKTA:
+            raise InvalidTransitionError(
+                "Render kuyruğundaki iş için metin yeniden üretilemez."
+            )
+
+        batch_row = conn.execute(
+            "SELECT * FROM campaign_batches WHERE id = ?",
+            (job.batch_id,),
+        ).fetchone()
+        if batch_row is None:
+            raise VariationError(f"Üretim partisi bulunamadı (batch_id={job.batch_id}).")
+
+        batch = CampaignBatch.from_row(batch_row)
+        manifest = get_template_manifest(conn, batch.concept_code)
+        primary_field = get_primary_text_field_name(manifest)
+        timestamp = now or datetime.now(timezone.utc)
+
+        initial_avoid_texts: list[str] = []
+        old_primary = job.text_fields.get(primary_field, "").strip()
+        if old_primary:
+            initial_avoid_texts.append(old_primary)
+        old_caption_body = str(
+            job.generated_props.get("caption_body") or job.caption or ""
+        ).strip()
+        if old_caption_body and old_caption_body not in initial_avoid_texts:
+            initial_avoid_texts.append(old_caption_body)
+
+        if job.status == JobStatus.METIN_HAZIR:
+            job = job.transition_to(
+                JobStatus.REVIZE_GEREKLI,
+                note="Tek şube yeniden üretim istendi.",
+                now=timestamp,
+            )
+            _persist_job_update(conn, job)
+        elif job.status in (
+            JobStatus.RENDER_EDILDI,
+            JobStatus.ONAYLANDI,
+            JobStatus.PAYLASILDI,
+        ):
+            job = job.transition_to(
+                JobStatus.REVIZE_GEREKLI,
+                by_operator=True,
+                note="Tek şube yeniden üretim istendi.",
+                now=timestamp,
+            )
+            _persist_job_update(conn, job)
+
+        sibling_rows = conn.execute(
+            "SELECT * FROM content_jobs WHERE batch_id = ? AND id != ? ORDER BY id ASC",
+            (batch.id, job_id),
+        ).fetchall()
+        seen_primary: set[str] = set()
+        seen_captions: set[str] = set()
+        for sib_row in sibling_rows:
+            sib = ContentJob.from_row(sib_row)
+            if sib.status in (JobStatus.TASLAK, JobStatus.HATA):
+                continue
+            p_val = sib.text_fields.get(primary_field, "")
+            if p_val:
+                seen_primary.add(normalize_for_dedup(p_val))
+            c_val = str(sib.generated_props.get("caption_body") or sib.caption)
+            if c_val:
+                seen_captions.add(normalize_for_dedup(c_val))
+
+        return self._generate_for_single_job(
+            conn,
+            job=job,
+            batch=batch,
+            manifest=manifest,
+            primary_field=primary_field,
+            seen_primary=seen_primary,
+            seen_captions=seen_captions,
+            initial_avoid_texts=initial_avoid_texts,
+            now=timestamp,
+        )
+
+    def _generate_for_single_job(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        job: ContentJob,
+        batch: CampaignBatch,
+        manifest: ConceptManifest,
+        primary_field: str,
+        seen_primary: set[str],
+        seen_captions: set[str],
+        initial_avoid_texts: Sequence[str],
+        now: datetime | None,
+    ) -> BranchVariationResult:
+        branch = get_branch(conn, job.branch_id)
+        timestamp = now or datetime.now(timezone.utc)
+        avoid_texts = list(initial_avoid_texts)
+        duplicate_seen = False
+        max_attempts = 1 + self.max_duplicate_retries
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                raw_output = self.provider.generate(
+                    branch=branch,
+                    manifest=manifest,
+                    shared_params=batch.shared_params,
+                    avoid_texts=tuple(avoid_texts),
+                    attempt=attempt,
+                )
+                validated = validate_variation_output(raw_output, manifest)
+            except VariationError as exc:
+                err_msg = str(exc)
+                updated_job = _mark_job_error(
+                    conn,
+                    job,
+                    error_msg=err_msg,
+                    now=timestamp,
+                )
+                return BranchVariationResult(
+                    job=updated_job,
+                    branch_id=branch.id,
+                    branch_slug=branch.slug,
+                    attempts=attempt,
+                    succeeded=False,
+                    duplicate_detected=duplicate_seen,
+                    error=err_msg,
+                )
+
+            primary_text = validated.text_fields.get(primary_field, "")
+            norm_primary = normalize_for_dedup(primary_text)
+            norm_caption = normalize_for_dedup(validated.caption_body)
+
+            is_primary_dup = bool(norm_primary) and norm_primary in seen_primary
+            is_caption_dup = bool(norm_caption) and norm_caption in seen_captions
+
+            if is_primary_dup or is_caption_dup:
+                duplicate_seen = True
+                for candidate in (primary_text, validated.caption_body):
+                    if candidate and candidate not in avoid_texts:
+                        avoid_texts.append(candidate)
+
+                if attempt < max_attempts:
+                    continue
+
+                dup_reason = (
+                    f"Kampanya içi kopya metin çakışması {max_attempts} denemede "
+                    f"çözülemedi ('{primary_field}' veya caption_body benzersiz değil)."
+                )
+                updated_job = _mark_job_revision_required(
+                    conn,
+                    job,
+                    reason=dup_reason,
+                    now=timestamp,
+                )
+                return BranchVariationResult(
+                    job=updated_job,
+                    branch_id=branch.id,
+                    branch_slug=branch.slug,
+                    attempts=attempt,
+                    succeeded=False,
+                    duplicate_detected=True,
+                    error=dup_reason,
+                )
+
+            final_hashtags = merge_hashtags(
+                branch.default_hashtags,
+                validated.hashtags,
+                max_hashtags=manifest.caption_rules.max_hashtags,
+            )
+            caption_text = compose_caption(
+                validated.caption_body,
+                branch,
+                manifest.caption_rules,
+                final_hashtags,
+            )
+            generated_props = build_generated_props(
+                branch,
+                manifest,
+                batch.shared_params,
+                validated,
+                caption_text,
+            )
+
+            updated_job = job.transition_to(
+                JobStatus.METIN_HAZIR,
+                note=f"Metin varyasyonu üretildi (deneme {attempt}).",
+                now=timestamp,
+            ).model_copy(
+                update={
+                    "text_fields": validated.text_fields,
+                    "caption": caption_text,
+                    "hashtags": final_hashtags,
+                    "generated_props": generated_props,
+                    "error_message": None,
+                    "error_log": None,
+                }
+            )
+            _persist_job_update(conn, updated_job)
+
+            if norm_primary:
+                seen_primary.add(norm_primary)
+            if norm_caption:
+                seen_captions.add(norm_caption)
+
+            return BranchVariationResult(
+                job=updated_job,
+                branch_id=branch.id,
+                branch_slug=branch.slug,
+                attempts=attempt,
+                succeeded=True,
+                duplicate_detected=duplicate_seen,
+            )
+
+        raise VariationError("Beklenmeyen varyasyon üretim durumu.")
+
+
+def _persist_job_update(conn: sqlite3.Connection, job: ContentJob) -> None:
+    timestamp_iso = (job.updated_at or datetime.now(timezone.utc)).isoformat()
+    history_payload = [entry.model_dump(mode="json") for entry in job.status_history]
+    with conn:
+        conn.execute(
+            """
+            UPDATE content_jobs
+            SET status = ?,
+                text_fields = ?,
+                caption = ?,
+                hashtags = ?,
+                generated_props_json = ?,
+                error_message = ?,
+                error_log = ?,
+                status_history = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                job.status.value,
+                json.dumps(job.text_fields, ensure_ascii=False),
+                job.caption,
+                json.dumps(job.hashtags, ensure_ascii=False),
+                job.generated_props_json,
+                job.error_message,
+                job.error_log,
+                json.dumps(history_payload, ensure_ascii=False),
+                timestamp_iso,
+                job.id,
+            ),
+        )
+
+
+def _mark_job_error(
+    conn: sqlite3.Connection,
+    job: ContentJob,
+    *,
+    error_msg: str,
+    now: datetime,
+) -> ContentJob:
+    if can_transition(job.status, JobStatus.HATA):
+        updated = job.transition_to(JobStatus.HATA, note=error_msg, now=now)
+    else:
+        updated = job.model_copy(
+            update={
+                "error_message": error_msg,
+                "error_log": error_msg,
+                "updated_at": now,
+            }
+        )
+    _persist_job_update(conn, updated)
+    return updated
+
+
+def _mark_job_revision_required(
+    conn: sqlite3.Connection,
+    job: ContentJob,
+    *,
+    reason: str,
+    now: datetime,
+) -> ContentJob:
+    if can_transition(job.status, JobStatus.REVIZE_GEREKLI):
+        updated = job.transition_to(JobStatus.REVIZE_GEREKLI, note=reason, now=now)
+    else:
+        updated = job.model_copy(
+            update={
+                "error_message": reason,
+                "error_log": reason,
+                "updated_at": now,
+            }
+        )
+    _persist_job_update(conn, updated)
+    return updated

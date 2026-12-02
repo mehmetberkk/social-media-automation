@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Yeni Kampanya / Üret — Yerel İçerik Stüdyosu{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Yeni Kampanya / Üret</h1>
+    <p class="page-subtitle">Konsept seçin, ortak kampanya parametrelerini doldurun ve hedef şubeler için özgün metinler üretin.</p>
+  </div>
+</div>
+
+{% if error_message %}
+<div class="alert alert-error" role="alert">{{ error_message }}</div>
+{% endif %}
+
+{% if templates %}
+<form method="post" action="/batches" enctype="multipart/form-data">
+  <article>
+    <div class="grid">
+      <label>
+        Konsept Şablonu *
+        <select
+          name="concept_code"
+          id="concept-select"
+          hx-get="/batches/template-fields"
+          hx-target="#template-dynamic-section"
+          hx-swap="innerHTML"
+          hx-trigger="change"
+        >
+          {% for tpl in templates %}
+          <option value="{{ tpl.code }}" {% if selected_template and tpl.code == selected_template.code %}selected{% endif %}>
+            {{ tpl.name }} ({{ tpl.media_type | media_type_badge }} &middot; {{ tpl.width }}x{{ tpl.height }})
+          </option>
+          {% endfor %}
+        </select>
+      </label>
+
+      <label>
+        Hedef Yayın Tarihi *
+        <input type="date" name="target_date" required value="{{ target_date }}" />
+      </label>
+    </div>
+  </article>
+
+  <div id="template-dynamic-section">
+    {% if manifest %}
+      {% include "batches/_template_fields.html" %}
+    {% endif %}
+  </div>
+
+  <div style="margin-top: 1.25rem; display: flex; gap: 0.75rem;">
+    <button type="submit">Şube Varyasyonlarını Üret</button>
+    <a href="/" role="button" class="outline secondary">Vazgeç</a>
+  </div>
+</form>
+{% else %}
+<article>
+  <p>Sistemde senkronize edilmiş konsept şablonu bulunamadı. <code>templates/*/template.json</code> dosyalarını kontrol edin.</p>
+</article>
+{% endif %}
+{% endblock %}

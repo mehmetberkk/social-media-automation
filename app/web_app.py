@@ -1,0 +1,372 @@
+"""FastAPI uygulama fabrikası, lifespan yaşam döngüsü ve güvenli medya sunumu."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import sqlite3
+import subprocess
+from collections.abc import Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from app.config import (
+    BASE_DIR,
+    DATA_DIR,
+    LOGOS_DIR,
+    TEMPLATES_DIR,
+    Settings,
+    ensure_directories,
+    get_settings,
+)
+from app.db.database import get_connection, initialize_database
+from app.db.models import JobStatus, MediaType
+from app.services.branch_service import BranchNotFoundError, get_branch
+from app.services.publisher import LocalPanelPublisher, PublisherAdapter
+from app.services.render_worker import RemotionRenderer, RenderWorker
+from app.services.template_registry import sync_templates
+from app.services.variation_agent import VariationService, create_variation_provider
+
+_WEB_DIR = Path(__file__).resolve().parent / "web"
+_TEMPLATES_HTML_DIR = _WEB_DIR / "templates"
+_STATIC_DIR = _WEB_DIR / "static"
+
+_MEDIA_MIME_TYPES: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+}
+
+_STATUS_LABELS: dict[str, str] = {
+    JobStatus.TASLAK.value: "Taslak",
+    JobStatus.METIN_HAZIR.value: "Metin Hazır",
+    JobStatus.RENDER_KUYRUKTA.value: "Render Kuyrukta",
+    JobStatus.RENDER_EDILDI.value: "Render Edildi",
+    JobStatus.ONAYLANDI.value: "Onaylandı",
+    JobStatus.PAYLASILDI.value: "Paylaşıldı",
+    JobStatus.REVIZE_GEREKLI.value: "Revize Gerekli",
+    JobStatus.HATA.value: "Hata",
+}
+
+_STATUS_CSS_CLASSES: dict[str, str] = {
+    JobStatus.TASLAK.value: "badge-taslak",
+    JobStatus.METIN_HAZIR.value: "badge-metin-hazir",
+    JobStatus.RENDER_KUYRUKTA.value: "badge-kuyrukta",
+    JobStatus.RENDER_EDILDI.value: "badge-render-edildi",
+    JobStatus.ONAYLANDI.value: "badge-onaylandi",
+    JobStatus.PAYLASILDI.value: "badge-paylasildi",
+    JobStatus.REVIZE_GEREKLI.value: "badge-revize",
+    JobStatus.HATA.value: "badge-hata",
+}
+
+
+def default_folder_opener(target: Path) -> None:
+    """Windows Gezgini'ni hedef dosya seçili veya hedef klasör açık biçimde başlatır."""
+    resolved = target.resolve()
+    if resolved.is_file():
+        subprocess.Popen(["explorer", "/select,", str(resolved)])
+    else:
+        subprocess.Popen(["explorer", str(resolved)])
+
+
+@dataclass
+class AppContext:
+    """Uygulama genelinde paylaşılan yol, servis ve şablon motoru bağlamı."""
+
+    db_path: Path
+    exports_dir: Path
+    templates_dir: Path
+    logos_dir: Path
+    campaign_assets_dir: Path
+    base_dir: Path
+    variation_service: VariationService
+    render_worker: RenderWorker
+    publisher: PublisherAdapter
+    folder_opener: Callable[[Path], None]
+    jinja: Jinja2Templates
+    settings: Settings
+    start_worker: bool = True
+
+
+def get_ctx(request: Request) -> AppContext:
+    """Aktif FastAPI uygulamasının AppContext nesnesini döndürür."""
+    return request.app.state.ctx
+
+
+def get_db(request: Request) -> Iterator[sqlite3.Connection]:
+    """İstek ömrü boyunca WAL etkin SQLite bağlantısı sağlar ve güvenle kapatır."""
+    ctx = get_ctx(request)
+    conn = get_connection(ctx.db_path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def open_db(ctx: AppContext) -> Iterator[sqlite3.Connection]:
+    """Çağrıldığı iş parçacığında SQLite bağlantısı açar ve blok çıkışında kapatır."""
+    conn = get_connection(ctx.db_path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def media_type_badge(media_type: MediaType | str | None) -> str:
+    """Medya tipini kullanıcı dostu kısa Türkçe rozet etiketine dönüştürür."""
+    raw = media_type.value if isinstance(media_type, MediaType) else str(media_type or "")
+    if raw == MediaType.POST.value:
+        return "Post"
+    if raw == MediaType.REELS.value:
+        return "Reels"
+    if raw in (MediaType.VIDEO_STORY.value, MediaType.STATIC_STORY.value):
+        return "Hikaye"
+    return raw or "İçerik"
+
+
+def status_label(status: JobStatus | str | None) -> str:
+    """İş durumunu Türkçe gösterim etiketine çevirir."""
+    raw = status.value if isinstance(status, JobStatus) else str(status or "")
+    return _STATUS_LABELS.get(raw, raw)
+
+
+def status_css_class(status: JobStatus | str | None) -> str:
+    """İş durumu için CSS rozet sınıfını döndürür."""
+    raw = status.value if isinstance(status, JobStatus) else str(status or "")
+    return _STATUS_CSS_CLASSES.get(raw, "badge-taslak")
+
+
+def format_dt(value: datetime | str | None) -> str:
+    """ISO tarih/saat bilgisini okunabilir DD.MM.YYYY HH:MM biçimine çevirir."""
+    if not value:
+        return ""
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    else:
+        dt = value
+    if dt.tzinfo is not None:
+        dt = dt.astimezone()
+    return dt.strftime("%d.%m.%Y %H:%M")
+
+
+def is_video_path(path_value: str | Path | None) -> bool:
+    """Verilen dosya yolunun video uzantılı olup olmadığını döndürür."""
+    if not path_value:
+        return False
+    return Path(str(path_value)).suffix.lower() in {".mp4", ".mov", ".webm"}
+
+
+def to_json_pretty(value: Any) -> str:
+    """JSON form alanları için okunaklı string temsili üretir."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def _create_jinja_templates() -> Jinja2Templates:
+    templates = Jinja2Templates(directory=str(_TEMPLATES_HTML_DIR))
+    templates.env.filters["media_type_badge"] = media_type_badge
+    templates.env.filters["status_label"] = status_label
+    templates.env.filters["status_css_class"] = status_css_class
+    templates.env.filters["format_dt"] = format_dt
+    templates.env.filters["is_video_path"] = is_video_path
+    templates.env.filters["to_json_pretty"] = to_json_pretty
+    return templates
+
+
+def _guess_media_type(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in _MEDIA_MIME_TYPES:
+        return _MEDIA_MIME_TYPES[ext]
+    guessed = mimetypes.guess_type(str(path))[0]
+    return guessed or "application/octet-stream"
+
+
+def create_app(
+    *,
+    db_path: Path | None = None,
+    exports_dir: Path | None = None,
+    templates_dir: Path | None = None,
+    logos_dir: Path | None = None,
+    campaign_assets_dir: Path | None = None,
+    base_dir: Path | None = None,
+    variation_service: VariationService | None = None,
+    render_worker: RenderWorker | None = None,
+    publisher: PublisherAdapter | None = None,
+    folder_opener: Callable[[Path], None] | None = None,
+    settings: Settings | None = None,
+    start_worker: bool = True,
+) -> FastAPI:
+    """Test ve üretim için bağımlılıkları enjekte edilebilir FastAPI uygulaması üretir."""
+    active_settings = settings or get_settings()
+    resolved_base_dir = Path(base_dir) if base_dir is not None else BASE_DIR
+    resolved_db_path = Path(db_path) if db_path is not None else active_settings.db_path
+    resolved_exports_dir = (
+        Path(exports_dir) if exports_dir is not None else active_settings.exports_dir
+    )
+    resolved_templates_dir = (
+        Path(templates_dir) if templates_dir is not None else TEMPLATES_DIR
+    )
+    resolved_logos_dir = Path(logos_dir) if logos_dir is not None else LOGOS_DIR
+    resolved_campaign_assets_dir = (
+        Path(campaign_assets_dir)
+        if campaign_assets_dir is not None
+        else DATA_DIR / "campaign_assets"
+    )
+
+    active_publisher = publisher or LocalPanelPublisher(exports_dir=resolved_exports_dir)
+    active_variation = variation_service or VariationService(
+        create_variation_provider(active_settings)
+    )
+    active_worker = render_worker or RenderWorker(
+        db_path=resolved_db_path,
+        renderer=RemotionRenderer(base_dir=resolved_base_dir),
+        exports_dir=resolved_exports_dir,
+        publisher=active_publisher
+        if isinstance(active_publisher, LocalPanelPublisher)
+        else LocalPanelPublisher(exports_dir=resolved_exports_dir),
+    )
+    active_opener = folder_opener or default_folder_opener
+
+    ctx = AppContext(
+        db_path=resolved_db_path,
+        exports_dir=resolved_exports_dir,
+        templates_dir=resolved_templates_dir,
+        logos_dir=resolved_logos_dir,
+        campaign_assets_dir=resolved_campaign_assets_dir,
+        base_dir=resolved_base_dir,
+        variation_service=active_variation,
+        render_worker=active_worker,
+        publisher=active_publisher,
+        folder_opener=active_opener,
+        jinja=_create_jinja_templates(),
+        settings=active_settings,
+        start_worker=start_worker,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI):
+        ensure_directories(ctx.settings)
+        for directory in (
+            ctx.db_path.parent,
+            ctx.exports_dir,
+            ctx.logos_dir,
+            ctx.campaign_assets_dir,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        conn = initialize_database(ctx.db_path)
+        try:
+            sync_templates(conn, templates_dir=ctx.templates_dir)
+        finally:
+            conn.close()
+
+        if ctx.start_worker:
+            ctx.render_worker.start()
+        try:
+            yield
+        finally:
+            ctx.render_worker.stop()
+
+    app = FastAPI(title="Yerel İçerik Stüdyosu", lifespan=lifespan)
+    app.state.ctx = ctx
+
+    if _STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+
+    @app.get("/health")
+    def healthcheck() -> dict[str, str]:
+        """Yerel sunucu hazırlık kontrolü uç noktası."""
+        return {"status": "ok"}
+
+    @app.get("/jobs/{job_id}/media")
+    def serve_job_media(
+        job_id: int,
+        request: Request,
+    ) -> FileResponse:
+        """Render edilmiş görsel veya videoyu path traversal korumasıyla sunar."""
+        active_ctx = get_ctx(request)
+        with open_db(active_ctx) as conn:
+            row = conn.execute(
+                "SELECT output_media_path FROM content_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+        if row is None or not row["output_media_path"]:
+            raise HTTPException(status_code=404, detail="İş medyası bulunamadı.")
+
+        raw_path = Path(str(row["output_media_path"]))
+        candidate = (
+            raw_path if raw_path.is_absolute() else active_ctx.base_dir / raw_path
+        ).resolve()
+        exports_root = active_ctx.exports_dir.resolve()
+        if not candidate.is_relative_to(exports_root):
+            raise HTTPException(status_code=403, detail="Yetkisiz medya yolu.")
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Medya dosyası diskte bulunamadı.")
+
+        return FileResponse(
+            path=candidate,
+            media_type=_guess_media_type(candidate),
+            filename=candidate.name,
+        )
+
+    @app.get("/branches/{branch_id}/logo/{variant}")
+    def serve_branch_logo(
+        branch_id: int,
+        variant: Literal["light", "dark"],
+        request: Request,
+    ) -> FileResponse:
+        """Şubeye ait açık veya koyu zemin logosunu path traversal korumasıyla sunar."""
+        active_ctx = get_ctx(request)
+        with open_db(active_ctx) as conn:
+            try:
+                branch = get_branch(conn, branch_id)
+            except BranchNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        raw_logo = branch.logo_path if variant == "light" else branch.logo_dark_path
+        if not raw_logo or not raw_logo.strip():
+            raise HTTPException(status_code=404, detail="Şube logosu tanımlı değil.")
+
+        raw_path = Path(raw_logo.strip())
+        candidate = (
+            raw_path if raw_path.is_absolute() else active_ctx.base_dir / raw_path
+        ).resolve()
+        logos_root = active_ctx.logos_dir.resolve()
+        if not candidate.is_relative_to(logos_root):
+            raise HTTPException(status_code=403, detail="Yetkisiz logo yolu.")
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Logo dosyası diskte bulunamadı.")
+
+        return FileResponse(
+            path=candidate,
+            media_type=_guess_media_type(candidate),
+            filename=candidate.name,
+        )
+
+    from app.routes import batches, branches, dashboard
+
+    app.include_router(dashboard.router)
+    app.include_router(batches.router)
+    app.include_router(branches.router)
+
+    return app

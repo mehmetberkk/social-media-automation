@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}Dağıtım Panosu — Yerel İçerik Stüdyosu{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Günlük Dağıtım Panosu</h1>
+    <p class="page-subtitle">Şu hesaba şu atılacak — render edilen içerikleri önizleyin, açıklamasını kopyalayın ve paylaşım durumunu işaretleyin.</p>
+  </div>
+  <div>
+    <a href="/batches/new" role="button">+ Yeni Kampanya / Üret</a>
+  </div>
+</div>
+
+<section class="filter-bar">
+  <form method="get" action="/" class="filter-grid">
+    <label>
+      Tarih
+      <input type="date" name="target_date" value="{{ filters.target_date }}" />
+    </label>
+
+    <label>
+      Şube
+      <select name="branch_id">
+        <option value="">Tümü</option>
+        {% for b in branches %}
+        <option value="{{ b.id }}" {% if filters.branch_id == b.id %}selected{% endif %}>
+          {{ b.display_name }} (@{{ b.handle }})
+        </option>
+        {% endfor %}
+      </select>
+    </label>
+
+    <label>
+      Konsept
+      <select name="concept_code">
+        <option value="">Tümü</option>
+        {% for tpl in templates %}
+        <option value="{{ tpl.code }}" {% if filters.concept_code == tpl.code %}selected{% endif %}>
+          {{ tpl.name }}
+        </option>
+        {% endfor %}
+      </select>
+    </label>
+
+    <label>
+      Durum
+      <select name="status">
+        <option value="all" {% if filters.status == 'all' %}selected{% endif %}>Tümü</option>
+        <option value="pending" {% if filters.status == 'pending' %}selected{% endif %}>Bekleyenler</option>
+        <option value="published" {% if filters.status == 'published' %}selected{% endif %}>Paylaşılanlar</option>
+        <option value="error" {% if filters.status == 'error' %}selected{% endif %}>Hatalılar</option>
+      </select>
+    </label>
+
+    <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
+      <button type="submit" style="margin: 0; width: auto;">Filtrele</button>
+      <a href="/?target_date=all" role="button" class="outline secondary" style="margin: 0;">Tüm Tarihler</a>
+      <a href="/?target_date={{ filters.today }}" role="button" class="outline secondary" style="margin: 0;">Bugün</a>
+    </div>
+  </form>
+</section>
+
+{% if cards %}
+<div class="cards-grid">
+  {% for item in cards %}
+    {% include "dashboard/_job_card.html" %}
+  {% endfor %}
+</div>
+{% else %}
+<article>
+  <p>Seçilen filtrelere uygun içerik işi bulunamadı.</p>
+  <div style="display: flex; gap: 0.6rem; flex-wrap: wrap;">
+    <a href="/?target_date=all" role="button" class="outline">Tüm Tarihleri Göster</a>
+    <a href="/batches/new" role="button">Yeni Kampanya Oluştur</a>
+  </div>
+</article>
+{% endif %}
+{% endblock %}

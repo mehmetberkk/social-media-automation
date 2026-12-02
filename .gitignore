@@ -1,0 +1,14 @@
+data/studio.db
+data/studio.db-wal
+data/studio.db-shm
+exports/
+.env
+renderer/node_modules/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+assets/
+screenshots/
+specs/
+plans/
