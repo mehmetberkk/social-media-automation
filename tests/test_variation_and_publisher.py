@@ -279,7 +279,7 @@ def test_duplicate_detection_retries_and_marks_unresolved_job_as_revize_gerekli(
     assert res_ok.results[1].duplicate_detected is True
     assert res_ok.results[1].job.text_fields["headline"] == "Çankaya Özel Başlık"
 
-    # 2. Senaryo: 2 yeniden deneme sonunda da çözülemiyor -> sadece çakışan iş REVIZE_GEREKLI
+    # 2. Senaryo: Varsayılan 3 yeniden deneme (toplam 4 deneme) sonunda da çözülemiyor -> REVIZE_GEREKLI
     batch_fail = insert_batch(
         db_conn,
         concept_code="editorial_card_post",
@@ -289,10 +289,9 @@ def test_duplicate_detection_retries_and_marks_unresolved_job_as_revize_gerekli(
     for branch in branches:
         insert_job(db_conn, batch_id=batch_fail, branch_id=branch.id)
 
-    res_fail = VariationService(
-        _PersistentDuplicateStubProvider(),
-        max_duplicate_retries=2,
-    ).generate_for_batch(db_conn, batch_fail)
+    service_default = VariationService(_PersistentDuplicateStubProvider())
+    assert service_default.max_duplicate_retries == 3
+    res_fail = service_default.generate_for_batch(db_conn, batch_fail)
 
     assert res_fail.ready_count == 2
     assert res_fail.revision_required_count == 1
@@ -300,10 +299,18 @@ def test_duplicate_detection_retries_and_marks_unresolved_job_as_revize_gerekli(
     assert by_slug["kadikoy-sube"].job.status == JobStatus.METIN_HAZIR
     assert by_slug["bornova-sube"].job.status == JobStatus.METIN_HAZIR
     cankaya_item = by_slug["cankaya-sube"]
-    assert cankaya_item.attempts == 3
+    assert cankaya_item.attempts == 4
     assert cankaya_item.job.status == JobStatus.REVIZE_GEREKLI
     assert cankaya_item.job.error_log is not None
     assert "kopya" in cankaya_item.job.error_log.lower()
+
+    history_rows = db_conn.execute(
+        "SELECT from_status, to_status, actor FROM job_status_history WHERE job_id = ?",
+        (cankaya_item.job.id,),
+    ).fetchall()
+    assert len(history_rows) == 1
+    assert history_rows[0]["to_status"] == JobStatus.REVIZE_GEREKLI.value
+    assert history_rows[0]["actor"] == "system"
 
 
 def test_http_llm_provider_supports_gemini_openai_and_ollama_via_mock_transport(
@@ -516,6 +523,29 @@ def test_local_panel_publisher_delivers_files_and_enforces_mark_published_state_
     assert meta_after_publish["status"] == JobStatus.PAYLASILDI.value
     assert meta_after_publish["published_at"] == publish_time.isoformat()
 
+    pub_record = db_conn.execute(
+        "SELECT * FROM publication_records WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    assert pub_record is not None
+    assert pub_record["adapter_name"] == "local_panel"
+    assert pub_record["output_dir"] == str(expected_dir)
+    assert pub_record["published_at"] == publish_time.isoformat()
+
+    pub_history = db_conn.execute(
+        """
+        SELECT from_status, to_status, actor
+        FROM job_status_history
+        WHERE job_id = ?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (job_id,),
+    ).fetchone()
+    assert pub_history is not None
+    assert pub_history["from_status"] == JobStatus.ONAYLANDI.value
+    assert pub_history["to_status"] == JobStatus.PAYLASILDI.value
+    assert pub_history["actor"] == "operator"
+
 
 def test_legacy_content_jobs_migration_adds_new_columns_safely(tmp_path: Path) -> None:
     db_file = tmp_path / "eski_jobs.db"
@@ -559,7 +589,7 @@ def test_legacy_content_jobs_migration_adds_new_columns_safely(tmp_path: Path) -
             row["name"]
             for row in conn.execute("PRAGMA table_info(content_jobs)").fetchall()
         }
-        assert {"generated_props_json", "output_dir", "error_log"}.issubset(cols)
+        assert {"generated_props_json", "output_dir", "error_log", "render_started_at"}.issubset(cols)
         loaded = ContentJob.from_row(
             conn.execute("SELECT * FROM content_jobs WHERE id = 1").fetchone()
         )

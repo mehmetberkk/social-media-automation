@@ -43,6 +43,7 @@ from app.services.template_registry import (
     set_template_active,
     set_template_overflow_validated,
     sync_templates,
+    validate_template_layout_constraints,
 )
 from tests.conftest import insert_batch, insert_concept, insert_job
 
@@ -770,3 +771,63 @@ def test_template_activation_gate_version_bump_and_missing_folder_deactivation(
     still_in_db = get_template(db_conn, "kampanya_post")
     assert still_in_db.is_active is False
     assert list_active_templates(db_conn) == []
+
+
+def test_template_layout_gate_blocks_overflow_and_safezone_violations(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    plugins_dir = tmp_path / "layout_gate_templates"
+    bad_zone_dir = plugins_dir / "unsafe_reel"
+    bad_zone_dir.mkdir(parents=True)
+    unsafe_manifest = _valid_manifest_dict(
+        "unsafe_reel",
+        media_type="reels",
+        width=1080,
+        height=1920,
+        duration_frames=450,
+        overflow_validated=True,
+        is_active=True,
+        text_fields=[
+            {
+                "name": "headline",
+                "label": "Aşırı Uzun Başlık",
+                "type": "text",
+                "required": True,
+                "max_chars": 350,
+                "max_lines": 2,
+            }
+        ],
+    )
+    unsafe_manifest["safe_zone"] = {"top": 100, "bottom": 120, "left": 20, "right": 20}
+    (bad_zone_dir / "template.json").write_text(
+        json.dumps(unsafe_manifest, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    sync_res = sync_templates(db_conn, plugins_dir)
+    assert len(sync_res.errors) == 1
+    assert "SafeZone" in sync_res.errors[0].error
+    stored = get_template(db_conn, "unsafe_reel")
+    assert stored.is_active is False
+    assert stored.overflow_validated is False
+
+    # Zorla overflow_validated=1 yapılsa bile aktivasyon kapısı engellemeli
+    set_template_overflow_validated(db_conn, "unsafe_reel", True)
+    with pytest.raises(TemplateActivationError, match="SafeZone"):
+        set_template_active(db_conn, "unsafe_reel", True)
+
+    after_fail = get_template(db_conn, "unsafe_reel")
+    assert after_fail.is_active is False
+
+    # Pilot şablonlar taşma ve SafeZone ön doğrulamasından geçmelidir
+    sync_templates(db_conn, TEMPLATES_DIR)
+    for code in (
+        "brand_overlay_post",
+        "editorial_card_post",
+        "exam_schedule_post",
+        "branded_reel_video",
+    ):
+        manifest = get_template_manifest(db_conn, code)
+        check = validate_template_layout_constraints(manifest)
+        assert check.is_valid is True, f"{code}: {check.errors}"

@@ -22,7 +22,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 from app.config import BASE_DIR, EXPORTS_DIR, RENDERER_DIR, get_settings
-from app.db.database import get_connection
+from app.db.database import get_connection, record_status_transition
 from app.db.models import (
     BranchAccount,
     CampaignBatch,
@@ -378,17 +378,46 @@ class RenderWorker:
         self._stop_event = threading.Event()
 
     def start(self) -> None:
-        """Arka plan tüketici thread'ini başlatır."""
+        """Arka plan tüketici thread'ini başlatır ve bekleyen kuyruk işlerini yeniden besler."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop_event.clear()
+            self._requeue_pending_jobs()
             self._thread = threading.Thread(
                 target=self._run_loop,
                 name="render-worker",
                 daemon=True,
             )
             self._thread.start()
+
+    def _requeue_pending_jobs(self) -> int:
+        """Henüz render'a başlanmamış RENDER_KUYRUKTA işlerini DB'den kuyruğa besler."""
+        if not self.db_path.is_file():
+            return 0
+        conn = get_connection(self.db_path)
+        try:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'content_jobs'"
+            ).fetchone()
+            if table_exists is None:
+                return 0
+            rows = conn.execute(
+                """
+                SELECT id
+                FROM content_jobs
+                WHERE status = ? AND render_started_at IS NULL
+                ORDER BY id ASC
+                """,
+                (JobStatus.RENDER_KUYRUKTA.value,),
+            ).fetchall()
+            requeued = 0
+            for row in rows:
+                self._queue.put(int(row["id"]))
+                requeued += 1
+            return requeued
+        finally:
+            conn.close()
 
     def stop(self, *, wait: bool = True, timeout: float | None = 10.0) -> None:
         """Tüketici thread'ine durma sinyali gönderir."""
@@ -446,8 +475,20 @@ class RenderWorker:
                 by_operator=by_operator,
                 note="Render kuyruğuna alındı.",
                 now=timestamp,
-            ).model_copy(update={"error_message": None, "error_log": None})
-            _persist_render_job(conn, updated)
+            ).model_copy(
+                update={
+                    "error_message": None,
+                    "error_log": None,
+                    "render_started_at": None,
+                }
+            )
+            _persist_render_job(
+                conn,
+                updated,
+                from_status=job.status,
+                actor="operator" if by_operator else "system",
+                note="Render kuyruğuna alındı.",
+            )
         else:
             updated = job
 
@@ -493,6 +534,14 @@ class RenderWorker:
                 )
 
                 render_props = _build_render_props(job, batch, branch)
+                started_at = datetime.now(timezone.utc) if now is None else timestamp
+                with conn:
+                    conn.execute(
+                        "UPDATE content_jobs SET render_started_at = ?, updated_at = ? WHERE id = ?",
+                        (started_at.isoformat(), started_at.isoformat(), job.id),
+                    )
+                job = job.model_copy(update={"render_started_at": started_at})
+
                 self.renderer.render(
                     job=job,
                     template=template,
@@ -508,11 +557,18 @@ class RenderWorker:
                     update={
                         "revision": job.revision + 1,
                         "output_media_path": str(target_path),
+                        "render_started_at": None,
                         "error_message": None,
                         "error_log": None,
                     }
                 )
-                _persist_render_job(conn, updated_job)
+                _persist_render_job(
+                    conn,
+                    updated_job,
+                    from_status=job.status,
+                    actor="system",
+                    note="Render tamamlandı.",
+                )
 
                 self.publisher.deliver(
                     updated_job,
@@ -529,21 +585,29 @@ class RenderWorker:
                 return ContentJob.from_row(refreshed)
             except Exception as exc:
                 err_msg = str(exc)
-                if can_transition(job.status, JobStatus.HATA):
+                transitioned = can_transition(job.status, JobStatus.HATA)
+                if transitioned:
                     failed_job = job.transition_to(
                         JobStatus.HATA,
                         note=err_msg,
                         now=timestamp,
-                    )
+                    ).model_copy(update={"render_started_at": None})
                 else:
                     failed_job = job.model_copy(
                         update={
+                            "render_started_at": None,
                             "error_message": err_msg,
                             "error_log": err_msg,
                             "updated_at": timestamp,
                         }
                     )
-                _persist_render_job(conn, failed_job)
+                _persist_render_job(
+                    conn,
+                    failed_job,
+                    from_status=job.status if transitioned else None,
+                    actor="system",
+                    note=err_msg if transitioned else None,
+                )
                 return failed_job
         finally:
             conn.close()
@@ -565,8 +629,17 @@ def _build_render_props(
     }
 
 
-def _persist_render_job(conn: sqlite3.Connection, job: ContentJob) -> None:
-    timestamp_iso = (job.updated_at or datetime.now(timezone.utc)).isoformat()
+def _persist_render_job(
+    conn: sqlite3.Connection,
+    job: ContentJob,
+    *,
+    from_status: JobStatus | None = None,
+    actor: str = "system",
+    note: str | None = None,
+) -> None:
+    timestamp = job.updated_at or datetime.now(timezone.utc)
+    timestamp_iso = timestamp.isoformat()
+    render_started_iso = job.render_started_at.isoformat() if job.render_started_at else None
     history_payload = [entry.model_dump(mode="json") for entry in job.status_history]
     with conn:
         conn.execute(
@@ -575,6 +648,7 @@ def _persist_render_job(conn: sqlite3.Connection, job: ContentJob) -> None:
             SET status = ?,
                 revision = ?,
                 output_media_path = ?,
+                render_started_at = ?,
                 error_message = ?,
                 error_log = ?,
                 status_history = ?,
@@ -585,6 +659,7 @@ def _persist_render_job(conn: sqlite3.Connection, job: ContentJob) -> None:
                 job.status.value,
                 job.revision,
                 job.output_media_path,
+                render_started_iso,
                 job.error_message,
                 job.error_log,
                 json.dumps(history_payload, ensure_ascii=False),
@@ -592,3 +667,13 @@ def _persist_render_job(conn: sqlite3.Connection, job: ContentJob) -> None:
                 job.id,
             ),
         )
+        if from_status is not None and from_status != job.status:
+            record_status_transition(
+                conn,
+                job_id=job.id,
+                from_status=from_status,
+                to_status=job.status,
+                actor=actor,
+                note=note,
+                created_at=timestamp,
+            )

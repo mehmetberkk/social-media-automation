@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from app.db.database import record_status_transition
 from app.db.models import CampaignBatch, ContentJob, InvalidTransitionError, JobStatus
 from app.routes._uploads import (
     CAMPAIGN_ASSET_EXTENSIONS,
@@ -148,8 +149,15 @@ def _compute_queue_summary(jobs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _persist_edited_job(conn: sqlite3.Connection, job: ContentJob) -> None:
-    timestamp_iso = (job.updated_at or datetime.now(timezone.utc)).isoformat()
+def _persist_edited_job(
+    conn: sqlite3.Connection,
+    job: ContentJob,
+    *,
+    transitions: list[tuple[JobStatus, JobStatus, str]] | None = None,
+    actor: str = "operator",
+) -> None:
+    timestamp = job.updated_at or datetime.now(timezone.utc)
+    timestamp_iso = timestamp.isoformat()
     history_payload = [entry.model_dump(mode="json") for entry in job.status_history]
     with conn:
         conn.execute(
@@ -179,6 +187,16 @@ def _persist_edited_job(conn: sqlite3.Connection, job: ContentJob) -> None:
                 job.id,
             ),
         )
+        for from_st, to_st, note in transitions or []:
+            record_status_transition(
+                conn,
+                job_id=job.id,
+                from_status=from_st,
+                to_status=to_st,
+                actor=actor,
+                note=note,
+                created_at=timestamp,
+            )
 
 
 @router.get("/new", response_class=HTMLResponse)
@@ -590,11 +608,15 @@ async def save_job_text_fields(
             raise HTTPException(status_code=400, detail=validation_error)
 
         timestamp = datetime.now(timezone.utc)
+        recorded_transitions: list[tuple[JobStatus, JobStatus, str]] = []
         if job.status in (JobStatus.TASLAK, JobStatus.REVIZE_GEREKLI, JobStatus.HATA):
             working_job = job.transition_to(
                 JobStatus.METIN_HAZIR,
                 note="Operatör tarafından elle düzenlendi.",
                 now=timestamp,
+            )
+            recorded_transitions.append(
+                (job.status, JobStatus.METIN_HAZIR, "Operatör tarafından elle düzenlendi.")
             )
         elif job.status in (
             JobStatus.RENDER_EDILDI,
@@ -610,6 +632,16 @@ async def save_job_text_fields(
                 JobStatus.METIN_HAZIR,
                 note="Operatör tarafından elle düzenlendi.",
                 now=timestamp,
+            )
+            recorded_transitions.append(
+                (job.status, JobStatus.REVIZE_GEREKLI, "Operatör metni yeniden düzenledi.")
+            )
+            recorded_transitions.append(
+                (
+                    JobStatus.REVIZE_GEREKLI,
+                    JobStatus.METIN_HAZIR,
+                    "Operatör tarafından elle düzenlendi.",
+                )
             )
         else:
             working_job = job.model_copy(update={"updated_at": timestamp})
@@ -636,7 +668,12 @@ async def save_job_text_fields(
                 "error_log": None,
             }
         )
-        _persist_edited_job(conn, updated_job)
+        _persist_edited_job(
+            conn,
+            updated_job,
+            transitions=recorded_transitions,
+            actor="operator",
+        )
 
     if request.headers.get("HX-Request") == "true":
         return ctx.jinja.TemplateResponse(

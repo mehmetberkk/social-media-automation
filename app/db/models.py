@@ -216,6 +216,19 @@ class BranchAccountBase(BaseModel):
         """Instagram kullanıcı adı takma özelliği."""
         return self.handle
 
+    @field_validator("slug", mode="before")
+    @classmethod
+    def _normalize_slug(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Kısa ad (slug) metin olmalıdır.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Kısa ad (slug) boş bırakılamaz.")
+        normalized = slugify_tr(cleaned)
+        if len(normalized) > 64:
+            normalized = normalized[:64].rstrip("-")
+        return normalized
+
     @field_validator("handle", mode="before")
     @classmethod
     def _normalize_handle(cls, value: Any) -> str:
@@ -398,6 +411,7 @@ class ContentJob(BaseModel):
     output_media_path: str | None = None
     output_caption_path: str | None = None
     output_metadata_path: str | None = None
+    render_started_at: datetime | None = None
     published_at: datetime | None = None
     status_history: list[StatusHistoryEntry] = Field(default_factory=list)
     created_at: datetime | None = None
@@ -441,6 +455,11 @@ class ContentJob(BaseModel):
             else list(row["status_history"])
         )
         history = [StatusHistoryEntry.model_validate(item) for item in raw_history]
+        render_started_at = (
+            datetime.fromisoformat(row["render_started_at"])
+            if "render_started_at" in keys and row["render_started_at"]
+            else None
+        )
         published_at = (
             datetime.fromisoformat(row["published_at"]) if row["published_at"] else None
         )
@@ -463,6 +482,7 @@ class ContentJob(BaseModel):
             output_media_path=row["output_media_path"],
             output_caption_path=row["output_caption_path"],
             output_metadata_path=row["output_metadata_path"],
+            render_started_at=render_started_at,
             published_at=published_at,
             status_history=history,
             created_at=created_at,

@@ -35,6 +35,67 @@ from app.web_app import AppContext, get_ctx, open_db
 
 router = APIRouter(prefix="/branches", tags=["branches"])
 
+_BRANCH_FIELD_LABELS_TR: dict[str, str] = {
+    "slug": "Kısa Ad (slug)",
+    "handle": "Instagram Kullanıcı Adı",
+    "ig_handle": "Instagram Kullanıcı Adı",
+    "display_name": "Görünen Ad",
+    "city": "İl",
+    "district": "İlçe",
+    "phone": "Telefon",
+    "phone_primary": "Birincil Telefon",
+    "phone_secondary": "İkincil Telefon",
+    "address": "Adres",
+    "application_url": "Başvuru Web Adresi",
+    "brand_tagline": "Marka Sloganı",
+    "primary_color": "Birincil Renk",
+    "secondary_color": "İkincil Renk",
+    "logo_path": "Logo Dosyası",
+    "logo_dark_path": "Koyu Zemin Logosu",
+    "tone_notes": "İletişim Tonu",
+    "default_hashtags": "Varsayılan Hashtag'ler",
+}
+
+
+def format_branch_validation_error(exc: Exception) -> str:
+    """Pydantic veya doğrulama hatalarını kullanıcı dostu Türkçe mesaja çevirir."""
+    if not isinstance(exc, ValidationError):
+        return str(exc)
+
+    messages: list[str] = []
+    for err in exc.errors():
+        loc = err.get("loc") or ()
+        field_key = str(loc[-1]) if loc else ""
+        label = _BRANCH_FIELD_LABELS_TR.get(field_key, field_key or "Form")
+        err_type = str(err.get("type") or "")
+        raw_msg = str(err.get("msg") or "")
+
+        if err_type == "value_error":
+            cleaned = raw_msg.removeprefix("Value error, ").strip()
+            messages.append(f"{label}: {cleaned}" if cleaned and not cleaned.startswith(label) else cleaned)
+        elif err_type == "string_pattern_mismatch":
+            if field_key in ("primary_color", "secondary_color"):
+                messages.append(f"{label}: geçerli bir #RRGGBB hex renk kodu olmalıdır (ör. #1E3A8A).")
+            elif field_key == "slug":
+                messages.append(f"{label}: yalnızca küçük harf, rakam ve tire (-) içerebilir.")
+            else:
+                messages.append(f"{label}: geçersiz biçim.")
+        elif err_type == "string_too_short":
+            messages.append(f"{label}: boş bırakılamaz.")
+        elif err_type == "string_too_long":
+            ctx_info = err.get("ctx") or {}
+            max_len = ctx_info.get("max_length")
+            if max_len:
+                messages.append(f"{label}: en fazla {max_len} karakter olabilir.")
+            else:
+                messages.append(f"{label}: çok uzun.")
+        elif err_type == "missing":
+            messages.append(f"{label}: zorunlu alandır.")
+        else:
+            messages.append(f"{label}: geçersiz değer.")
+
+    return " ".join(dict.fromkeys(messages)) or "Form bilgileri doğrulanamadı; lütfen alanları kontrol edin."
+
 
 def _form_str(form: Any, key: str, default: str = "") -> str:
     value = form.get(key)
@@ -207,9 +268,11 @@ async def create_branch_submit(
             city=_form_str(form, "city"),
             district=_form_str(form, "district"),
         )
-        slug_prefix = values["slug"] or (
-            slugify_tr(values["display_name"]) if values["display_name"] else "branch"
-        )
+        raw_slug_hint = values["slug"] or values["display_name"]
+        try:
+            slug_prefix = slugify_tr(raw_slug_hint) if raw_slug_hint else "branch"
+        except ValueError:
+            slug_prefix = "branch"
 
         logo_upload = _form_upload(form, "logo_file", "logo_path")
         logo_dark_upload = _form_upload(form, "logo_dark_file", "logo_dark_path")
@@ -264,7 +327,7 @@ async def create_branch_submit(
                 "mode": "create",
                 "branch": None,
                 "values": values,
-                "error_message": str(exc),
+                "error_message": format_branch_validation_error(exc),
             },
             status_code=400,
         )
@@ -320,7 +383,11 @@ async def update_branch_submit(
             city=_form_str(form, "city"),
             district=_form_str(form, "district"),
         )
-        slug_prefix = values["slug"] or existing.slug
+        raw_slug_hint = values["slug"] or existing.slug
+        try:
+            slug_prefix = slugify_tr(raw_slug_hint)
+        except ValueError:
+            slug_prefix = existing.slug
 
         logo_upload = _form_upload(form, "logo_file", "logo_path")
         logo_dark_upload = _form_upload(form, "logo_dark_file", "logo_dark_path")
@@ -381,7 +448,7 @@ async def update_branch_submit(
                 "mode": "edit",
                 "branch": existing,
                 "values": values,
-                "error_message": str(exc),
+                "error_message": format_branch_validation_error(exc),
             },
             status_code=400,
         )

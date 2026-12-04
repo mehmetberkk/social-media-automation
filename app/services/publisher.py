@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from app.config import EXPORTS_DIR
+from app.db.database import record_status_transition
 from app.db.models import (
     BranchAccount,
     ConceptTemplateRecord,
@@ -216,12 +217,31 @@ class LocalPanelPublisher(PublisherAdapter):
 
         job = ContentJob.from_row(row)
         timestamp = now or datetime.now(timezone.utc)
+        transition_note = note or "Yerel panel üzerinden paylaşıldı olarak işaretlendi."
         updated = job.transition_to(
             JobStatus.PAYLASILDI,
             by_operator=True,
-            note=note or "Yerel panel üzerinden paylaşıldı olarak işaretlendi.",
+            note=transition_note,
             now=timestamp,
         ).model_copy(update={"published_at": timestamp})
+
+        metadata_payload: dict[str, Any] = {
+            "job_id": job_id,
+            "adapter": self.adapter_name,
+            "note": transition_note,
+            "published_at": timestamp.isoformat(),
+        }
+        if updated.output_metadata_path:
+            meta_file = Path(updated.output_metadata_path)
+            if meta_file.is_file():
+                meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
+                meta_data["status"] = updated.status.value
+                meta_data["published_at"] = timestamp.isoformat()
+                meta_file.write_text(
+                    json.dumps(meta_data, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                metadata_payload = meta_data
 
         history_payload = [
             entry.model_dump(mode="json") for entry in updated.status_history
@@ -244,16 +264,29 @@ class LocalPanelPublisher(PublisherAdapter):
                     job_id,
                 ),
             )
-
-        if updated.output_metadata_path:
-            meta_file = Path(updated.output_metadata_path)
-            if meta_file.is_file():
-                meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
-                meta_data["status"] = updated.status.value
-                meta_data["published_at"] = timestamp.isoformat()
-                meta_file.write_text(
-                    json.dumps(meta_data, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
+            record_status_transition(
+                conn,
+                job_id=job_id,
+                from_status=job.status,
+                to_status=JobStatus.PAYLASILDI,
+                actor="operator",
+                note=transition_note,
+                created_at=timestamp,
+            )
+            conn.execute(
+                """
+                INSERT INTO publication_records (
+                    job_id, adapter_name, output_dir, media_path, published_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    self.adapter_name,
+                    updated.output_dir,
+                    updated.output_media_path,
+                    timestamp.isoformat(),
+                    json.dumps(metadata_payload, ensure_ascii=False),
+                ),
+            )
 
         return updated

@@ -274,7 +274,10 @@ def create_app(
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
-        conn = initialize_database(ctx.db_path)
+        conn = initialize_database(
+            ctx.db_path,
+            exports_dir=ctx.exports_dir,
+        )
         try:
             sync_templates(conn, templates_dir=ctx.templates_dir)
         finally:

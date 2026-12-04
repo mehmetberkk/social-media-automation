@@ -14,6 +14,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.config import Settings, get_settings
+from app.db.database import record_status_transition
 from app.db.models import (
     BranchAccount,
     CampaignBatch,
@@ -583,7 +584,7 @@ class VariationService:
         self,
         provider: VariationProvider,
         *,
-        max_duplicate_retries: int = 2,
+        max_duplicate_retries: int = 3,
     ) -> None:
         self.provider = provider
         self.max_duplicate_retries = max_duplicate_retries
@@ -697,24 +698,38 @@ class VariationService:
             initial_avoid_texts.append(old_caption_body)
 
         if job.status == JobStatus.METIN_HAZIR:
+            prev_status = job.status
             job = job.transition_to(
                 JobStatus.REVIZE_GEREKLI,
                 note="Tek şube yeniden üretim istendi.",
                 now=timestamp,
             )
-            _persist_job_update(conn, job)
+            _persist_job_update(
+                conn,
+                job,
+                from_status=prev_status,
+                actor="operator",
+                note="Tek şube yeniden üretim istendi.",
+            )
         elif job.status in (
             JobStatus.RENDER_EDILDI,
             JobStatus.ONAYLANDI,
             JobStatus.PAYLASILDI,
         ):
+            prev_status = job.status
             job = job.transition_to(
                 JobStatus.REVIZE_GEREKLI,
                 by_operator=True,
                 note="Tek şube yeniden üretim istendi.",
                 now=timestamp,
             )
-            _persist_job_update(conn, job)
+            _persist_job_update(
+                conn,
+                job,
+                from_status=prev_status,
+                actor="operator",
+                note="Tek şube yeniden üretim istendi.",
+            )
 
         sibling_rows = conn.execute(
             "SELECT * FROM content_jobs WHERE batch_id = ? AND id != ? ORDER BY id ASC",
@@ -847,9 +862,10 @@ class VariationService:
                 caption_text,
             )
 
+            transition_note = f"Metin varyasyonu üretildi (deneme {attempt})."
             updated_job = job.transition_to(
                 JobStatus.METIN_HAZIR,
-                note=f"Metin varyasyonu üretildi (deneme {attempt}).",
+                note=transition_note,
                 now=timestamp,
             ).model_copy(
                 update={
@@ -861,7 +877,13 @@ class VariationService:
                     "error_log": None,
                 }
             )
-            _persist_job_update(conn, updated_job)
+            _persist_job_update(
+                conn,
+                updated_job,
+                from_status=job.status,
+                actor="system",
+                note=transition_note,
+            )
 
             if norm_primary:
                 seen_primary.add(norm_primary)
@@ -880,8 +902,16 @@ class VariationService:
         raise VariationError("Beklenmeyen varyasyon üretim durumu.")
 
 
-def _persist_job_update(conn: sqlite3.Connection, job: ContentJob) -> None:
-    timestamp_iso = (job.updated_at or datetime.now(timezone.utc)).isoformat()
+def _persist_job_update(
+    conn: sqlite3.Connection,
+    job: ContentJob,
+    *,
+    from_status: JobStatus | None = None,
+    actor: str = "system",
+    note: str | None = None,
+) -> None:
+    timestamp = job.updated_at or datetime.now(timezone.utc)
+    timestamp_iso = timestamp.isoformat()
     history_payload = [entry.model_dump(mode="json") for entry in job.status_history]
     with conn:
         conn.execute(
@@ -911,6 +941,16 @@ def _persist_job_update(conn: sqlite3.Connection, job: ContentJob) -> None:
                 job.id,
             ),
         )
+        if from_status is not None and from_status != job.status:
+            record_status_transition(
+                conn,
+                job_id=job.id,
+                from_status=from_status,
+                to_status=job.status,
+                actor=actor,
+                note=note,
+                created_at=timestamp,
+            )
 
 
 def _mark_job_error(
@@ -920,7 +960,8 @@ def _mark_job_error(
     error_msg: str,
     now: datetime,
 ) -> ContentJob:
-    if can_transition(job.status, JobStatus.HATA):
+    transitioned = can_transition(job.status, JobStatus.HATA)
+    if transitioned:
         updated = job.transition_to(JobStatus.HATA, note=error_msg, now=now)
     else:
         updated = job.model_copy(
@@ -930,7 +971,13 @@ def _mark_job_error(
                 "updated_at": now,
             }
         )
-    _persist_job_update(conn, updated)
+    _persist_job_update(
+        conn,
+        updated,
+        from_status=job.status if transitioned else None,
+        actor="system",
+        note=error_msg if transitioned else None,
+    )
     return updated
 
 
@@ -941,7 +988,8 @@ def _mark_job_revision_required(
     reason: str,
     now: datetime,
 ) -> ContentJob:
-    if can_transition(job.status, JobStatus.REVIZE_GEREKLI):
+    transitioned = can_transition(job.status, JobStatus.REVIZE_GEREKLI)
+    if transitioned:
         updated = job.transition_to(JobStatus.REVIZE_GEREKLI, note=reason, now=now)
     else:
         updated = job.model_copy(
@@ -951,5 +999,11 @@ def _mark_job_revision_required(
                 "updated_at": now,
             }
         )
-    _persist_job_update(conn, updated)
+    _persist_job_update(
+        conn,
+        updated,
+        from_status=job.status if transitioned else None,
+        actor="system",
+        note=reason if transitioned else None,
+    )
     return updated

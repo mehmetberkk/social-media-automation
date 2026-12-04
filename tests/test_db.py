@@ -44,6 +44,8 @@ def test_schema_tables_wal_and_foreign_keys(db_conn: sqlite3.Connection) -> None
         "concept_templates",
         "campaign_batches",
         "content_jobs",
+        "job_status_history",
+        "publication_records",
     }.issubset(tables)
 
     journal_mode = db_conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -141,17 +143,26 @@ def test_transition_to_hata_sets_error_and_is_immutable() -> None:
     assert updated.status_history[0].to_status == JobStatus.HATA
 
 
-def test_recover_interrupted_jobs_marks_only_queued_jobs_as_hata(
+def test_recover_interrupted_jobs_marks_only_inflight_jobs_and_cleans_temp_files(
     db_conn: sqlite3.Connection,
+    tmp_path: Path,
 ) -> None:
     b1 = insert_branch(db_conn, slug="sube-1", handle="sube_1")
     b2 = insert_branch(db_conn, slug="sube-2", handle="sube_2")
     b3 = insert_branch(db_conn, slug="sube-3", handle="sube_3")
+    b4 = insert_branch(db_conn, slug="sube-4", handle="sube_4")
     insert_concept(db_conn)
     batch_id = insert_batch(db_conn)
 
-    j_queued = insert_job(
+    j_inflight = insert_job(
         db_conn, batch_id=batch_id, branch_id=b1, status=JobStatus.RENDER_KUYRUKTA
+    )
+    db_conn.execute(
+        "UPDATE content_jobs SET render_started_at = ? WHERE id = ?",
+        ("2026-12-02T15:55:00+00:00", j_inflight),
+    )
+    j_unstarted_queued = insert_job(
+        db_conn, batch_id=batch_id, branch_id=b4, status=JobStatus.RENDER_KUYRUKTA
     )
     j_rendered = insert_job(
         db_conn, batch_id=batch_id, branch_id=b2, status=JobStatus.RENDER_EDILDI
@@ -159,20 +170,61 @@ def test_recover_interrupted_jobs_marks_only_queued_jobs_as_hata(
     j_text = insert_job(
         db_conn, batch_id=batch_id, branch_id=b3, status=JobStatus.METIN_HAZIR
     )
+    db_conn.commit()
+
+    fake_renderer = tmp_path / "renderer"
+    orphan_asset_dir = fake_renderer / "public" / "_job_assets" / "job_99_dead"
+    orphan_asset_dir.mkdir(parents=True)
+    (orphan_asset_dir / "01_logo.png").write_bytes(b"PNG")
+
+    fake_exports = tmp_path / "exports"
+    export_branch_dir = fake_exports / "2026-12-02" / "sube-1"
+    export_branch_dir.mkdir(parents=True)
+    tmp_render_file = export_branch_dir / ".tmp_render_1_abcd.mp4"
+    tmp_render_file.write_bytes(b"PARTIAL")
+    good_media_file = export_branch_dir / "branded_reel_video.mp4"
+    good_media_file.write_bytes(b"VALID")
 
     fixed_now = datetime(2026, 12, 2, 16, 0, tzinfo=timezone.utc)
-    count = recover_interrupted_jobs(db_conn, now=fixed_now)
+    count = recover_interrupted_jobs(
+        db_conn,
+        now=fixed_now,
+        renderer_dir=fake_renderer,
+        exports_dir=fake_exports,
+    )
     assert count == 1
 
-    row_queued = db_conn.execute(
-        "SELECT * FROM content_jobs WHERE id = ?", (j_queued,)
+    # Geçici dosyalar temizlenmiş, geçerli çıktı korunmuş olmalı
+    assert not orphan_asset_dir.exists()
+    assert not tmp_render_file.exists()
+    assert good_media_file.is_file()
+
+    row_inflight = db_conn.execute(
+        "SELECT * FROM content_jobs WHERE id = ?", (j_inflight,)
     ).fetchone()
-    job_queued = ContentJob.from_row(row_queued)
-    assert job_queued.status == JobStatus.HATA
-    assert job_queued.error_message == RECOVERY_MESSAGE
-    assert len(job_queued.status_history) == 1
-    assert job_queued.status_history[-1].from_status == JobStatus.RENDER_KUYRUKTA
-    assert job_queued.status_history[-1].to_status == JobStatus.HATA
+    job_inflight = ContentJob.from_row(row_inflight)
+    assert job_inflight.status == JobStatus.HATA
+    assert job_inflight.render_started_at is None
+    assert job_inflight.error_message == RECOVERY_MESSAGE
+    assert len(job_inflight.status_history) == 1
+    assert job_inflight.status_history[-1].from_status == JobStatus.RENDER_KUYRUKTA
+    assert job_inflight.status_history[-1].to_status == JobStatus.HATA
+
+    audit_row = db_conn.execute(
+        "SELECT * FROM job_status_history WHERE job_id = ?", (j_inflight,)
+    ).fetchone()
+    assert audit_row is not None
+    assert audit_row["from_status"] == JobStatus.RENDER_KUYRUKTA.value
+    assert audit_row["to_status"] == JobStatus.HATA.value
+    assert audit_row["actor"] == "system"
+
+    # Henüz başlamamış RENDER_KUYRUKTA işi kuyrukta korunmalı
+    row_unstarted = db_conn.execute(
+        "SELECT status, render_started_at FROM content_jobs WHERE id = ?",
+        (j_unstarted_queued,),
+    ).fetchone()
+    assert row_unstarted["status"] == JobStatus.RENDER_KUYRUKTA.value
+    assert row_unstarted["render_started_at"] is None
 
     row_rendered = db_conn.execute(
         "SELECT status FROM content_jobs WHERE id = ?", (j_rendered,)
@@ -183,7 +235,15 @@ def test_recover_interrupted_jobs_marks_only_queued_jobs_as_hata(
     assert row_rendered["status"] == JobStatus.RENDER_EDILDI.value
     assert row_text["status"] == JobStatus.METIN_HAZIR.value
 
-    assert recover_interrupted_jobs(db_conn, now=fixed_now) == 0
+    assert (
+        recover_interrupted_jobs(
+            db_conn,
+            now=fixed_now,
+            renderer_dir=fake_renderer,
+            exports_dir=fake_exports,
+        )
+        == 0
+    )
 
 
 def test_initialize_database_creates_tables_on_new_file(tmp_path: Path) -> None:
@@ -227,7 +287,7 @@ def test_branch_account_validation_and_from_row(db_conn: sqlite3.Connection) -> 
         )
 
     valid = BranchAccountCreate(
-        slug="kadikoy-sube",
+        slug="Yeşilbayır VIP",
         handle="@Kadikoy_Dershane",
         display_name="Kadıköy Şube",
         city="İstanbul",
@@ -235,7 +295,19 @@ def test_branch_account_validation_and_from_row(db_conn: sqlite3.Connection) -> 
         primary_color="#112233",
         secondary_color="#445566",
     )
+    assert valid.slug == "yesilbayir-vip"
     assert valid.handle == "kadikoy_dershane"
+
+    upper_slug = BranchAccountCreate(
+        slug="Mamakvip",
+        handle="mamak_vip",
+        display_name="Mamak VIP Şube",
+        city="Ankara",
+        district="Mamak",
+        primary_color="#112233",
+        secondary_color="#445566",
+    )
+    assert upper_slug.slug == "mamakvip"
 
     branch_id = insert_branch(db_conn)
     row = db_conn.execute(

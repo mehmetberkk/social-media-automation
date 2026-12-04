@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from app.db.database import record_status_transition
 from app.db.models import (
     BranchAccount,
     ContentJob,
@@ -74,8 +75,16 @@ def _load_card_item(conn: sqlite3.Connection, job_id: int) -> dict[str, Any]:
     return _row_to_card_item(row)
 
 
-def _persist_status_change(conn: sqlite3.Connection, job: ContentJob) -> None:
-    timestamp_iso = (job.updated_at or datetime.now(timezone.utc)).isoformat()
+def _persist_status_change(
+    conn: sqlite3.Connection,
+    job: ContentJob,
+    *,
+    from_status: JobStatus | None = None,
+    actor: str = "operator",
+    note: str | None = None,
+) -> None:
+    timestamp = job.updated_at or datetime.now(timezone.utc)
+    timestamp_iso = timestamp.isoformat()
     history_payload = [entry.model_dump(mode="json") for entry in job.status_history]
     with conn:
         conn.execute(
@@ -97,6 +106,16 @@ def _persist_status_change(conn: sqlite3.Connection, job: ContentJob) -> None:
                 job.id,
             ),
         )
+        if from_status is not None and from_status != job.status:
+            record_status_transition(
+                conn,
+                job_id=job.id,
+                from_status=from_status,
+                to_status=job.status,
+                actor=actor,
+                note=note,
+                created_at=timestamp,
+            )
 
 
 def _card_or_redirect(
@@ -288,7 +307,13 @@ def revise_job(
                 )
             except InvalidTransitionError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            _persist_status_change(conn, updated)
+            _persist_status_change(
+                conn,
+                updated,
+                from_status=job.status,
+                actor="operator",
+                note="Dağıtım panosundan revize istendi.",
+            )
 
     target_url = f"/batches/{job.batch_id}#job-{job.id}"
     if request.headers.get("HX-Request") == "true":
@@ -315,7 +340,13 @@ def approve_job(
         except InvalidTransitionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        _persist_status_change(conn, updated)
+        _persist_status_change(
+            conn,
+            updated,
+            from_status=job.status,
+            actor="operator",
+            note="Operatör panodan onayladı.",
+        )
         return _card_or_redirect(request, conn, ctx, job_id)
 
 
@@ -339,7 +370,13 @@ def mark_job_published(
                 )
             except InvalidTransitionError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            _persist_status_change(conn, approved)
+            _persist_status_change(
+                conn,
+                approved,
+                from_status=job.status,
+                actor="operator",
+                note="Paylaşım öncesi operatör onayı verildi.",
+            )
 
         try:
             ctx.publisher.mark_published(conn, job_id)

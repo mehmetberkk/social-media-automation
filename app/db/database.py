@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.config import get_settings
+from app.config import EXPORTS_DIR, RENDERER_DIR, get_settings
 from app.db.models import JobStatus, StatusHistoryEntry, validate_transition
 
 RECOVERY_MESSAGE = "Uygulama render sırasında kapandı; iş yeniden denenebilir."
@@ -92,6 +93,7 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     output_media_path TEXT,
     output_caption_path TEXT,
     output_metadata_path TEXT,
+    render_started_at TEXT,
     published_at TEXT,
     status_history TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
@@ -99,9 +101,31 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     UNIQUE(batch_id, branch_id)
 );
 
+CREATE TABLE IF NOT EXISTS job_status_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES content_jobs(id) ON DELETE CASCADE,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'system',
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS publication_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES content_jobs(id) ON DELETE CASCADE,
+    adapter_name TEXT NOT NULL,
+    output_dir TEXT,
+    media_path TEXT,
+    published_at TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE INDEX IF NOT EXISTS idx_content_jobs_status ON content_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_content_jobs_batch_id ON content_jobs(batch_id);
 CREATE INDEX IF NOT EXISTS idx_campaign_batches_target_date ON campaign_batches(target_date);
+CREATE INDEX IF NOT EXISTS idx_job_status_history_job_id ON job_status_history(job_id);
+CREATE INDEX IF NOT EXISTS idx_publication_records_job_id ON publication_records(job_id);
 """
 
 
@@ -130,6 +154,7 @@ CONTENT_JOB_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("generated_props_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("output_dir", "TEXT"),
     ("error_log", "TEXT"),
+    ("render_started_at", "TEXT"),
 )
 
 
@@ -171,18 +196,98 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def record_status_transition(
+    conn: sqlite3.Connection,
+    *,
+    job_id: int | None,
+    from_status: JobStatus | str | None,
+    to_status: JobStatus | str,
+    actor: str = "system",
+    note: str | None = None,
+    created_at: datetime | str | None = None,
+) -> None:
+    """Durum geçişini kalıcı job_status_history denetim tablosuna yazar."""
+    if job_id is None:
+        return
+    from_val = from_status.value if isinstance(from_status, JobStatus) else from_status
+    to_val = to_status.value if isinstance(to_status, JobStatus) else str(to_status)
+    if isinstance(created_at, datetime):
+        created_iso = created_at.isoformat()
+    elif isinstance(created_at, str) and created_at:
+        created_iso = created_at
+    else:
+        created_iso = datetime.now(timezone.utc).isoformat()
+
+    conn.execute(
+        """
+        INSERT INTO job_status_history (
+            job_id, from_status, to_status, actor, note, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (job_id, from_val, to_val, actor, note, created_iso),
+    )
+
+
+def cleanup_render_temp_files(
+    *,
+    renderer_dir: Path | None = None,
+    exports_dir: Path | None = None,
+) -> int:
+    """renderer/public/_job_assets altındaki sahipsiz klasörleri ve yarım .tmp dosyalarını temizler."""
+    cleaned = 0
+    resolved_renderer = Path(renderer_dir) if renderer_dir is not None else RENDERER_DIR
+    job_assets_dir = resolved_renderer / "public" / "_job_assets"
+    if job_assets_dir.is_dir():
+        for entry in list(job_assets_dir.iterdir()):
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                cleaned += 1
+            except OSError:
+                pass
+
+    resolved_exports = Path(exports_dir) if exports_dir is not None else EXPORTS_DIR
+    if resolved_exports.is_dir():
+        for tmp_file in list(resolved_exports.rglob("*")):
+            if not tmp_file.is_file():
+                continue
+            name = tmp_file.name
+            if name.startswith(".tmp") or name.endswith(".tmp"):
+                try:
+                    tmp_file.unlink(missing_ok=True)
+                    cleaned += 1
+                except OSError:
+                    pass
+
+    return cleaned
+
+
 def recover_interrupted_jobs(
     conn: sqlite3.Connection,
     now: datetime | None = None,
+    *,
+    renderer_dir: Path | None = None,
+    exports_dir: Path | None = None,
 ) -> int:
-    """Açılışta RENDER_KUYRUKTA durumunda kalmış işleri HATA durumuna çeker."""
+    """Açılışta geçici dosyaları temizler, render ortasında kesilen işleri HATA'ya çeker.
+
+    render_started_at IS NULL olan henüz başlamamış RENDER_KUYRUKTA işleri kuyrukta korunur.
+    """
+    cleanup_render_temp_files(renderer_dir=renderer_dir, exports_dir=exports_dir)
+
     timestamp = now or datetime.now(timezone.utc)
     timestamp_iso = timestamp.isoformat()
     updated_count = 0
 
     with conn:
         rows = conn.execute(
-            "SELECT id, status_history FROM content_jobs WHERE status = ?",
+            """
+            SELECT id, status_history
+            FROM content_jobs
+            WHERE status = ? AND render_started_at IS NOT NULL
+            """,
             (JobStatus.RENDER_KUYRUKTA.value,),
         ).fetchall()
 
@@ -200,25 +305,49 @@ def recover_interrupted_jobs(
             conn.execute(
                 """
                 UPDATE content_jobs
-                SET status = ?, error_message = ?, status_history = ?, updated_at = ?
+                SET status = ?,
+                    error_message = ?,
+                    error_log = ?,
+                    render_started_at = NULL,
+                    status_history = ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     JobStatus.HATA.value,
+                    RECOVERY_MESSAGE,
                     RECOVERY_MESSAGE,
                     json.dumps(history, ensure_ascii=False),
                     timestamp_iso,
                     row["id"],
                 ),
             )
+            record_status_transition(
+                conn,
+                job_id=int(row["id"]),
+                from_status=JobStatus.RENDER_KUYRUKTA,
+                to_status=JobStatus.HATA,
+                actor="system",
+                note=RECOVERY_MESSAGE,
+                created_at=timestamp,
+            )
             updated_count += 1
 
     return updated_count
 
 
-def initialize_database(db_path: Path | None = None) -> sqlite3.Connection:
+def initialize_database(
+    db_path: Path | None = None,
+    *,
+    renderer_dir: Path | None = None,
+    exports_dir: Path | None = None,
+) -> sqlite3.Connection:
     """Bağlantıyı açar, şemayı kurar ve yarım kalan işleri kurtarır."""
     conn = get_connection(db_path)
     init_db(conn)
-    recover_interrupted_jobs(conn)
+    recover_interrupted_jobs(
+        conn,
+        renderer_dir=renderer_dir,
+        exports_dir=exports_dir,
+    )
     return conn

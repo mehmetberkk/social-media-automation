@@ -203,8 +203,8 @@ def test_lifespan_syncs_templates_and_recovers_interrupted_jobs(tmp_path: Path) 
             """
             INSERT INTO content_jobs (
                 batch_id, branch_id, status, text_fields, caption, hashtags,
-                generated_props_json, revision, status_history, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                generated_props_json, revision, render_started_at, status_history, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 1,
@@ -215,6 +215,7 @@ def test_lifespan_syncs_templates_and_recovers_interrupted_jobs(tmp_path: Path) 
                 "[]",
                 "{}",
                 0,
+                "2026-12-02T10:01:00+00:00",
                 "[]",
                 "2026-12-02T10:00:00+00:00",
                 "2026-12-02T10:00:00+00:00",
@@ -239,6 +240,56 @@ def test_lifespan_syncs_templates_and_recovers_interrupted_jobs(tmp_path: Path) 
         assert "kapandı" in row["error_message"]
     finally:
         check_conn.close()
+
+
+def test_branch_form_normalizes_uppercase_turkish_slug_and_shows_turkish_errors(
+    tmp_path: Path,
+) -> None:
+    app, env = _build_test_studio(tmp_path)
+    with TestClient(app) as client:
+        ok_resp = client.post(
+            "/branches",
+            data={
+                "display_name": "Yeşilbayır VIP Şubesi",
+                "slug": "Yeşilbayır VIP",
+                "ig_handle": "yesilbayir_vip",
+                "city_district": "Ankara / Mamak",
+                "primary_color": "#1E3A8A",
+                "secondary_color": "#F59E0B",
+                "is_active": "1",
+                "is_active_present": "1",
+            },
+            follow_redirects=False,
+        )
+        assert ok_resp.status_code == 303
+
+        conn = get_connection(env["db_path"])
+        try:
+            row = conn.execute(
+                "SELECT slug FROM branch_accounts WHERE handle = ?",
+                ("yesilbayir_vip",),
+            ).fetchone()
+            assert row is not None
+            assert row["slug"] == "yesilbayir-vip"
+        finally:
+            conn.close()
+
+        bad_resp = client.post(
+            "/branches",
+            data={
+                "display_name": "Hatalı Renk Şube",
+                "slug": "Mamakvip",
+                "ig_handle": "hatali_renk",
+                "city_district": "Ankara / Mamak",
+                "primary_color": "mavi",
+                "secondary_color": "#F59E0B",
+            },
+            follow_redirects=False,
+        )
+        assert bad_resp.status_code == 400
+        assert "Birincil Renk" in bad_resp.text
+        assert "#RRGGBB" in bad_resp.text
+        assert "String should match pattern" not in bad_resp.text
 
 
 def test_branch_crud_logo_upload_security_and_toggle(tmp_path: Path) -> None:

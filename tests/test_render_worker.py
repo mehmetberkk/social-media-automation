@@ -329,3 +329,50 @@ def test_stress_render_props_fixture_contains_long_name_and_all_turkish_chars() 
         "exam_schedule_post",
         "branded_reel_video",
     }
+
+
+def test_render_worker_start_requeues_unstarted_jobs_and_logs_audit_history(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "requeue.db"
+    exports_dir = tmp_path / "exports"
+    conn = get_connection(db_file)
+    init_db(conn)
+    try:
+        _, _, job_ids = _setup_ready_batch(conn, tmp_path, branch_count=2)
+        # İlk işi henüz başlamamış RENDER_KUYRUKTA (render_started_at IS NULL) olarak bırak
+        conn.execute(
+            "UPDATE content_jobs SET status = ?, render_started_at = NULL WHERE id = ?",
+            (JobStatus.RENDER_KUYRUKTA.value, job_ids[0]),
+        )
+        conn.commit()
+
+        renderer = MockRenderer()
+        worker = RenderWorker(db_path=db_file, renderer=renderer, exports_dir=exports_dir)
+        worker.start()
+        try:
+            assert worker.wait_idle(timeout=10.0) is True
+        finally:
+            worker.stop()
+
+        job0 = ContentJob.from_row(
+            conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_ids[0],)).fetchone()
+        )
+        job1 = ContentJob.from_row(
+            conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_ids[1],)).fetchone()
+        )
+        assert job0.status == JobStatus.RENDER_EDILDI
+        assert job0.render_started_at is None
+        assert job1.status == JobStatus.METIN_HAZIR
+
+        audit_rows = conn.execute(
+            "SELECT from_status, to_status, actor FROM job_status_history WHERE job_id = ? ORDER BY id ASC",
+            (job_ids[0],),
+        ).fetchall()
+        assert any(
+            r["from_status"] == JobStatus.RENDER_KUYRUKTA.value
+            and r["to_status"] == JobStatus.RENDER_EDILDI.value
+            for r in audit_rows
+        )
+    finally:
+        conn.close()

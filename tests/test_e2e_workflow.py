@@ -15,7 +15,13 @@ from fastapi.testclient import TestClient
 from app.config import TEMPLATES_DIR, Settings
 from app.db.database import get_connection
 from app.db.models import ContentJob, JobStatus
-from app.main import find_available_port, parse_args, wait_for_server_ready
+from app.main import (
+    find_available_port,
+    is_pywebview_supported,
+    open_desktop_window,
+    parse_args,
+    wait_for_server_ready,
+)
 from app.services.publisher import LocalPanelPublisher
 from app.services.render_worker import MockRenderer, RenderWorker
 from app.services.variation_agent import (
@@ -301,13 +307,116 @@ def test_main_cli_arg_parsing() -> None:
     assert defaults.host == "127.0.0.1"
     assert defaults.port == 8000
     assert defaults.web is False
+    assert defaults.native is False
     assert defaults.no_browser is False
 
-    custom = parse_args(["--host", "0.0.0.0", "--port", "9010", "--web", "--no-browser"])
+    custom = parse_args(
+        ["--host", "0.0.0.0", "--port", "9010", "--web", "--native", "--no-browser"]
+    )
     assert custom.host == "0.0.0.0"
     assert custom.port == 9010
     assert custom.web is True
+    assert custom.native is True
     assert custom.no_browser is True
+
+
+def test_open_desktop_window_prefers_app_browser_and_guards_old_pywebview(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class _OldWebview:
+        __version__ = "3.4"
+
+    class _ModernWebview:
+        __version__ = "5.1"
+
+    assert is_pywebview_supported(_OldWebview()) is False
+    assert is_pywebview_supported(_ModernWebview()) is True
+
+    fake_edge = tmp_path / "msedge.exe"
+    fake_edge.write_bytes(b"MZ")
+    launched: list[list[str]] = []
+
+    monkeypatch.setattr("app.main.find_app_browser", lambda: fake_edge)
+    monkeypatch.setattr(
+        "app.main.subprocess.Popen",
+        lambda cmd, shell=False: launched.append(list(cmd)),
+    )
+
+    mode = open_desktop_window("http://127.0.0.1:8000")
+    assert mode == "app_browser"
+    assert launched == [[str(fake_edge), "--app=http://127.0.0.1:8000"]]
+
+
+def test_sc001_sc010_ten_branch_batch_timing_baseline(tmp_path: Path) -> None:
+    """SC-001 (<3 dk metin) ve SC-010 (<30 dk render) için 10 şubelik çevrimdışı zamanlama doğrulaması."""
+    import time
+
+    app, env = _build_e2e_app(tmp_path)
+    today_str = date.today().isoformat()
+
+    with TestClient(app) as client:
+        branch_ids: list[str] = []
+        for idx in range(1, 11):
+            res = client.post(
+                "/branches",
+                data={
+                    "display_name": f"Şube {idx} Eğitim Merkezi",
+                    "slug": f"sube-{idx}",
+                    "ig_handle": f"sube_{idx}_egitim",
+                    "city_district": f"Ankara / İlçe {idx}",
+                    "primary_color": "#1E3A8A",
+                    "secondary_color": "#F59E0B",
+                    "phone_primary": f"0312 400 00 {idx:02d}",
+                    "is_active": "1",
+                    "is_active_present": "1",
+                },
+                files={
+                    "logo_file": (
+                        f"logo_{idx}.png",
+                        b"\x89PNG\r\n\x1a\nLOGO",
+                        "image/png",
+                    )
+                },
+                follow_redirects=False,
+            )
+            assert res.status_code == 303
+            branch_ids.append(str(idx))
+
+        t0 = time.monotonic()
+        batch_resp = client.post(
+            "/batches",
+            data={
+                "concept_code": "branded_reel_video",
+                "target_date": today_str,
+                "branch_ids": branch_ids,
+            },
+            follow_redirects=False,
+        )
+        variation_elapsed = time.monotonic() - t0
+        assert batch_resp.status_code == 303
+        assert variation_elapsed < 180.0
+
+        t1 = time.monotonic()
+        enq_resp = client.post(
+            "/batches/1/enqueue",
+            data={},
+            follow_redirects=False,
+        )
+        assert enq_resp.status_code == 303
+        assert env["worker"].wait_idle(timeout=15.0) is True
+        render_elapsed = time.monotonic() - t1
+        assert render_elapsed < 1800.0
+
+        conn = get_connection(env["db_path"])
+        try:
+            rendered_count = conn.execute(
+                "SELECT COUNT(*) FROM content_jobs WHERE batch_id = 1 AND status = ?",
+                (JobStatus.RENDER_EDILDI.value,),
+            ).fetchone()[0]
+            assert rendered_count == 10
+        finally:
+            conn.close()
 
 
 def test_find_available_port_skips_occupied_port() -> None:

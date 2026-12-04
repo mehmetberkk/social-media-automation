@@ -43,6 +43,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Masaüstü penceresi yerine varsayılan web tarayıcısında aç.",
     )
     parser.add_argument(
+        "--native",
+        action="store_true",
+        help="Yerel pywebview masaüstü penceresini açıkça dene.",
+    )
+    parser.add_argument(
         "--no-browser",
         action="store_true",
         help="Pencere veya tarayıcı açmadan yalnızca sunucuyu başlat.",
@@ -124,14 +129,24 @@ def find_app_browser() -> Path | None:
     return None
 
 
-def open_desktop_window(url: str, *, web_mode: bool = False) -> str:
-    """Stüdyo arayüzünü pywebview, Edge/Chrome --app penceresi veya tarayıcıda açar."""
-    if web_mode:
-        webbrowser.open(url)
-        return "web"
+def is_pywebview_supported(webview_module: object) -> bool:
+    """pywebview sürümünün >= 4.x (Windows'ta kararlı) olup olmadığını kontrol eder."""
+    raw_version = str(getattr(webview_module, "__version__", "") or "").strip()
+    if not raw_version:
+        return False
+    major_part = raw_version.split(".", 1)[0]
+    try:
+        return int(major_part) >= 4
+    except ValueError:
+        return False
 
+
+def _try_launch_pywebview(url: str, *, require_modern: bool = True) -> bool:
     try:
         import webview  # type: ignore[import-not-found]
+
+        if require_modern and not is_pywebview_supported(webview):
+            return False
 
         webview.create_window(
             "Yerel İçerik Stüdyosu",
@@ -140,14 +155,32 @@ def open_desktop_window(url: str, *, web_mode: bool = False) -> str:
             height=840,
         )
         webview.start()
-        return "pywebview"
+        return True
     except Exception:
-        pass
+        return False
+
+
+def open_desktop_window(
+    url: str,
+    *,
+    web_mode: bool = False,
+    native_mode: bool = False,
+) -> str:
+    """Stüdyo arayüzünü Edge/Chrome --app penceresi, sağlıklı pywebview veya tarayıcıda açar."""
+    if web_mode:
+        webbrowser.open(url)
+        return "web"
+
+    if native_mode and _try_launch_pywebview(url, require_modern=False):
+        return "pywebview"
 
     browser = find_app_browser()
     if browser is not None:
         subprocess.Popen([str(browser), f"--app={url}"], shell=False)
         return "app_browser"
+
+    if _try_launch_pywebview(url, require_modern=True):
+        return "pywebview"
 
     webbrowser.open(url)
     return "webbrowser"
@@ -182,7 +215,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     mode = "headless"
     if not args.no_browser:
-        mode = open_desktop_window(base_url, web_mode=args.web)
+        mode = open_desktop_window(
+            base_url,
+            web_mode=args.web,
+            native_mode=args.native,
+        )
 
     if mode == "pywebview":
         server.should_exit = True
