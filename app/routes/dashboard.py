@@ -33,6 +33,10 @@ _PENDING_STATUSES: tuple[str, ...] = (
     JobStatus.RENDER_KUYRUKTA.value,
     JobStatus.RENDER_EDILDI.value,
     JobStatus.ONAYLANDI.value,
+)
+_PUBLISHED_STATUSES: tuple[str, ...] = (JobStatus.PAYLASILDI.value,)
+_ERROR_STATUSES: tuple[str, ...] = (
+    JobStatus.HATA.value,
     JobStatus.REVIZE_GEREKLI.value,
 )
 
@@ -189,11 +193,13 @@ def dashboard_page(
         clauses.append(f"cj.status IN ({placeholders})")
         params.extend(_PENDING_STATUSES)
     elif cleaned_status == "published":
-        clauses.append("cj.status = ?")
-        params.append(JobStatus.PAYLASILDI.value)
+        placeholders = ", ".join("?" for _ in _PUBLISHED_STATUSES)
+        clauses.append(f"cj.status IN ({placeholders})")
+        params.extend(_PUBLISHED_STATUSES)
     elif cleaned_status == "error":
-        clauses.append("cj.status = ?")
-        params.append(JobStatus.HATA.value)
+        placeholders = ", ".join("?" for _ in _ERROR_STATUSES)
+        clauses.append(f"cj.status IN ({placeholders})")
+        params.extend(_ERROR_STATUSES)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with open_db(ctx) as conn:
@@ -356,26 +362,15 @@ def mark_job_published(
     request: Request,
     ctx: AppContext = Depends(get_ctx),
 ) -> Response:
-    """RENDER_EDILDI veya ONAYLANDI işini durum makinesine uygun biçimde PAYLASILDI işaretler."""
+    """Yalnızca ONAYLANDI durumundaki işi durum makinesine uygun biçimde PAYLASILDI işaretler."""
     with open_db(ctx) as conn:
         item = _load_card_item(conn, job_id)
         job: ContentJob = item["job"]
 
-        if job.status == JobStatus.RENDER_EDILDI:
-            try:
-                approved = job.transition_to(
-                    JobStatus.ONAYLANDI,
-                    by_operator=True,
-                    note="Paylaşım öncesi operatör onayı verildi.",
-                )
-            except InvalidTransitionError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            _persist_status_change(
-                conn,
-                approved,
-                from_status=job.status,
-                actor="operator",
-                note="Paylaşım öncesi operatör onayı verildi.",
+        if job.status != JobStatus.ONAYLANDI:
+            raise HTTPException(
+                status_code=409,
+                detail="Yalnızca ONAYLANDI durumundaki işler paylaşıldı işaretlenebilir.",
             )
 
         try:
@@ -389,6 +384,7 @@ def mark_job_published(
 
 
 @router.post("/jobs/{job_id}/retry-render", response_model=None)
+@router.post("/jobs/{job_id}/retry", response_model=None)
 def retry_render_job(
     job_id: int,
     request: Request,
@@ -396,7 +392,13 @@ def retry_render_job(
 ) -> Response:
     """HATA durumundaki işi operatör eylemiyle yeniden render kuyruğuna gönderir."""
     with open_db(ctx) as conn:
-        _load_card_item(conn, job_id)
+        item = _load_card_item(conn, job_id)
+        job: ContentJob = item["job"]
+        if job.status != JobStatus.HATA:
+            raise HTTPException(
+                status_code=409,
+                detail="Yalnızca HATA durumundaki işler tekrar denenebilir.",
+            )
         try:
             ctx.render_worker.enqueue_job(conn, job_id, by_operator=True)
         except InvalidTransitionError as exc:

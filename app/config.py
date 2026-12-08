@@ -54,13 +54,25 @@ class Settings(BaseSettings):
         ),
     )
     llm_timeout_sec: float = Field(
-        default=30.0,
+        default=60.0,
         gt=0,
         validation_alias=AliasChoices(
-            "STUDIO_LLM_TIMEOUT_SEC", "LLM_TIMEOUT_SEC", "llm_timeout_sec"
+            "STUDIO_LLM_TIMEOUT",
+            "LLM_TIMEOUT",
+            "STUDIO_LLM_TIMEOUT_SEC",
+            "LLM_TIMEOUT_SEC",
+            "llm_timeout_sec",
+            "llm_timeout",
         ),
     )
-    ollama_base_url: str = "http://localhost:11434"
+    ollama_base_url: str = Field(
+        default="http://localhost:11434",
+        validation_alias=AliasChoices(
+            "STUDIO_OLLAMA_BASE_URL",
+            "OLLAMA_BASE_URL",
+            "ollama_base_url",
+        ),
+    )
     host: str = "127.0.0.1"
     port: int = 8765
     render_timeout_seconds: int = 600

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from abc import ABC, abstractmethod
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -70,8 +72,31 @@ class PublisherAdapter(ABC):
         """Onaylı işi PAYLASILDI durumuna geçirir ve paylaşım zamanını kaydeder."""
 
 
+def build_job_export_dir(
+    exports_dir: Path,
+    target_date: str | date,
+    branch_slug: str,
+    concept_code: str,
+    job_id: int,
+) -> Path:
+    """Çakışmasız çıktı dizinini (exports/YYYY-AA-GG/<sube_slug>/<concept_code>-<job_id>/) oluşturur."""
+    date_part = target_date.isoformat() if isinstance(target_date, date) else str(target_date).strip()
+    return Path(exports_dir) / date_part / branch_slug / f"{concept_code}-{job_id}"
+
+
+def _write_text_atomic(target_path: Path, content: str) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.parent / f".tmp_{target_path.stem}_{uuid4().hex[:8]}.tmp"
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
 class LocalPanelPublisher(PublisherAdapter):
-    """Faz 1: Çıktıları exports/YYYY-AA-GG/<sube_slug>/ altına yazan yerel adaptör."""
+    """Faz 1: Çıktıları exports/YYYY-AA-GG/<sube_slug>/<concept_code>-<job_id>/ altına yazan yerel adaptör."""
 
     def __init__(
         self,
@@ -131,14 +156,20 @@ class LocalPanelPublisher(PublisherAdapter):
             fallback_now=timestamp,
         )
 
-        output_dir = self.exports_dir / date_folder / branch.slug
+        output_dir = build_job_export_dir(
+            self.exports_dir,
+            date_folder,
+            branch.slug,
+            template.code,
+            job.id,
+        )
         output_dir.mkdir(parents=True, exist_ok=True)
 
         caption_path = output_dir / "caption.txt"
         metadata_path = output_dir / "metadata.json"
         media_path = Path(job.output_media_path) if job.output_media_path else None
 
-        caption_path.write_text(job.caption, encoding="utf-8")
+        _write_text_atomic(caption_path, job.caption)
 
         metadata: dict[str, Any] = {
             "job_id": job.id,
@@ -165,9 +196,9 @@ class LocalPanelPublisher(PublisherAdapter):
             "published_at": job.published_at.isoformat() if job.published_at else None,
             "external_post_id": None,
         }
-        metadata_path.write_text(
+        _write_text_atomic(
+            metadata_path,
             json.dumps(metadata, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
 
         if active_conn is not None:
@@ -237,9 +268,9 @@ class LocalPanelPublisher(PublisherAdapter):
                 meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
                 meta_data["status"] = updated.status.value
                 meta_data["published_at"] = timestamp.isoformat()
-                meta_file.write_text(
+                _write_text_atomic(
+                    meta_file,
                     json.dumps(meta_data, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
                 )
                 metadata_payload = meta_data
 

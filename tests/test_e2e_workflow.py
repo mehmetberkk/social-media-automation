@@ -460,3 +460,80 @@ def test_wait_for_server_ready_checks_health_endpoint(
         wait_for_server_ready("http://127.0.0.1:59999", timeout=0.1, interval=0.02)
         is False
     )
+
+
+def test_e2e_past_date_batch_warns_but_allows_creation(tmp_path: Path) -> None:
+    app, _ = _build_e2e_app(tmp_path)
+    with TestClient(app) as client:
+        res = client.post(
+            "/branches",
+            data={
+                "display_name": "Geçmiş Tarih Şubesi",
+                "slug": "gecmis-sube",
+                "ig_handle": "gecmis_sube",
+                "city_district": "Ankara / Çankaya",
+                "primary_color": "#1E3A8A",
+                "secondary_color": "#F59E0B",
+                "phone_primary": "0312 000 00 00",
+                "is_active": "1",
+                "is_active_present": "1",
+            },
+            files={
+                "logo_file": ("logo.png", b"\x89PNG\r\n\x1a\nLOGO", "image/png"),
+            },
+            follow_redirects=False,
+        )
+        assert res.status_code == 303
+
+        sections_payload = json.dumps(
+            [{"title": "TYT-AYT", "rows": [{"label": "Deneme 1", "date": "1 Ocak 2020"}]}],
+            ensure_ascii=False,
+        )
+        past_resp = client.post(
+            "/batches",
+            data={
+                "concept_code": "exam_schedule_post",
+                "target_date": "2020-01-01",
+                "shared__sections_json": sections_payload,
+                "branch_ids": ["1"],
+            },
+            follow_redirects=True,
+        )
+        assert past_resp.status_code == 200
+        assert "/batches/1" in str(past_resp.url)
+
+
+def test_e2e_duplicate_branch_selection_is_rejected(tmp_path: Path) -> None:
+    app, _ = _build_e2e_app(tmp_path)
+    with TestClient(app) as client:
+        res = client.post(
+            "/branches",
+            data={
+                "display_name": "Mükerrer Test Şubesi",
+                "slug": "mukerrer-sube",
+                "ig_handle": "mukerrer_sube",
+                "city_district": "İstanbul / Kadıköy",
+                "primary_color": "#1E3A8A",
+                "secondary_color": "#F59E0B",
+                "phone_primary": "0216 000 00 00",
+                "is_active": "1",
+                "is_active_present": "1",
+            },
+            files={
+                "logo_file": ("logo.png", b"\x89PNG\r\n\x1a\nLOGO", "image/png"),
+            },
+            follow_redirects=False,
+        )
+        assert res.status_code == 303
+
+        dup_resp = client.post(
+            "/batches",
+            data={
+                "concept_code": "editorial_card_post",
+                "target_date": date.today().isoformat(),
+                "shared__headline": "Mükerrer Test",
+                "branch_ids": ["1", "1"],
+            },
+            follow_redirects=False,
+        )
+        assert dup_resp.status_code in (400, 422)

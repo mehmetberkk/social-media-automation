@@ -55,7 +55,99 @@
 </form>
 {% else %}
 <article>
-  <p>Sistemde senkronize edilmiş konsept şablonu bulunamadı. <code>templates/*/template.json</code> dosyalarını kontrol edin.</p>
+  <p>Yeni kampanya partisinde seçilebilir konsept şablonu bulunmuyor. Aşağıdaki inceleme panelinden taşma testini geçen şablonlara görsel onay verip aktifleştirebilirsiniz.</p>
 </article>
+{% endif %}
+
+{% if template_cards %}
+<section id="template-approval-panel" style="margin-top: 2rem;">
+  <div class="page-header">
+    <div>
+      <h2>Şablon Yönetimi &amp; Görsel Onay Kapısı</h2>
+      <p class="page-subtitle">Yeni veya değişen şablonlar taşma/SafeZone doğrulamasının ardından görsel önizleme onayı ile aktifleştirilir.</p>
+    </div>
+  </div>
+
+  <div class="grid">
+    {% for card in template_cards %}
+    {% set tpl = card.record %}
+    {% set preview = card.sample_preview %}
+    <article data-template-code="{{ tpl.code }}">
+      <header style="display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem;">
+        <div>
+          <strong>{{ tpl.name }}</strong>
+          <div><small><code>{{ tpl.code }}</code> &middot; v{{ tpl.version }} &middot; {{ tpl.media_type | media_type_badge }}</small></div>
+        </div>
+        <div>
+          {% if tpl.visual_approved and tpl.is_active %}
+            <span class="badge">Görsel Onaylı &amp; Aktif</span>
+          {% elif card.is_pilot_default %}
+            <span class="badge">Pilot Varsayılan</span>
+          {% else %}
+            <span class="badge">Görsel Onay Bekliyor</span>
+          {% endif %}
+        </div>
+      </header>
+
+      <div style="margin-top: 0.75rem; padding: 0.75rem; border: 1px dashed var(--pico-muted-border-color, #cbd5e1); border-radius: 6px;">
+        <div><strong>Örnek Render Önizleme</strong></div>
+        <small>
+          Bileşen: <code>{{ preview.composition_id }}</code> &middot;
+          Çözünürlük: {{ preview.resolution }} &middot;
+          Kullanılabilir Tuval: {{ preview.usable_size }}px
+        </small>
+        <div style="margin-top: 0.35rem;">
+          <small>
+            SafeZone (üst/alt/sol/sağ): {{ preview.safe_zone.top }}/{{ preview.safe_zone.bottom }}/{{ preview.safe_zone.left }}/{{ preview.safe_zone.right }}px
+          </small>
+        </div>
+        <div style="margin-top: 0.35rem;">
+          <small>Örnek Şube: {{ preview.sample_branch_name }}</small>
+        </div>
+        <ul style="margin-top: 0.5rem; margin-bottom: 0.25rem;">
+          {% for sample in preview.text_samples %}
+          <li>
+            <small><strong>{{ sample.label }}</strong> (max {{ sample.max_chars }}): {{ sample.sample }}</small>
+          </li>
+          {% endfor %}
+        </ul>
+        {% if preview.reference_screenshots %}
+        <div>
+          <small>Referans Görseller: {{ preview.reference_screenshots | join(", ") }}</small>
+        </div>
+        {% endif %}
+      </div>
+
+      {% if not card.layout_check.is_valid %}
+      <div class="alert alert-error" role="alert" style="margin-top: 0.75rem;">
+        <strong>Taşma / SafeZone Hatası:</strong>
+        <ul style="margin-bottom: 0;">
+          {% for err in card.layout_check.errors %}
+          <li>{{ err }}</li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+
+      <footer style="margin-top: 0.75rem; display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+        <small>
+          {% if tpl.visual_approved_at %}
+            Onay Zamanı: {{ tpl.visual_approved_at.isoformat() }}
+          {% else %}
+            Taşma Testi: {{ "Geçti" if card.layout_check.is_valid else "Başarısız" }}
+          {% endif %}
+        </small>
+        {% if not (tpl.visual_approved and tpl.is_active) %}
+        <form method="post" action="/batches/templates/{{ tpl.code }}/approve" style="margin: 0;">
+          <button type="submit" {% if not card.layout_check.is_valid %}disabled{% endif %}>
+            Görsel Onay Ver ve Aktifleştir
+          </button>
+        </form>
+        {% endif %}
+      </footer>
+    </article>
+    {% endfor %}
+  </div>
+</section>
 {% endif %}
 {% endblock %}

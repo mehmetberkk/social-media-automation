@@ -7,11 +7,13 @@ import shutil
 import sqlite3
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
 import pytest
 
 from app.config import TEMPLATES_DIR
 from app.db.database import get_connection, init_db
-from app.db.models import OUTPUT_PROFILES, JobStatus, MediaType, get_output_profile
+from app.db.models import OUTPUT_PROFILES, ContentJob, JobStatus, MediaType, get_output_profile
 from app.services.branch_service import (
     BranchConflictError,
     BranchCreateInput,
@@ -35,16 +37,26 @@ from app.services.branch_service import (
 from app.services.template_registry import (
     TemplateActivationError,
     TemplateManifestError,
+    approve_and_activate_template,
     get_template,
     get_template_manifest,
+    is_template_selectable_for_batch,
     list_active_templates,
+    list_selectable_templates,
     list_templates,
     parse_template_manifest,
     set_template_active,
     set_template_overflow_validated,
+    set_template_visual_approved,
     sync_templates,
     validate_template_layout_constraints,
 )
+from app.services.variation_agent import (
+    HttpLLMVariationProvider,
+    MockVariationProvider,
+    validate_variation_output,
+)
+from app.web_app import create_app
 from tests.conftest import insert_batch, insert_concept, insert_job
 
 
@@ -341,8 +353,10 @@ def test_update_branch_allows_slug_change_without_jobs_but_locks_with_jobs(
     batch_id = insert_batch(db_conn)
     insert_job(db_conn, batch_id=batch_id, branch_id=branch.id, status=JobStatus.TASLAK)
 
-    with pytest.raises(BranchSlugLockedError):
+    with pytest.raises(BranchSlugLockedError) as slug_exc:
         update_branch(db_conn, branch.id, BranchUpdateInput(slug="yeni-slug"))
+    assert isinstance(slug_exc.value, ValueError)
+    assert "slug" in str(slug_exc.value).lower()
 
     updated_notes = update_branch(
         db_conn,
@@ -739,18 +753,29 @@ def test_template_activation_gate_version_bump_and_missing_folder_deactivation(
 
     validated = set_template_overflow_validated(db_conn, "kampanya_post", True)
     assert validated.overflow_validated is True
+    assert validated.visual_approved is False
+
+    # Taşma testini geçse bile visual_approved=1 olmadan aktif edilemez
+    with pytest.raises(TemplateActivationError, match="görsel"):
+        set_template_active(db_conn, "kampanya_post", True)
+
+    approved = set_template_visual_approved(db_conn, "kampanya_post", True)
+    assert approved.visual_approved is True
+    assert approved.visual_approved_at is not None
 
     activated = set_template_active(db_conn, "kampanya_post", True)
     assert activated.is_active is True
     assert [t.code for t in list_active_templates(db_conn)] == ["kampanya_post"]
 
-    # Aynı sürüm yeniden senkronlanınca doğrulama ve aktiflik korunur
+    # Aynı sürüm yeniden senkronlanınca doğrulama, görsel onay ve aktiflik korunur
     sync_templates(db_conn, plugins_dir)
     kept = get_template(db_conn, "kampanya_post")
     assert kept.is_active is True
     assert kept.overflow_validated is True
+    assert kept.visual_approved is True
+    assert kept.visual_approved_at is not None
 
-    # Sürüm 1.1.0'a çıkınca doğrulama ve aktiflik sıfırlanır
+    # Sürüm 1.1.0'a çıkınca doğrulama, görsel onay ve aktiflik sıfırlanır
     manifest_file.write_text(
         json.dumps(_valid_manifest_dict("kampanya_post", version="1.1.0"), ensure_ascii=False),
         encoding="utf-8",
@@ -759,11 +784,12 @@ def test_template_activation_gate_version_bump_and_missing_folder_deactivation(
     bumped = get_template(db_conn, "kampanya_post")
     assert bumped.version == "1.1.0"
     assert bumped.overflow_validated is False
+    assert bumped.visual_approved is False
+    assert bumped.visual_approved_at is None
     assert bumped.is_active is False
 
-    # Yeniden doğrula ve aktifleştir, sonra klasörü sil: DB kaydı silinmeden pasife çekilir
-    set_template_overflow_validated(db_conn, "kampanya_post", True)
-    set_template_active(db_conn, "kampanya_post", True)
+    # Yeniden doğrula, görsel onay ver ve aktifleştir; sonra klasörü sil: DB kaydı pasife çekilir
+    approve_and_activate_template(db_conn, "kampanya_post")
     shutil.rmtree(tpl_dir)
 
     after_delete = sync_templates(db_conn, plugins_dir)
@@ -831,3 +857,358 @@ def test_template_layout_gate_blocks_overflow_and_safezone_violations(
         manifest = get_template_manifest(db_conn, code)
         check = validate_template_layout_constraints(manifest)
         assert check.is_valid is True, f"{code}: {check.errors}"
+
+
+def test_branch_font_family_validation_and_db_isolation(
+    db_conn: sqlite3.Connection,
+) -> None:
+    with pytest.raises(ValidationError):
+        create_branch(
+            db_conn,
+            BranchCreateInput(
+                handle="@gecersiz_font",
+                display_name="Geçersiz Font Şube",
+                city="İstanbul",
+                district="Kadıköy",
+                primary_color="#112233",
+                secondary_color="#445566",
+                font_family="Comic Sans MS",
+            ),
+        )
+
+    b_inter = create_branch(
+        db_conn,
+        BranchCreateInput(
+            handle="@sube_inter",
+            display_name="İnter Şube",
+            city="İstanbul",
+            district="Kadıköy",
+            primary_color="#112233",
+            secondary_color="#445566",
+        ),
+    )
+    b_poppins = create_branch(
+        db_conn,
+        BranchCreateInput(
+            handle="@sube_poppins",
+            display_name="Poppins Şube",
+            city="Ankara",
+            district="Çankaya",
+            primary_color="#223344",
+            secondary_color="#556677",
+            font_family="poppins",
+        ),
+    )
+
+    assert b_inter.font_family == "Inter"
+    assert b_poppins.font_family == "Poppins"
+    assert get_branch(db_conn, b_inter.id).font_family == "Inter"
+    assert get_branch(db_conn, b_poppins.id).font_family == "Poppins"
+
+    updated = update_branch(
+        db_conn,
+        b_poppins.id,
+        BranchUpdateInput(font_family="Montserrat"),
+    )
+    assert updated.font_family == "Montserrat"
+    assert get_branch(db_conn, b_inter.id).font_family == "Inter"
+
+    with pytest.raises(ValidationError):
+        update_branch(
+            db_conn,
+            b_poppins.id,
+            BranchUpdateInput(font_family="BilinmeyenFont"),
+        )
+
+
+def test_dynamic_fifth_concept_discovery_schemas_and_visual_approval_gate(
+    tmp_path: Path,
+) -> None:
+    plugins_dir = tmp_path / "plugins_templates"
+    plugins_dir.mkdir(parents=True)
+    for pilot_code in (
+        "brand_overlay_post",
+        "editorial_card_post",
+        "exam_schedule_post",
+        "branded_reel_video",
+    ):
+        shutil.copytree(TEMPLATES_DIR / pilot_code, plugins_dir / pilot_code)
+    if (TEMPLATES_DIR / "safe_zones.json").is_file():
+        shutil.copy2(TEMPLATES_DIR / "safe_zones.json", plugins_dir / "safe_zones.json")
+
+    fifth_code = "scholarship_countdown_post"
+    fifth_dir = plugins_dir / fifth_code
+    fifth_dir.mkdir(parents=True)
+    fifth_manifest_data = _valid_manifest_dict(
+        fifth_code,
+        name="Bursluluk Geri Sayım Postu",
+        renderer_composition_id="ScholarshipCountdownPost",
+        shared_fields=[
+            {
+                "name": "exam_term",
+                "label": "Sınav Dönemi",
+                "type": "text",
+                "required": True,
+                "max_chars": 40,
+            },
+            {
+                "name": "discount_rate",
+                "label": "İndirim Oranı (%)",
+                "type": "integer",
+                "required": True,
+                "default": 50,
+            },
+            {
+                "name": "session_mode",
+                "label": "Oturum Modu",
+                "type": "select",
+                "options": ["yuz_yuze", "hibrit"],
+                "default": "yuz_yuze",
+                "required": True,
+            },
+        ],
+        text_fields=[
+            {
+                "name": "countdown_headline",
+                "label": "Geri Sayım Başlığı",
+                "type": "text",
+                "required": True,
+                "max_chars": 50,
+                "max_lines": 2,
+            },
+            {
+                "name": "motto_line",
+                "label": "Motto Satırı",
+                "type": "text",
+                "required": True,
+                "max_chars": 70,
+                "max_lines": 2,
+            },
+            {
+                "name": "cta_badge",
+                "label": "Başvuru Rozeti",
+                "type": "text",
+                "required": True,
+                "max_chars": 32,
+                "max_lines": 1,
+            },
+        ],
+        overflow_validated=True,
+        is_active=True,
+    )
+    (fifth_dir / "template.json").write_text(
+        json.dumps(fifth_manifest_data, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "studio.db"
+    logos_dir = tmp_path / "logos"
+    logo_file = _create_logo_file(logos_dir, "kadikoy.png")
+
+    app = create_app(
+        db_path=db_path,
+        exports_dir=tmp_path / "exports",
+        templates_dir=plugins_dir,
+        logos_dir=logos_dir,
+        campaign_assets_dir=tmp_path / "assets",
+        base_dir=tmp_path,
+        start_worker=False,
+    )
+
+    with TestClient(app) as client:
+        conn = get_connection(db_path)
+        try:
+            all_synced = list_templates(conn, active_only=False)
+            assert len(all_synced) == 5
+
+            fifth_tpl = get_template(conn, fifth_code)
+            fifth_manifest = get_template_manifest(conn, fifth_code)
+            layout_check = validate_template_layout_constraints(fifth_manifest)
+            assert layout_check.is_valid is True
+            # Taşma testini geçse ve manifest is_active=true olsa da visual_approved=0 iken pasiftir
+            assert fifth_tpl.overflow_validated is True
+            assert fifth_tpl.visual_approved is False
+            assert fifth_tpl.visual_approved_at is None
+            assert fifth_tpl.is_active is False
+            assert is_template_selectable_for_batch(fifth_tpl) is False
+            assert fifth_code not in {t.code for t in list_selectable_templates(conn)}
+
+            branch = create_branch(
+                conn,
+                BranchCreateInput(
+                    handle="@kadikoy_burs",
+                    display_name="Kadıköy Bursluluk Şubesi",
+                    city="İstanbul",
+                    district="Kadıköy",
+                    logo_path=str(logo_file),
+                    primary_color="#1E3A8A",
+                    secondary_color="#F59E0B",
+                ),
+            )
+        finally:
+            conn.close()
+
+        # 1) Dinamik form şeması türetimi
+        fields_res = client.get(
+            "/batches/template-fields",
+            params={"concept_code": fifth_code},
+        )
+        assert fields_res.status_code == 200
+        assert "shared__exam_term" in fields_res.text
+        assert "shared__discount_rate" in fields_res.text
+        assert "shared__session_mode" in fields_res.text
+
+        # 2) Dinamik LLM çıktı şeması & prompt türetimi
+        llm_provider = HttpLLMVariationProvider(
+            provider="openai",
+            api_key="test-key",
+            model="gpt-4o-mini",
+        )
+        system_prompt, user_prompt = llm_provider._build_prompts(
+            branch=branch,
+            manifest=fifth_manifest,
+            shared_params={
+                "exam_term": "2027 Bursluluk",
+                "discount_rate": 50,
+                "session_mode": "yuz_yuze",
+            },
+            avoid_texts=[],
+            attempt=1,
+        )
+        assert "countdown_headline" in user_prompt
+        assert "motto_line" in user_prompt
+        assert "cta_badge" in user_prompt
+        assert "countdown_headline" in system_prompt or "text_fields" in system_prompt
+
+        mock_out = MockVariationProvider().generate(
+            branch=branch,
+            manifest=fifth_manifest,
+            shared_params={
+                "exam_term": "2027 Bursluluk",
+                "discount_rate": 50,
+                "session_mode": "yuz_yuze",
+            },
+        )
+        validated = validate_variation_output(mock_out, fifth_manifest)
+        assert set(validated.text_fields.keys()) == {
+            "countdown_headline",
+            "motto_line",
+            "cta_badge",
+        }
+
+        # 3) visual_approved=0 iken pilotlar seçilebilir, 5. konsept seçim listesinde yer almaz
+        new_page_before = client.get("/batches/new")
+        assert new_page_before.status_code == 200
+        assert '<option value="brand_overlay_post"' in new_page_before.text
+        assert f'<option value="{fifth_code}"' not in new_page_before.text
+        assert f'action="/batches/templates/{fifth_code}/approve"' in new_page_before.text
+        assert "Örnek Render Önizleme" in new_page_before.text
+
+        blocked_submit = client.post(
+            "/batches",
+            data={
+                "concept_code": fifth_code,
+                "target_date": "2026-12-20",
+                "shared__exam_term": "2027 Bursluluk",
+                "shared__discount_rate": "50",
+                "shared__session_mode": "yuz_yuze",
+                "branch_ids": [str(branch.id)],
+            },
+            follow_redirects=False,
+        )
+        assert blocked_submit.status_code == 400
+        assert "visual_approved=1" in blocked_submit.text
+
+        # 4) Taşma/SafeZone hatası olan şablonda onay/aktivasyon reddedilir
+        bad_code = "unsafe_preview_post"
+        bad_dir = plugins_dir / bad_code
+        bad_dir.mkdir(parents=True)
+        bad_manifest = _valid_manifest_dict(
+            bad_code,
+            name="Hatalı Önizleme Postu",
+            text_fields=[
+                {
+                    "name": "headline",
+                    "label": "Taşan Başlık",
+                    "type": "text",
+                    "required": True,
+                    "max_chars": 300,
+                    "max_lines": 2,
+                }
+            ],
+        )
+        (bad_dir / "template.json").write_text(
+            json.dumps(bad_manifest, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        conn = get_connection(db_path)
+        try:
+            sync_templates(conn, plugins_dir)
+        finally:
+            conn.close()
+
+        bad_approve = client.post(
+            f"/batches/templates/{bad_code}/approve",
+            follow_redirects=False,
+        )
+        assert bad_approve.status_code == 400
+        conn = get_connection(db_path)
+        try:
+            bad_tpl = get_template(conn, bad_code)
+            assert bad_tpl.visual_approved is False
+            assert bad_tpl.is_active is False
+        finally:
+            conn.close()
+
+        # 5) Görsel onay ver ve aktifleştir -> DB + seçilebilirlik + parti oluşturma
+        approve_res = client.post(
+            f"/batches/templates/{fifth_code}/approve",
+            follow_redirects=False,
+        )
+        assert approve_res.status_code == 303
+        assert approve_res.headers["location"] == f"/batches/new?concept_code={fifth_code}"
+
+        conn = get_connection(db_path)
+        try:
+            approved_fifth = get_template(conn, fifth_code)
+            assert approved_fifth.visual_approved is True
+            assert approved_fifth.visual_approved_at is not None
+            assert approved_fifth.is_active is True
+            assert is_template_selectable_for_batch(approved_fifth) is True
+        finally:
+            conn.close()
+
+        new_page_after = client.get("/batches/new")
+        assert new_page_after.status_code == 200
+        assert f'<option value="{fifth_code}"' in new_page_after.text
+
+        created_batch = client.post(
+            "/batches",
+            data={
+                "concept_code": fifth_code,
+                "target_date": "2026-12-20",
+                "shared__exam_term": "2027 Bursluluk",
+                "shared__discount_rate": "50",
+                "shared__session_mode": "yuz_yuze",
+                "branch_ids": [str(branch.id)],
+            },
+            follow_redirects=False,
+        )
+        assert created_batch.status_code == 303
+        assert created_batch.headers["location"].startswith("/batches/")
+
+        conn = get_connection(db_path)
+        try:
+            job_row = conn.execute(
+                "SELECT * FROM content_jobs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            assert job_row is not None
+            job = ContentJob.from_row(job_row)
+            assert set(job.text_fields.keys()) == {
+                "countdown_headline",
+                "motto_line",
+                "cta_badge",
+            }
+            assert all(bool(val.strip()) for val in job.text_fields.values())
+        finally:
+            conn.close()

@@ -47,6 +47,21 @@ class _DuplicateVariationProvider(VariationProvider):
         )
 
 
+class _FailingVariationProvider(VariationProvider):
+    """LLM erişilemez/hata durumunu simüle eden sağlayıcı."""
+
+    def generate(
+        self,
+        *,
+        branch: BranchAccount,
+        manifest: ConceptManifest,
+        shared_params: Mapping[str, Any],
+        avoid_texts: Sequence[str] = (),
+        attempt: int = 1,
+    ) -> VariationOutput:
+        raise ConnectionError("LLM erişilemiyor")
+
+
 def _build_test_studio(
     tmp_path: Path,
     *,
@@ -735,7 +750,16 @@ def test_dashboard_filters_media_preview_and_four_actions(tmp_path: Path) -> Non
         assert len(env["opened_paths"]) == 2
         assert env["opened_paths"][1].is_dir()
 
-        # Paylaşıldı İşaretle (RENDER_EDILDI -> ONAYLANDI -> PAYLASILDI)
+        # Onaylanmadan Paylaşıldı İşaretle reddedilmeli (409)
+        unapproved_pub = client.post("/jobs/2/mark-published", headers={"HX-Request": "true"})
+        assert unapproved_pub.status_code == 409
+
+        # Onayla (RENDER_EDILDI -> ONAYLANDI) ve ardından Paylaşıldı İşaretle (ONAYLANDI -> PAYLASILDI)
+        approve_resp = client.post("/jobs/2/approve", headers={"HX-Request": "true"})
+        assert approve_resp.status_code == 200
+        assert "Onaylandı" in approve_resp.text
+        assert 'hx-post="/jobs/2/mark-published"' in approve_resp.text
+
         pub_resp = client.post("/jobs/2/mark-published", headers={"HX-Request": "true"})
         assert pub_resp.status_code == 200
         assert "Paylaşıldı" in pub_resp.text
@@ -797,7 +821,7 @@ def test_dashboard_filters_media_preview_and_four_actions(tmp_path: Path) -> Non
         dash_err = client.get("/", params={"target_date": "all", "status": "error"})
         assert dash_err.status_code == 200
         assert "Simüle render hatası" in dash_err.text
-        assert "Tekrar Render Et" in dash_err.text
+        assert "Tekrar Dene" in dash_err.text
 
         retry_resp = client.post("/jobs/3/retry-render", headers={"HX-Request": "true"})
         assert retry_resp.status_code == 200
@@ -809,5 +833,493 @@ def test_dashboard_filters_media_preview_and_four_actions(tmp_path: Path) -> Non
                 conn.execute("SELECT * FROM content_jobs WHERE id = 3").fetchone()
             )
             assert job3.status == JobStatus.RENDER_EDILDI
+        finally:
+            conn.close()
+
+
+def test_dashboard_approve_and_batch_approve_all(tmp_path: Path) -> None:
+    app, env = _build_test_studio(tmp_path)
+    b1 = _seed_branch(
+        env["db_path"],
+        env["logos_dir"],
+        env["root"],
+        slug="sube-a",
+        handle="sube_a",
+        display_name="Şube A",
+        district="Kadıköy",
+    )
+    b2 = _seed_branch(
+        env["db_path"],
+        env["logos_dir"],
+        env["root"],
+        slug="sube-b",
+        handle="sube_b",
+        display_name="Şube B",
+        district="Beşiktaş",
+    )
+    b3 = _seed_branch(
+        env["db_path"],
+        env["logos_dir"],
+        env["root"],
+        slug="sube-c",
+        handle="sube_c",
+        display_name="Şube C",
+        district="Üsküdar",
+    )
+    today_str = date.today().isoformat()
+
+    with TestClient(app) as client:
+        client.post(
+            "/batches",
+            data={
+                "concept_code": "editorial_card_post",
+                "target_date": today_str,
+                "shared__card_mode": "motivation",
+                "shared__background_tone": "dark",
+                "branch_ids": [str(b1.id), str(b2.id), str(b3.id)],
+            },
+            follow_redirects=False,
+        )
+        # Yalnızca ilk iki işi render et, üçüncüsü METIN_HAZIR kalsın
+        client.post(
+            "/batches/1/enqueue",
+            data={"job_ids": ["1", "2"]},
+            follow_redirects=False,
+        )
+        assert env["worker"].wait_idle(timeout=5.0)
+
+        dash = client.get("/", params={"target_date": today_str})
+        assert dash.status_code == 200
+        assert 'hx-post="/jobs/1/approve"' in dash.text
+        assert 'disabled\n      title="Paylaşıldı işaretlemek için önce onaylayın"' in dash.text
+        assert 'hx-post="/jobs/1/mark-published"' not in dash.text
+
+        # RENDER_EDILDI işi onaylanmadan mark-published 409 dönmeli
+        assert client.post("/jobs/1/mark-published").status_code == 409
+        # METIN_HAZIR işi onaylanamaz (409)
+        assert client.post("/jobs/3/approve").status_code == 409
+
+        # Parti görünümünde Tümünü Onayla düğmesi RENDER_EDILDI sayısını göstermeli
+        batch_detail = client.get("/batches/1")
+        assert batch_detail.status_code == 200
+        assert "Tümünü Onayla (2)" in batch_detail.text
+
+        approve_all_resp = client.post("/batches/1/approve-all", follow_redirects=False)
+        assert approve_all_resp.status_code == 303
+        assert approve_all_resp.headers["location"] == "/batches/1"
+
+        conn = get_connection(env["db_path"])
+        try:
+            statuses = {
+                int(row["id"]): row["status"]
+                for row in conn.execute("SELECT id, status FROM content_jobs ORDER BY id ASC").fetchall()
+            }
+            assert statuses[1] == JobStatus.ONAYLANDI.value
+            assert statuses[2] == JobStatus.ONAYLANDI.value
+            assert statuses[3] == JobStatus.METIN_HAZIR.value
+        finally:
+            conn.close()
+
+        # Onaylandıktan sonra artık panodan Paylaşıldı İşaretle aktif olur ve çalışır
+        dash_after = client.get("/", params={"target_date": today_str})
+        assert 'hx-post="/jobs/1/mark-published"' in dash_after.text
+        assert client.post("/jobs/1/mark-published", headers={"HX-Request": "true"}).status_code == 200
+
+
+def test_single_job_retry_isolated_and_rejects_non_error(tmp_path: Path) -> None:
+    b1 = _seed_branch(
+        tmp_path / "studio boşluk" / "data" / "studio.db",
+        tmp_path / "studio boşluk" / "data" / "assets" / "logos",
+        tmp_path / "studio boşluk",
+        slug="kadikoy",
+        handle="kadikoy_sube",
+        display_name="Kadıköy Şubesi",
+        district="Kadıköy",
+    )
+    b2 = _seed_branch(
+        tmp_path / "studio boşluk" / "data" / "studio.db",
+        tmp_path / "studio boşluk" / "data" / "assets" / "logos",
+        tmp_path / "studio boşluk",
+        slug="besiktas",
+        handle="besiktas_sube",
+        display_name="Beşiktaş Şubesi",
+        district="Beşiktaş",
+    )
+    failing_ids: set[int] = {b1.id}
+    app, env = _build_test_studio(tmp_path, failing_branch_ids=failing_ids)
+    today_str = date.today().isoformat()
+
+    with TestClient(app) as client:
+        client.post(
+            "/batches",
+            data={
+                "concept_code": "editorial_card_post",
+                "target_date": today_str,
+                "shared__card_mode": "motivation",
+                "shared__background_tone": "dark",
+                "branch_ids": [str(b1.id), str(b2.id)],
+            },
+            follow_redirects=False,
+        )
+        # Yalnızca job 1 (b1) render edilir ve HATA'ya düşer; job 2 (b2) METIN_HAZIR kalır
+        client.post("/batches/1/enqueue", data={"job_ids": ["1"]}, follow_redirects=False)
+        assert env["worker"].wait_idle(timeout=5.0)
+
+        detail = client.get("/batches/1")
+        assert detail.status_code == 200
+        assert "Tekrar Dene" in detail.text
+        assert "/batches/1/jobs/1/retry" in detail.text
+
+        # HATA olmayan işe retry 409 dönmeli
+        assert client.post("/batches/1/jobs/2/retry").status_code == 409
+        assert client.post("/jobs/2/retry").status_code == 409
+        assert client.post("/jobs/2/retry-render").status_code == 409
+
+        # Hata nedenini düzelt ve tek işi tekrar dene (diğer iş etkilenmemeli)
+        failing_ids.clear()
+        retry_resp = client.post("/batches/1/jobs/1/retry", headers={"HX-Request": "true"})
+        assert retry_resp.status_code == 200
+        assert "İş yeniden render kuyruğuna alındı" in retry_resp.text
+        assert env["worker"].wait_idle(timeout=5.0)
+
+        conn = get_connection(env["db_path"])
+        try:
+            job1 = ContentJob.from_row(
+                conn.execute("SELECT * FROM content_jobs WHERE id = 1").fetchone()
+            )
+            job2 = ContentJob.from_row(
+                conn.execute("SELECT * FROM content_jobs WHERE id = 2").fetchone()
+            )
+            assert job1.status == JobStatus.RENDER_EDILDI
+            assert job2.status == JobStatus.METIN_HAZIR
+        finally:
+            conn.close()
+
+
+def test_published_revise_requires_ui_confirm_and_preserves_publication_records(
+    tmp_path: Path,
+) -> None:
+    app, env = _build_test_studio(tmp_path)
+    b1 = _seed_branch(
+        env["db_path"],
+        env["logos_dir"],
+        env["root"],
+        slug="kadikoy",
+        handle="kadikoy_sube",
+        display_name="Kadıköy Şubesi",
+        district="Kadıköy",
+    )
+    b2 = _seed_branch(
+        env["db_path"],
+        env["logos_dir"],
+        env["root"],
+        slug="atasehir",
+        handle="atasehir_sube",
+        display_name="Ataşehir Şubesi",
+        district="Ataşehir",
+    )
+    today_str = date.today().isoformat()
+
+    with TestClient(app) as client:
+        client.post(
+            "/batches",
+            data={
+                "concept_code": "editorial_card_post",
+                "target_date": today_str,
+                "shared__card_mode": "motivation",
+                "shared__background_tone": "dark",
+                "branch_ids": [str(b1.id), str(b2.id)],
+            },
+            follow_redirects=False,
+        )
+        client.post("/batches/1/enqueue", follow_redirects=False)
+        assert env["worker"].wait_idle(timeout=5.0)
+
+        # job 1: ONAYLANDI -> PAYLASILDI, job 2: RENDER_EDILDI kalır
+        assert client.post("/jobs/1/approve", follow_redirects=False).status_code == 303
+        assert client.post("/jobs/1/mark-published", follow_redirects=False).status_code == 303
+
+        dash = client.get("/", params={"target_date": today_str})
+        assert dash.status_code == 200
+        assert 'action="/jobs/1/revise"' in dash.text
+        assert 'data-confirm-published-revise="true"' in dash.text
+        assert "confirm(" in dash.text
+
+        conn = get_connection(env["db_path"])
+        try:
+            pub_before = conn.execute(
+                "SELECT * FROM publication_records WHERE job_id = 1"
+            ).fetchall()
+            assert len(pub_before) == 1
+        finally:
+            conn.close()
+
+        revise_resp = client.post("/jobs/1/revise", follow_redirects=False)
+        assert revise_resp.status_code == 303
+        assert revise_resp.headers["location"] == "/batches/1#job-1"
+
+        conn = get_connection(env["db_path"])
+        try:
+            job1 = ContentJob.from_row(
+                conn.execute("SELECT * FROM content_jobs WHERE id = 1").fetchone()
+            )
+            assert job1.status == JobStatus.REVIZE_GEREKLI
+            pub_after = conn.execute(
+                "SELECT * FROM publication_records WHERE job_id = 1"
+            ).fetchall()
+            assert len(pub_after) == 1
+            assert dict(pub_after[0]) == dict(pub_before[0])
+        finally:
+            conn.close()
+
+
+def test_dashboard_disjoint_status_filters(tmp_path: Path) -> None:
+    app, env = _build_test_studio(tmp_path)
+    branches = [
+        _seed_branch(
+            env["db_path"],
+            env["logos_dir"],
+            env["root"],
+            slug=f"sube-{idx}",
+            handle=f"sube_{idx}",
+            display_name=f"Şube {idx:02d}",
+            district="Kadıköy",
+        )
+        for idx in range(1, 9)
+    ]
+    today_str = date.today().isoformat()
+    all_statuses = [
+        JobStatus.TASLAK,
+        JobStatus.METIN_HAZIR,
+        JobStatus.RENDER_KUYRUKTA,
+        JobStatus.RENDER_EDILDI,
+        JobStatus.ONAYLANDI,
+        JobStatus.PAYLASILDI,
+        JobStatus.HATA,
+        JobStatus.REVIZE_GEREKLI,
+    ]
+
+    with TestClient(app) as client:
+        # Tüm 8 durum için birer iş oluştur (worker idle iken doğrudan DB'ye yazılır)
+        conn = get_connection(env["db_path"])
+        try:
+            now_iso = f"{today_str}T10:00:00+00:00"
+            with conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO campaign_batches (
+                        concept_code, concept_version, target_date, shared_params, created_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    ("editorial_card_post", "1.0.0", today_str, "{}", now_iso),
+                )
+                batch_id = int(cur.lastrowid)
+                for idx, (branch, st) in enumerate(zip(branches, all_statuses), start=1):
+                    conn.execute(
+                        """
+                        INSERT INTO content_jobs (
+                            batch_id, branch_id, status, text_fields, caption, hashtags,
+                            generated_props_json, revision, status_history, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            batch_id,
+                            branch.id,
+                            st.value,
+                            json.dumps({"headline": f"Başlık {idx}"}, ensure_ascii=False),
+                            f"Açıklama {idx}",
+                            "[]",
+                            "{}",
+                            0,
+                            "[]",
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+        finally:
+            conn.close()
+
+        pending_html = client.get("/", params={"target_date": today_str, "status": "pending"}).text
+        published_html = client.get("/", params={"target_date": today_str, "status": "published"}).text
+        error_html = client.get("/", params={"target_date": today_str, "status": "error"}).text
+
+        def _present_ids(html: str) -> set[int]:
+            return {idx for idx in range(1, 9) if f'id="dashboard-card-{idx}"' in html}
+
+        pending_ids = _present_ids(pending_html)
+        published_ids = _present_ids(published_html)
+        error_ids = _present_ids(error_html)
+
+        assert pending_ids == {1, 2, 3, 4, 5}
+        assert published_ids == {6}
+        assert error_ids == {7, 8}
+        assert pending_ids.isdisjoint(published_ids)
+        assert pending_ids.isdisjoint(error_ids)
+        assert published_ids.isdisjoint(error_ids)
+
+
+def test_offline_llm_failure_manual_entry_and_edit_validation(tmp_path: Path) -> None:
+    app, env = _build_test_studio(tmp_path, variation_provider=_FailingVariationProvider())
+    b1 = _seed_branch(
+        env["db_path"],
+        env["logos_dir"],
+        env["root"],
+        slug="kadikoy",
+        handle="kadikoy_sube",
+        display_name="Kadıköy Şubesi",
+        district="Kadıköy",
+    )
+    b2 = _seed_branch(
+        env["db_path"],
+        env["logos_dir"],
+        env["root"],
+        slug="besiktas",
+        handle="besiktas_sube",
+        display_name="Beşiktaş Şubesi",
+        district="Beşiktaş",
+    )
+    today_str = date.today().isoformat()
+
+    with TestClient(app) as client:
+        # 1) LLM erişilemezken parti oluşturma 500 vermemeli ve net Türkçe hata göstermeli
+        create_resp = client.post(
+            "/batches",
+            data={
+                "concept_code": "editorial_card_post",
+                "target_date": today_str,
+                "shared__card_mode": "motivation",
+                "shared__background_tone": "dark",
+                "branch_ids": [str(b1.id), str(b2.id)],
+            },
+            follow_redirects=False,
+        )
+        assert create_resp.status_code == 303
+        assert create_resp.headers["location"] == "/batches/1"
+
+        detail = client.get("/batches/1")
+        assert detail.status_code == 200
+        assert "LLM servisine erişilemedi" in detail.text
+        assert 'name="field__headline"' in detail.text
+        assert 'name="field__subheadline"' in detail.text
+        assert 'name="field__body_or_quote"' in detail.text
+        assert 'name="field__quote_author"' in detail.text
+        assert 'name="field__pill_tags"' in detail.text
+        assert 'name="caption"' in detail.text
+
+        # 2) Tek iş yeniden üretim LLM başarısızlığında da net hata döner
+        regen_fail = client.post(
+            "/batches/1/jobs/1/regenerate",
+            headers={"HX-Request": "true"},
+        )
+        assert regen_fail.status_code == 200
+        assert "LLM servisine erişilemedi" in regen_fail.text
+
+        # 3) Karakter sınırı ihlalinde kaydetme reddedilmeli (400 + Türkçe mesaj)
+        over_limit = client.post(
+            "/batches/1/jobs/1/save",
+            data={
+                "field__headline": "X" * 50,
+                "field__subheadline": "Kadıköy alt başlık",
+                "field__body_or_quote": "Kadıköy şubesi öğrencileri için net ve motive edici bir mesaj.",
+                "field__quote_author": "Kadıköy Rehberlik",
+                "field__pill_tags": "YKS, Kadıköy",
+                "caption": "Kadıköy şubesi için benzersiz Instagram açıklaması.",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert over_limit.status_code == 400
+        assert "en fazla 45 karakter olabilir" in over_limit.text
+
+        # 4) Dinamik alanları elle doldurunca METIN_HAZIR olmalı ve hata temizlenmeli
+        ok_save_1 = client.post(
+            "/batches/1/jobs/1/save",
+            data={
+                "field__headline": "Kadıköy İpucu",
+                "field__subheadline": "Haftalık çalışma planını kur",
+                "field__body_or_quote": "Kadıköy şubemizde deneme analizleriyle eksiklerini hızla kapat.",
+                "field__quote_author": "Kadıköy Rehberlik",
+                "field__pill_tags": "YKS, Kadıköy",
+                "caption": "Kadıköy şubesi öğrencileri için haftalık çalışma planı.",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert ok_save_1.status_code == 200
+        assert "Metin kaydedildi" in ok_save_1.text
+
+        conn = get_connection(env["db_path"])
+        try:
+            job1 = ContentJob.from_row(
+                conn.execute("SELECT * FROM content_jobs WHERE id = 1").fetchone()
+            )
+            assert job1.status == JobStatus.METIN_HAZIR
+            assert job1.error_message is None
+            assert job1.text_fields["headline"] == "Kadıköy İpucu"
+            assert job1.generated_props["brand_props"]["display_name"] == "Kadıköy Şubesi"
+        finally:
+            conn.close()
+
+        # 5) Aynı parti içinde normalize kopya (büyük/küçük harf, İ/I, noktalama/boşluk farkı) reddedilmeli
+        dup_field_resp = client.post(
+            "/batches/1/jobs/2/save",
+            data={
+                "field__headline": "  KADIKÖY   İPUCU!! ",
+                "field__subheadline": "Beşiktaş alt başlık",
+                "field__body_or_quote": "Beşiktaş şubemizde birebir rehberlik desteği seni bekliyor.",
+                "field__quote_author": "Beşiktaş Rehberlik",
+                "field__pill_tags": "TYT, Beşiktaş",
+                "caption": "Beşiktaş şubesi öğrencileri için tamamen özgün açıklama.",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert dup_field_resp.status_code == 400
+        assert "normalize kopya tespit edildi" in dup_field_resp.text
+
+        # 6) Alanlar farklı ama caption normalize kopya ise yine reddedilmeli
+        dup_caption_resp = client.post(
+            "/batches/1/jobs/2/save",
+            data={
+                "field__headline": "Beşiktaş Notu",
+                "field__subheadline": "Beşiktaş alt başlık",
+                "field__body_or_quote": "Beşiktaş şubemizde birebir rehberlik desteği seni bekliyor.",
+                "field__quote_author": "Beşiktaş Rehberlik",
+                "field__pill_tags": "TYT, Beşiktaş",
+                "caption": "KADIKÖY ŞUBESİ ÖĞRENCİLERİ İÇİN HAFTALIK ÇALIŞMA PLANI!",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert dup_caption_resp.status_code == 400
+        assert "normalize kopya tespit edildi" in dup_caption_resp.text
+
+        conn = get_connection(env["db_path"])
+        try:
+            job2_rejected = ContentJob.from_row(
+                conn.execute("SELECT * FROM content_jobs WHERE id = 2").fetchone()
+            )
+            assert job2_rejected.status == JobStatus.TASLAK
+        finally:
+            conn.close()
+
+        # 7) Özgün alanlar ve özgün caption ile job 2 kaydedilebilmeli
+        ok_save_2 = client.post(
+            "/batches/1/jobs/2/save",
+            data={
+                "field__headline": "Beşiktaş Notu",
+                "field__subheadline": "Beşiktaş alt başlık",
+                "field__body_or_quote": "Beşiktaş şubemizde birebir rehberlik desteği seni bekliyor.",
+                "field__quote_author": "Beşiktaş Rehberlik",
+                "field__pill_tags": "TYT, Beşiktaş",
+                "caption": "Beşiktaş şubesi öğrencileri için özgün haftalık rehberlik.",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert ok_save_2.status_code == 200
+        assert "Metin kaydedildi" in ok_save_2.text
+
+        conn = get_connection(env["db_path"])
+        try:
+            job2_ok = ContentJob.from_row(
+                conn.execute("SELECT * FROM content_jobs WHERE id = 2").fetchone()
+            )
+            assert job2_ok.status == JobStatus.METIN_HAZIR
         finally:
             conn.close()

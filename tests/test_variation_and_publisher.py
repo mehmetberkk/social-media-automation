@@ -20,15 +20,25 @@ from app.db.models import (
     JobStatus,
 )
 from app.services.branch_service import BranchCreateInput, create_branch
-from app.services.publisher import LocalPanelPublisher, PublisherAdapter
-from app.services.template_registry import CaptionRules, ConceptManifest, get_template, sync_templates
+from app.services.publisher import LocalPanelPublisher, PublisherAdapter, build_job_export_dir
+from app.services.template_registry import (
+    DEFAULT_SAFE_ZONES,
+    SAFE_ZONES_PATH,
+    CaptionRules,
+    ConceptManifest,
+    get_template,
+    sync_templates,
+)
 from app.services.variation_agent import (
     HttpLLMVariationProvider,
     MockVariationProvider,
+    OllamaVariationProvider,
     VariationOutput,
     VariationProvider,
     VariationProviderError,
+    VariationSchemaError,
     VariationService,
+    build_ollama_json_schema,
     compose_caption,
     create_variation_provider,
     normalize_for_dedup,
@@ -497,7 +507,7 @@ def test_local_panel_publisher_delivers_files_and_enforces_mark_published_state_
     deliver_time = datetime(2026, 12, 15, 9, 30, tzinfo=timezone.utc)
     delivered = publisher.deliver(job, branch, template, conn=db_conn, now=deliver_time)
 
-    expected_dir = exports_root / "2026-12-15" / branch.slug
+    expected_dir = exports_root / "2026-12-15" / branch.slug / f"brand_overlay_post-{job_id}"
     assert delivered.output_dir == expected_dir
     assert delivered.caption_path == expected_dir / "caption.txt"
     assert delivered.metadata_path == expected_dir / "metadata.json"
@@ -598,3 +608,431 @@ def test_legacy_content_jobs_migration_adds_new_columns_safely(tmp_path: Path) -
         assert loaded.error_log is None
     finally:
         conn.close()
+
+
+def test_local_panel_publisher_isolates_same_day_multiple_concepts_per_branch(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    sync_templates(db_conn, TEMPLATES_DIR)
+    branch = _create_sample_branches(db_conn, tmp_path, count=1)[0]
+    t1 = get_template(db_conn, "brand_overlay_post")
+    t2 = get_template(db_conn, "editorial_card_post")
+
+    b1 = insert_batch(db_conn, concept_code="brand_overlay_post", concept_version="1.0.0", target_date="2026-12-22")
+    b2 = insert_batch(db_conn, concept_code="editorial_card_post", concept_version="1.0.0", target_date="2026-12-22")
+    j1 = insert_job(db_conn, batch_id=b1, branch_id=branch.id)
+    j2 = insert_job(db_conn, batch_id=b2, branch_id=branch.id)
+
+    VariationService(MockVariationProvider()).generate_for_batch(db_conn, b1)
+    VariationService(MockVariationProvider()).generate_for_batch(db_conn, b2)
+
+    exports_root = tmp_path / "exports"
+    publisher = LocalPanelPublisher(exports_dir=exports_root, conn=db_conn)
+    job1 = ContentJob.from_row(db_conn.execute("SELECT * FROM content_jobs WHERE id = ?", (j1,)).fetchone())
+    job2 = ContentJob.from_row(db_conn.execute("SELECT * FROM content_jobs WHERE id = ?", (j2,)).fetchone())
+
+    res1 = publisher.deliver(job1, branch, t1, target_date="2026-12-22", conn=db_conn)
+    res2 = publisher.deliver(job2, branch, t2, target_date="2026-12-22", conn=db_conn)
+
+    assert res1.output_dir == build_job_export_dir(exports_root, "2026-12-22", branch.slug, "brand_overlay_post", j1)
+    assert res2.output_dir == build_job_export_dir(exports_root, "2026-12-22", branch.slug, "editorial_card_post", j2)
+    assert res1.output_dir != res2.output_dir
+    assert res1.caption_path.read_text(encoding="utf-8") == job1.caption
+    assert res2.caption_path.read_text(encoding="utf-8") == job2.caption
+    assert not list(res1.output_dir.glob(".tmp_*"))
+    assert not list(res2.output_dir.glob(".tmp_*"))
+
+
+def test_safe_zones_json_is_single_source_of_truth() -> None:
+    raw = json.loads(SAFE_ZONES_PATH.read_text(encoding="utf-8"))
+    assert raw["post_image"] == {"width": 1080, "height": 1350, "top": 60, "bottom": 60, "left": 60, "right": 60}
+    assert raw["story_image"] == {"width": 1080, "height": 1920, "top": 250, "bottom": 340, "left": 60, "right": 60}
+    assert raw["story_video"] == {"width": 1080, "height": 1920, "top": 250, "bottom": 340, "left": 60, "right": 60}
+    assert raw["reels"] == {"width": 1080, "height": 1920, "top": 250, "bottom": 420, "left": 60, "right": 60}
+    assert DEFAULT_SAFE_ZONES["POST" if False else list(DEFAULT_SAFE_ZONES.keys())[0]] is not None
+    from app.db.models import MediaType
+    assert DEFAULT_SAFE_ZONES[MediaType.POST].model_dump() == {"top": 60, "bottom": 60, "left": 60, "right": 60}
+    assert DEFAULT_SAFE_ZONES[MediaType.STATIC_STORY].model_dump() == {"top": 250, "bottom": 340, "left": 60, "right": 60}
+    assert DEFAULT_SAFE_ZONES[MediaType.VIDEO_STORY].model_dump() == {"top": 250, "bottom": 340, "left": 60, "right": 60}
+    assert DEFAULT_SAFE_ZONES[MediaType.REELS].model_dump() == {"top": 250, "bottom": 420, "left": 60, "right": 60}
+
+
+def test_ollama_provider_valid_json_sends_schema_and_preserves_db_brand_isolation(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sync_templates(db_conn, TEMPLATES_DIR)
+    branch = _create_sample_branches(db_conn, tmp_path, count=1)[0]
+    batch_id = insert_batch(
+        db_conn,
+        concept_code="editorial_card_post",
+        concept_version="1.0.0",
+        target_date="2026-12-23",
+    )
+    job_id = insert_job(db_conn, batch_id=batch_id, branch_id=branch.id)
+
+    captured_requests: list[tuple[str, dict[str, object]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append((str(request.url), body))
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "text_fields": {
+                                "headline": "Kadıköy YKS Kampı Başlıyor",
+                                "subheadline": "Hedef odaklı etüt programı",
+                                "body_or_quote": "Kadıköy merkezde birebir soru çözümü ve deneme analiziyle sınava hazırlan.",
+                                "quote_author": "Kadıköy Rehberlik",
+                                "phone_primary": "0999 000 00 00",
+                                "address": "SAHTE ADRES",
+                                "logo_path": "/sahte/logo.png",
+                                "primary_color": "#FFFFFF",
+                                "display_name": "SAHTE MARKA",
+                            },
+                            "caption_body": "Yeni dönem erken kayıt görüşmeleri için şubemize bekliyoruz.",
+                            "hashtags": ["#kadikoy", "yks2026"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            },
+        )
+
+    provider = OllamaVariationProvider(
+        transport=httpx.MockTransport(_handler),
+    )
+    result = VariationService(provider).generate_for_batch(db_conn, batch_id)
+
+    assert result.ready_count == 1
+    assert result.error_count == 0
+    assert len(captured_requests) == 1
+
+    url, req_body = captured_requests[0]
+    assert url == "http://localhost:11434/api/chat"
+    assert req_body["model"] == "qwen2.5:7b"
+    assert req_body["stream"] is False
+    assert isinstance(req_body["format"], dict)
+    manifest = ConceptManifest.model_validate(
+        get_template(db_conn, "editorial_card_post").manifest
+    )
+    assert req_body["format"] == build_ollama_json_schema(manifest)
+    assert "$defs" in req_body["format"]
+    text_fields_schema = next(iter(req_body["format"]["$defs"].values()))
+    assert text_fields_schema["properties"]["headline"]["maxLength"] == 45
+
+    system_msg = req_body["messages"][0]["content"]
+    user_msg = req_body["messages"][1]["content"]
+    assert "SQLite" in system_msg
+    assert "max_chars" in system_msg
+    assert branch.phone_primary not in user_msg
+    assert branch.address not in user_msg
+
+    saved = ContentJob.from_row(
+        db_conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
+    )
+    assert set(saved.text_fields.keys()) == {
+        "headline",
+        "subheadline",
+        "body_or_quote",
+        "quote_author",
+        "pill_tags",
+    }
+    assert "SAHTE" not in saved.caption
+    assert "#kadıköy" in saved.caption
+    assert saved.generated_props["brand_props"]["phone_primary"] == branch.phone_primary
+    assert saved.generated_props["brand_props"]["address"] == branch.address
+    assert saved.generated_props["brand_props"]["logo_path"] == branch.logo_path
+    assert saved.generated_props["brand_props"]["primary_color"] == branch.primary_color
+    assert saved.generated_props["brand_props"]["display_name"] == branch.display_name
+
+    assert Settings(_env_file=None).llm_timeout_sec == 60.0
+    monkeypatch.setenv("STUDIO_LLM_TIMEOUT", "75")
+    factory_provider = create_variation_provider(
+        Settings(_env_file=None, llm_provider="ollama")
+    )
+    assert isinstance(factory_provider, OllamaVariationProvider)
+    assert factory_provider.model == "qwen2.5:7b"
+    assert factory_provider.base_url == "http://localhost:11434"
+    assert factory_provider.timeout_sec == 75.0
+
+
+def test_ollama_provider_rejects_schema_and_max_chars_violations_then_marks_hata_after_retries(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    sync_templates(db_conn, TEMPLATES_DIR)
+    branch = _create_sample_branches(db_conn, tmp_path, count=1)[0]
+    manifest = ConceptManifest.model_validate(
+        get_template(db_conn, "editorial_card_post").manifest
+    )
+
+    # Doğrudan generate() çağrısında max_chars aşımı VariationSchemaError fırlatmalı
+    too_long_provider = OllamaVariationProvider(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "text_fields": {
+                                    "headline": "A" * 46,
+                                    "body_or_quote": "Kısa geçerli gövde metni.",
+                                },
+                                "caption_body": "Geçerli açıklama.",
+                                "hashtags": ["#yks"],
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                },
+            )
+        )
+    )
+    with pytest.raises(VariationSchemaError, match="45"):
+        too_long_provider.generate(branch=branch, manifest=manifest, shared_params={})
+
+    # VariationService içinde max_chars aşımı retry sonrası HATA olmalı
+    batch_len = insert_batch(
+        db_conn,
+        concept_code="editorial_card_post",
+        concept_version="1.0.0",
+        target_date="2026-12-24",
+    )
+    job_len = insert_job(db_conn, batch_id=batch_len, branch_id=branch.id)
+
+    seen_retry_reasons: list[str | None] = []
+
+    def _long_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_payload = json.loads(body["messages"][1]["content"])
+        seen_retry_reasons.append(user_payload.get("retry_reason"))
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "text_fields": {
+                                "headline": "Bu başlık kesinlikle 45 karakter sınırını aşmaktadır!",
+                                "body_or_quote": "Gövde metni.",
+                            },
+                            "caption_body": "Açıklama gövdesi.",
+                            "hashtags": ["#kadikoy"],
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            },
+        )
+
+    res_len = VariationService(
+        OllamaVariationProvider(transport=httpx.MockTransport(_long_handler)),
+        max_schema_retries=2,
+    ).generate_for_batch(db_conn, batch_len)
+
+    assert res_len.error_count == 1
+    assert res_len.results[0].attempts == 3
+    assert res_len.results[0].job.status == JobStatus.HATA
+    assert seen_retry_reasons[0] is None
+    assert seen_retry_reasons[1] is not None and "45" in seen_retry_reasons[1]
+    assert seen_retry_reasons[2] is not None and "45" in seen_retry_reasons[2]
+
+    saved_len = ContentJob.from_row(
+        db_conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_len,)).fetchone()
+    )
+    assert saved_len.status == JobStatus.HATA
+    assert saved_len.error_log is not None and "45" in saved_len.error_log
+
+    # Şema dışı / geçersiz JSON yanıtı da retry sonrası HATA olmalı
+    batch_bad_json = insert_batch(
+        db_conn,
+        concept_code="editorial_card_post",
+        concept_version="1.0.0",
+        target_date="2026-12-25",
+    )
+    insert_job(db_conn, batch_id=batch_bad_json, branch_id=branch.id)
+
+    res_bad_json = VariationService(
+        OllamaVariationProvider(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200,
+                    json={"message": {"content": "JSON olmayan metin yanıtı"}},
+                )
+            )
+        ),
+        max_schema_retries=2,
+    ).generate_for_batch(db_conn, batch_bad_json)
+
+    assert res_bad_json.error_count == 1
+    assert res_bad_json.results[0].attempts == 3
+    assert res_bad_json.results[0].job.status == JobStatus.HATA
+
+
+def test_ollama_provider_duplicate_retry_resolves_or_marks_revize_gerekli(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    sync_templates(db_conn, TEMPLATES_DIR)
+    branches = _create_sample_branches(db_conn, tmp_path, count=2)
+
+    # 1. Senaryo: Çakışma retry sırasında retry_reason + forbidden_texts ile çözülüyor
+    batch_ok = insert_batch(
+        db_conn,
+        concept_code="editorial_card_post",
+        concept_version="1.0.0",
+        target_date="2026-12-26",
+    )
+    for branch in branches:
+        insert_job(db_conn, batch_id=batch_ok, branch_id=branch.id)
+
+    call_log: list[dict[str, object]] = []
+
+    def _resolving_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_payload = json.loads(body["messages"][1]["content"])
+        call_log.append(user_payload)
+        district = user_payload["branch_context"]["district"]
+        if district == "Kadıköy":
+            payload = {
+                "text_fields": {
+                    "headline": "Yeni Dönem Başlıyor",
+                    "body_or_quote": "Kadıköy şubesine özel çalışma planı.",
+                },
+                "caption_body": "Kadıköy şubemizde kayıtlar sürüyor.",
+                "hashtags": ["#kadikoy"],
+            }
+        elif not user_payload.get("forbidden_texts"):
+            payload = {
+                "text_fields": {
+                    "headline": "yeni dönem başlıyor!",
+                    "body_or_quote": "Çankaya ilk deneme gövde.",
+                },
+                "caption_body": "Çankaya ilk açıklama.",
+                "hashtags": ["#cankaya"],
+            }
+        else:
+            assert "yeni dönem başlıyor!" in user_payload["forbidden_texts"]
+            assert user_payload.get("retry_reason")
+            payload = {
+                "text_fields": {
+                    "headline": "Çankaya'da Hedef Zirve",
+                    "body_or_quote": "Çankaya öğrencileri için birebir koçluk.",
+                },
+                "caption_body": "Çankaya şubemizde derece hedefleyenlere özel program.",
+                "hashtags": ["#cankaya"],
+            }
+        return httpx.Response(
+            200,
+            json={"message": {"content": json.dumps(payload, ensure_ascii=False)}},
+        )
+
+    res_ok = VariationService(
+        OllamaVariationProvider(transport=httpx.MockTransport(_resolving_handler))
+    ).generate_for_batch(db_conn, batch_ok)
+    assert res_ok.ready_count == 2
+    assert res_ok.results[1].attempts == 2
+    assert res_ok.results[1].duplicate_detected is True
+    assert res_ok.results[1].job.text_fields["headline"] == "Çankaya'da Hedef Zirve"
+    assert len(call_log) == 3
+
+    # 2. Senaryo: En fazla 3 retry (toplam 4 deneme) sonunda çözülmezse REVIZE_GEREKLI
+    batch_fail = insert_batch(
+        db_conn,
+        concept_code="editorial_card_post",
+        concept_version="1.0.0",
+        target_date="2026-12-27",
+    )
+    for branch in branches:
+        insert_job(db_conn, batch_id=batch_fail, branch_id=branch.id)
+
+    def _persistent_dup_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_payload = json.loads(body["messages"][1]["content"])
+        district = user_payload["branch_context"]["district"]
+        payload = {
+            "text_fields": {
+                "headline": "Ortak Başlık",
+                "body_or_quote": f"{district} gövde metni.",
+            },
+            "caption_body": f"{district} şubesi için benzersiz açıklama deneme {user_payload['attempt']}.",
+            "hashtags": ["#egitim"],
+        }
+        return httpx.Response(
+            200,
+            json={"message": {"content": json.dumps(payload, ensure_ascii=False)}},
+        )
+
+    service = VariationService(
+        OllamaVariationProvider(transport=httpx.MockTransport(_persistent_dup_handler))
+    )
+    assert service.max_duplicate_retries == 3
+    res_fail = service.generate_for_batch(db_conn, batch_fail)
+    assert res_fail.ready_count == 1
+    assert res_fail.revision_required_count == 1
+    assert res_fail.results[1].attempts == 4
+    assert res_fail.results[1].job.status == JobStatus.REVIZE_GEREKLI
+
+
+def test_ollama_provider_connection_timeout_and_404_raise_clear_turkish_errors(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    sync_templates(db_conn, TEMPLATES_DIR)
+    branch = _create_sample_branches(db_conn, tmp_path, count=1)[0]
+    manifest = ConceptManifest.model_validate(
+        get_template(db_conn, "brand_overlay_post").manifest
+    )
+
+    def _connect_error(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused", request=request)
+
+    connect_provider = OllamaVariationProvider(
+        transport=httpx.MockTransport(_connect_error)
+    )
+    with pytest.raises(VariationProviderError, match="bağlanılamadı"):
+        connect_provider.generate(branch=branch, manifest=manifest, shared_params={})
+
+    batch_id = insert_batch(
+        db_conn,
+        concept_code="brand_overlay_post",
+        concept_version="1.0.0",
+        target_date="2026-12-28",
+    )
+    insert_job(db_conn, batch_id=batch_id, branch_id=branch.id)
+    service_res = VariationService(connect_provider).generate_for_batch(db_conn, batch_id)
+    assert service_res.error_count == 1
+    assert service_res.results[0].attempts == 1
+    assert service_res.results[0].job.status == JobStatus.HATA
+    assert "çevrimdışı manuel metin girişini" in (service_res.results[0].error or "").lower()
+
+    def _timeout_error(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("Timed out", request=request)
+
+    timeout_provider = OllamaVariationProvider(
+        model="qwen2.5:7b",
+        timeout_sec=60.0,
+        transport=httpx.MockTransport(_timeout_error),
+    )
+    with pytest.raises(VariationProviderError, match="zaman aşımına uğradı"):
+        timeout_provider.generate(branch=branch, manifest=manifest, shared_params={})
+
+    not_found_provider = OllamaVariationProvider(
+        model="qwen2.5:7b",
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                404,
+                json={"error": "model 'qwen2.5:7b' not found"},
+            )
+        ),
+    )
+    with pytest.raises(VariationProviderError, match="ollama pull qwen2.5:7b"):
+        not_found_provider.generate(branch=branch, manifest=manifest, shared_params={})

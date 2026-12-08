@@ -32,6 +32,22 @@
   {% elif job.status.value == 'HATA' %}
   <div class="alert alert-error" style="margin: 0;">
     <strong>Hata:</strong> {{ job.error_log or job.error_message or 'Üretim sırasında hata oluştu.' }}
+    <div><small>Diğer işleri etkilemeden bu işi yeniden render kuyruğuna alabilir veya aşağıdan metni elle düzenleyip <em>Metni Kaydet</em> ile devam edebilirsiniz.</small></div>
+    <form
+      method="post"
+      action="/batches/{{ batch.id }}/jobs/{{ job.id }}/retry"
+      hx-post="/batches/{{ batch.id }}/jobs/{{ job.id }}/retry"
+      hx-target="#job-{{ job.id }}"
+      hx-swap="outerHTML"
+      style="margin-top: 0.6rem; margin-bottom: 0;"
+    >
+      <button type="submit" style="width: auto; padding: 0.35rem 0.7rem; font-size: 0.82rem;">Tekrar Dene</button>
+    </form>
+  </div>
+  {% elif job.error_message or job.error_log %}
+  <div class="alert alert-error" style="margin: 0;">
+    <strong>Metin Üretim Hatası:</strong> {{ job.error_log or job.error_message }}
+    <div><small>Tüm dinamik metin alanlarını elle doldurup <em>Metni Kaydet</em> düğmesiyle <em>Metin Hazır</em> durumuna geçirebilirsiniz.</small></div>
   </div>
   {% endif %}
 
@@ -41,6 +57,10 @@
     hx-post="/batches/{{ batch.id }}/jobs/{{ job.id }}/save"
     hx-target="#job-{{ job.id }}"
     hx-swap="outerHTML"
+    {% if job.status.value == 'PAYLASILDI' %}
+    hx-confirm="Bu içerik daha önce paylaşıldı olarak işaretlendi. Önceki paylaşım kaydı korunarak revize edilip kaydedilsin mi?"
+    onsubmit="return confirm('Bu içerik daha önce paylaşıldı olarak işaretlendi. Önceki paylaşım kaydı korunarak revize edilip kaydedilsin mi?');"
+    {% endif %}
     style="margin: 0;"
   >
     {% for spec in manifest.text_fields %}

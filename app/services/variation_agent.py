@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import sqlite3
@@ -11,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 from app.config import Settings, get_settings
 from app.db.database import record_status_transition
@@ -289,6 +290,85 @@ def build_generated_props(
     }
 
 
+def build_variation_response_model(manifest: ConceptManifest) -> type[BaseModel]:
+    """Konsept manifestinden Ollama yapısal çıktısı için dinamik Pydantic modeli türetir."""
+    allowed_specs = [
+        f for f in manifest.text_fields if f.name not in FORBIDDEN_TEXT_FIELD_NAMES
+    ]
+    dynamic_fields: dict[str, Any] = {}
+    for spec in allowed_specs:
+        if spec.required:
+            dynamic_fields[spec.name] = (
+                str,
+                Field(
+                    ...,
+                    min_length=1,
+                    max_length=spec.max_chars,
+                    description=f"{spec.label} (en fazla {spec.max_chars} karakter)",
+                ),
+            )
+        else:
+            dynamic_fields[spec.name] = (
+                str,
+                Field(
+                    default="",
+                    max_length=spec.max_chars,
+                    description=f"{spec.label} (opsiyonel, en fazla {spec.max_chars} karakter)",
+                ),
+            )
+
+    text_fields_model = create_model(
+        f"{manifest.code}_TextFields",
+        __config__=ConfigDict(extra="forbid"),
+        **dynamic_fields,
+    )
+
+    if manifest.caption_rules.required:
+        caption_field: Any = (
+            str,
+            Field(
+                ...,
+                min_length=1,
+                description=(
+                    "Paylaşım açıklaması gövde metni (telefon, adres, marka sloganı hariç)."
+                ),
+            ),
+        )
+    else:
+        caption_field = (
+            str,
+            Field(
+                default="",
+                description=(
+                    "Paylaşım açıklaması gövde metni (telefon, adres, marka sloganı hariç)."
+                ),
+            ),
+        )
+
+    max_hashtags = max(manifest.caption_rules.max_hashtags, 0)
+    hashtags_field: Any = (
+        list[str],
+        Field(
+            default_factory=list,
+            max_length=max_hashtags,
+            description=f"En fazla {max_hashtags} adet hashtag.",
+        ),
+    )
+
+    return create_model(
+        f"{manifest.code}_VariationResponse",
+        __config__=ConfigDict(extra="forbid"),
+        text_fields=(text_fields_model, ...),
+        caption_body=caption_field,
+        hashtags=hashtags_field,
+    )
+
+
+def build_ollama_json_schema(manifest: ConceptManifest) -> dict[str, Any]:
+    """Konsept manifesti için Ollama `format` parametresine uygun JSON şeması döndürür."""
+    return build_variation_response_model(manifest).model_json_schema()
+
+
 def _fit_text(text: str, max_chars: int) -> str:
     cleaned = re.sub(r"\s+", " ", text).strip()
     if len(cleaned) <= max_chars:
@@ -333,6 +413,7 @@ class MockVariationProvider(VariationProvider):
         shared_params: Mapping[str, Any],
         avoid_texts: Sequence[str] = (),
         attempt: int = 1,
+        retry_reason: str | None = None,
     ) -> VariationOutput:
         district = branch.district.strip()
         city = branch.city.strip()
@@ -487,6 +568,7 @@ class HttpLLMVariationProvider(VariationProvider):
         shared_params: Mapping[str, Any],
         avoid_texts: Sequence[str] = (),
         attempt: int = 1,
+        retry_reason: str | None = None,
     ) -> VariationOutput:
         system_prompt, user_prompt = self._build_prompts(
             branch=branch,
@@ -560,21 +642,277 @@ class HttpLLMVariationProvider(VariationProvider):
             ) from exc
 
 
+class OllamaVariationProvider(VariationProvider):
+    """Yerel Ollama `/api/chat` uç noktasını yapısal JSON şeması ile çağıran sağlayıcı."""
+
+    DEFAULT_BASE_URL = "http://localhost:11434"
+    DEFAULT_MODEL = "qwen2.5:7b"
+    DEFAULT_TIMEOUT_SEC = 60.0
+
+    def __init__(
+        self,
+        *,
+        base_url: str = DEFAULT_BASE_URL,
+        model: str = DEFAULT_MODEL,
+        timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+        temperature: float = 0.7,
+        client: httpx.Client | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.base_url = base_url.strip().rstrip("/") or self.DEFAULT_BASE_URL
+        self.model = model.strip() or self.DEFAULT_MODEL
+        if timeout_sec <= 0:
+            raise ValueError("Ollama zaman aşımı (timeout_sec) pozitif olmalıdır.")
+        self.timeout_sec = float(timeout_sec)
+        self.temperature = temperature
+        self._client = client
+        self._transport = transport
+
+    def _build_prompts(
+        self,
+        *,
+        branch: BranchAccount,
+        manifest: ConceptManifest,
+        shared_params: Mapping[str, Any],
+        avoid_texts: Sequence[str],
+        attempt: int,
+        retry_reason: str | None,
+    ) -> tuple[str, str]:
+        system_parts = [
+            "Sen bir eğitim kurumu (dershane) sosyal medya metin yazarısın.",
+            "Yalnızca manifestte tanımlanan dinamik metin alanlarını (`text_fields`), "
+            "`caption_body` ve `hashtags` alanlarını üret.",
+            "ASLA marka adı, logo yolu, renk kodu, telefon numarası, adres, font adı, "
+            "başvuru URL'i veya sabit marka sloganı üretme/uydurma; bu sabit marka "
+            "varlıkları Python tarafında SQLite veritabanından otomatik enjekte edilir.",
+            "Her alan için manifestteki `max_chars` maksimum karakter sınırına (boşluklar "
+            "ve noktalama işaretleri dahil) kesinlikle uy.",
+            "Yalnızca verilen JSON şemasına birebir uyan geçerli JSON döndür; açıklama "
+            "veya markdown kod çiti ekleme.",
+        ]
+        if retry_reason or avoid_texts:
+            system_parts.append(
+                "YENİDEN DENEME KURALI: Verilen `retry_reason` veya `forbidden_texts` "
+                "(yasaklı başlık/caption listesi) içindeki önceki çakışan metinlerden "
+                "belirgin biçimde farklı bir açı, vurgu ve ifade kullan."
+            )
+        system_prompt = " ".join(system_parts)
+
+        fields_desc = [
+            {
+                "name": f.name,
+                "label": f.label,
+                "required": f.required,
+                "max_chars": f.max_chars,
+            }
+            for f in manifest.text_fields
+            if f.name not in FORBIDDEN_TEXT_FIELD_NAMES
+        ]
+        user_payload: dict[str, Any] = {
+            "concept_code": manifest.code,
+            "concept_name": manifest.name,
+            "branch_context": {
+                "city": branch.city,
+                "district": branch.district,
+                "tone_notes": branch.tone_notes,
+            },
+            "shared_params": dict(shared_params),
+            "text_fields": fields_desc,
+            "caption_rules": {
+                "required": manifest.caption_rules.required,
+                "max_hashtags": manifest.caption_rules.max_hashtags,
+            },
+            "attempt": attempt,
+        }
+        if avoid_texts:
+            user_payload["forbidden_texts"] = list(avoid_texts)
+            user_payload["instruction"] = (
+                "forbidden_texts listesindeki metinlerle aynı veya çok benzer ifadeler kullanma."
+            )
+        if retry_reason:
+            user_payload["retry_reason"] = retry_reason
+
+        return system_prompt, json.dumps(user_payload, ensure_ascii=False)
+
+    def _post_chat(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json"}
+        try:
+            if self._client is not None:
+                response = self._client.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=self.timeout_sec,
+                )
+            else:
+                with httpx.Client(
+                    timeout=self.timeout_sec,
+                    transport=self._transport,
+                ) as client:
+                    response = client.post(url, headers=headers, json=payload)
+            response.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise VariationProviderError(
+                f"Ollama yanıtı {self.timeout_sec:g} saniye içinde zaman aşımına uğradı "
+                f"(model: '{self.model}'). Daha hızlı bir model (örn. qwen2.5:3b) seçebilir, "
+                "STUDIO_LLM_TIMEOUT süresini artırabilir veya çevrimdışı manuel metin "
+                "girişini kullanabilirsiniz."
+            ) from exc
+        except httpx.ConnectError as exc:
+            raise VariationProviderError(
+                f"Ollama servisine bağlanılamadı ({url}). Ollama kapalı veya erişilemiyor "
+                "olabilir; servisi başlatın ya da çevrimdışı manuel metin girişini kullanın."
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            if status_code == 404:
+                raise VariationProviderError(
+                    f"Ollama modeli bulunamadı (HTTP 404, model: '{self.model}'). "
+                    f"Modeli indirmek için 'ollama pull {self.model}' komutunu çalıştırın "
+                    "veya çevrimdışı manuel metin girişini kullanın."
+                ) from exc
+            detail = exc.response.text.strip()[:200]
+            raise VariationProviderError(
+                f"Ollama sunucusu HTTP {status_code} hatası döndürdü "
+                f"(model: '{self.model}'): {detail}. Çevrimdışı manuel metin girişini "
+                "kullanabilirsiniz."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise VariationProviderError(
+                f"Ollama iletişim hatası ({url}): {exc}. Çevrimdışı manuel metin "
+                "girişini kullanabilirsiniz."
+            ) from exc
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise VariationProviderError(
+                "Ollama sunucusundan geçerli JSON gövdesi alınamadı. Çevrimdışı manuel "
+                "metin girişini kullanabilirsiniz."
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise VariationProviderError(
+                "Ollama yanıtı beklenen JSON nesnesi biçiminde değil."
+            )
+        if data.get("error"):
+            raise VariationProviderError(
+                f"Ollama hata bildirdi (model: '{self.model}'): {data['error']}. "
+                "Çevrimdışı manuel metin girişini kullanabilirsiniz."
+            )
+        return data
+
+    def generate(
+        self,
+        *,
+        branch: BranchAccount,
+        manifest: ConceptManifest,
+        shared_params: Mapping[str, Any],
+        avoid_texts: Sequence[str] = (),
+        attempt: int = 1,
+        retry_reason: str | None = None,
+    ) -> VariationOutput:
+        system_prompt, user_prompt = self._build_prompts(
+            branch=branch,
+            manifest=manifest,
+            shared_params=shared_params,
+            avoid_texts=avoid_texts,
+            attempt=attempt,
+            retry_reason=retry_reason,
+        )
+        url = f"{self.base_url}/api/chat"
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "format": build_ollama_json_schema(manifest),
+            "stream": False,
+            "options": {
+                "temperature": min(
+                    0.95, round(self.temperature + 0.1 * max(attempt - 1, 0), 2)
+                ),
+            },
+        }
+
+        data = self._post_chat(url, payload)
+        message = data.get("message")
+        raw_text = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise VariationProviderError(
+                "Ollama yanıtında beklenen 'message.content' metni bulunamadı."
+            )
+
+        cleaned_json = _CODE_FENCE_RE.sub("", raw_text.strip()).strip()
+        try:
+            parsed = json.loads(cleaned_json)
+        except json.JSONDecodeError as exc:
+            raise VariationSchemaError(
+                f"Ollama yanıtı geçerli JSON değil: {exc}"
+            ) from exc
+
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("text_fields"), dict):
+            raise VariationSchemaError(
+                "Ollama JSON yanıtında 'text_fields' nesnesi eksik veya geçersiz."
+            )
+
+        try:
+            output = VariationOutput.model_validate(parsed)
+        except ValidationError as exc:
+            raise VariationSchemaError(
+                f"Ollama yanıtı temel çıktı şemasına uymuyor: {exc}"
+            ) from exc
+
+        return validate_variation_output(output, manifest)
+
+
 def create_variation_provider(settings: Settings | None = None) -> VariationProvider:
     """Yapılandırma ayarlarına göre uygun VariationProvider örneğini oluşturur."""
     active = settings or get_settings()
     if active.llm_provider == "mock":
         return MockVariationProvider()
-    base_url = active.llm_base_url or (
-        active.ollama_base_url if active.llm_provider == "ollama" else ""
-    )
+    if active.llm_provider == "ollama":
+        return OllamaVariationProvider(
+            base_url=active.llm_base_url or active.ollama_base_url,
+            model=active.llm_model or OllamaVariationProvider.DEFAULT_MODEL,
+            timeout_sec=active.llm_timeout_sec,
+        )
     return HttpLLMVariationProvider(
         provider=active.llm_provider,
         api_key=active.llm_api_key.get_secret_value(),
         model=active.llm_model,
-        base_url=base_url,
+        base_url=active.llm_base_url,
         timeout_sec=active.llm_timeout_sec,
     )
+
+
+def _invoke_provider_generate(
+    provider: VariationProvider,
+    *,
+    branch: BranchAccount,
+    manifest: ConceptManifest,
+    shared_params: Mapping[str, Any],
+    avoid_texts: Sequence[str],
+    attempt: int,
+    retry_reason: str | None,
+) -> VariationOutput:
+    kwargs: dict[str, Any] = {
+        "branch": branch,
+        "manifest": manifest,
+        "shared_params": shared_params,
+        "avoid_texts": avoid_texts,
+        "attempt": attempt,
+    }
+    try:
+        sig = inspect.signature(provider.generate)
+        if "retry_reason" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            kwargs["retry_reason"] = retry_reason
+    except (TypeError, ValueError):
+        pass
+    return provider.generate(**kwargs)
 
 
 class VariationService:
@@ -585,9 +923,11 @@ class VariationService:
         provider: VariationProvider,
         *,
         max_duplicate_retries: int = 3,
+        max_schema_retries: int = 2,
     ) -> None:
         self.provider = provider
         self.max_duplicate_retries = max_duplicate_retries
+        self.max_schema_retries = max_schema_retries
 
     def generate_for_batch(
         self,
@@ -777,18 +1117,48 @@ class VariationService:
         timestamp = now or datetime.now(timezone.utc)
         avoid_texts = list(initial_avoid_texts)
         duplicate_seen = False
-        max_attempts = 1 + self.max_duplicate_retries
+        attempt = 0
+        duplicate_retries_used = 0
+        schema_retries_used = 0
+        retry_reason: str | None = None
 
-        for attempt in range(1, max_attempts + 1):
+        while True:
+            attempt += 1
             try:
-                raw_output = self.provider.generate(
+                raw_output = _invoke_provider_generate(
+                    self.provider,
                     branch=branch,
                     manifest=manifest,
                     shared_params=batch.shared_params,
                     avoid_texts=tuple(avoid_texts),
                     attempt=attempt,
+                    retry_reason=retry_reason,
                 )
                 validated = validate_variation_output(raw_output, manifest)
+            except VariationSchemaError as exc:
+                if schema_retries_used < self.max_schema_retries:
+                    schema_retries_used += 1
+                    retry_reason = (
+                        f"Önceki çıktı şema veya karakter sınırı kuralını ihlal etti: {exc}. "
+                        "Tüm alan adlarına, zorunluluk kurallarına ve max_chars sınırlarına uy."
+                    )
+                    continue
+                err_msg = str(exc)
+                updated_job = _mark_job_error(
+                    conn,
+                    job,
+                    error_msg=err_msg,
+                    now=timestamp,
+                )
+                return BranchVariationResult(
+                    job=updated_job,
+                    branch_id=branch.id,
+                    branch_slug=branch.slug,
+                    attempts=attempt,
+                    succeeded=False,
+                    duplicate_detected=duplicate_seen,
+                    error=err_msg,
+                )
             except VariationError as exc:
                 err_msg = str(exc)
                 updated_job = _mark_job_error(
@@ -820,12 +1190,18 @@ class VariationService:
                     if candidate and candidate not in avoid_texts:
                         avoid_texts.append(candidate)
 
-                if attempt < max_attempts:
+                if duplicate_retries_used < self.max_duplicate_retries:
+                    duplicate_retries_used += 1
+                    retry_reason = (
+                        f"Önceki üretim kampanya içindeki başka bir şubeyle çakıştı "
+                        f"('{primary_field}' veya caption_body). Yasaklı metinlerden belirgin "
+                        "biçimde farklı yeni bir açı ve ifade kullan."
+                    )
                     continue
 
                 dup_reason = (
-                    f"Kampanya içi kopya metin çakışması {max_attempts} denemede "
-                    f"çözülemedi ('{primary_field}' veya caption_body benzersiz değil)."
+                    f"Kampanya içi kopya metin çakışması {1 + self.max_duplicate_retries} "
+                    f"denemede çözülemedi ('{primary_field}' veya caption_body benzersiz değil)."
                 )
                 updated_job = _mark_job_revision_required(
                     conn,

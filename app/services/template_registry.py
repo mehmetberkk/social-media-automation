@@ -49,6 +49,41 @@ ALLOWED_BRANCH_BINDINGS: frozenset[str] = FORBIDDEN_TEXT_FIELD_NAMES | frozenset
 )
 
 
+PILOT_TEMPLATE_CODES: frozenset[str] = frozenset(
+    {
+        "brand_overlay_post",
+        "editorial_card_post",
+        "exam_schedule_post",
+        "branded_reel_video",
+    }
+)
+
+
+class RegisteredConceptTemplate(ConceptTemplateRecord):
+    """Görsel inceleme onayı alanlarını taşıyan kayıtlı konsept şablonu modeli."""
+
+    visual_approved: bool = False
+    visual_approved_at: datetime | None = None
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> RegisteredConceptTemplate:
+        """SQLite satırından visual_approved bilgisiyle RegisteredConceptTemplate oluşturur."""
+        base = ConceptTemplateRecord.from_row(row)
+        keys = set(row.keys())
+        raw_approved = row["visual_approved"] if "visual_approved" in keys else False
+        raw_approved_at = row["visual_approved_at"] if "visual_approved_at" in keys else None
+        approved_at: datetime | None = None
+        if isinstance(raw_approved_at, datetime):
+            approved_at = raw_approved_at
+        elif isinstance(raw_approved_at, str) and raw_approved_at.strip():
+            approved_at = datetime.fromisoformat(raw_approved_at)
+        return cls(
+            **base.model_dump(),
+            visual_approved=bool(raw_approved),
+            visual_approved_at=approved_at,
+        )
+
+
 class TemplateRegistryError(Exception):
     """Konsept şablonu kayıt işlemlerinde oluşan temel hata."""
 
@@ -134,12 +169,46 @@ class SafeZoneMargins(BaseModel):
     right: int = Field(..., ge=0)
 
 
-DEFAULT_SAFE_ZONES: dict[MediaType, SafeZoneMargins] = {
-    MediaType.REELS: SafeZoneMargins(top=250, bottom=420, left=60, right=60),
-    MediaType.VIDEO_STORY: SafeZoneMargins(top=250, bottom=340, left=60, right=60),
-    MediaType.STATIC_STORY: SafeZoneMargins(top=250, bottom=340, left=60, right=60),
-    MediaType.POST: SafeZoneMargins(top=60, bottom=60, left=60, right=60),
-}
+DEFAULT_SAFE_ZONES_PATH: Path = TEMPLATES_DIR / "safe_zones.json"
+SAFE_ZONES_PATH: Path = DEFAULT_SAFE_ZONES_PATH
+
+
+def load_safe_zones(safe_zones_path: Path | None = None) -> dict[MediaType, SafeZoneMargins]:
+    """templates/safe_zones.json dosyasından medya profillerinin güvenli alan sınırlarını yükler."""
+    target_path = Path(safe_zones_path) if safe_zones_path is not None else SAFE_ZONES_PATH
+    if not target_path.is_file():
+        raise TemplateManifestError(f"SafeZone tanım dosyası bulunamadı: {target_path}")
+    try:
+        raw_data = json.loads(target_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise TemplateManifestError(
+            f"SafeZone tanım dosyası okunamadı ({target_path}): {exc}"
+        ) from exc
+
+    if not isinstance(raw_data, Mapping):
+        raise TemplateManifestError(f"SafeZone dosyası JSON nesnesi olmalıdır: {target_path}")
+
+    loaded: dict[MediaType, SafeZoneMargins] = {}
+    for key, zone_raw in raw_data.items():
+        media_type = normalize_media_type(key)
+        if not isinstance(zone_raw, Mapping):
+            raise TemplateManifestError(f"Geçersiz SafeZone tanımı: {key!r}")
+        loaded[media_type] = SafeZoneMargins(
+            top=int(zone_raw["top"]),
+            bottom=int(zone_raw["bottom"]),
+            left=int(zone_raw["left"]),
+            right=int(zone_raw["right"]),
+        )
+
+    missing = [mt.value for mt in MediaType if mt not in loaded]
+    if missing:
+        raise TemplateManifestError(
+            f"SafeZone dosyasında eksik medya profilleri var ({target_path}): {', '.join(missing)}"
+        )
+    return loaded
+
+
+DEFAULT_SAFE_ZONES: dict[MediaType, SafeZoneMargins] = load_safe_zones()
 
 TURKISH_STRESS_CHARS = "ğĞşŞıİöÖüÜçÇ"
 DEFAULT_STRESS_BRANCH_NAME = "Ankara Çankaya Öğretmenler Eğitim Kurumu Şubesi (ğĞşŞıİöÖüÜçÇ)"
@@ -281,6 +350,53 @@ def validate_template_layout_constraints(
     )
 
 
+def validate_job_text_fit(
+    manifest: ConceptManifest,
+    text_fields: Mapping[str, Any],
+) -> list[str]:
+    """Render öncesi tek bir işin metin alanlarının güvenli tuvale sığıp sığmadığını doğrular."""
+    errors: list[str] = []
+    effective_zone = manifest.safe_zone or get_default_safe_zone(manifest.media_type)
+    usable_width = max(1, manifest.width - effective_zone.left - effective_zone.right)
+    chars_per_line = max(1, int((usable_width / 960) * _MAX_CHARS_PER_LINE_BUDGET))
+
+    total_chars = 0
+    for field in manifest.text_fields:
+        raw_val = text_fields.get(field.name)
+        if raw_val is None:
+            text_value = ""
+        elif isinstance(raw_val, list):
+            text_value = ", ".join(str(item).strip() for item in raw_val if str(item).strip())
+        else:
+            text_value = str(raw_val).strip()
+
+        total_chars += len(text_value)
+        if field.required and not text_value:
+            errors.append(f"'{field.name}' alanı boş bırakılamaz.")
+            continue
+
+        if len(text_value) > field.max_chars:
+            errors.append(
+                f"'{field.name}' alanında metin sığmıyor: {len(text_value)}/{field.max_chars} karakter."
+            )
+
+        if field.max_lines is not None and text_value:
+            wrapped_lines = 0
+            for raw_line in text_value.splitlines() or [text_value]:
+                line_len = max(1, len(raw_line))
+                wrapped_lines += (line_len + chars_per_line - 1) // chars_per_line
+            if wrapped_lines > field.max_lines:
+                errors.append(
+                    f"'{field.name}' alanında metin sığmıyor: tahmini {wrapped_lines} satır > {field.max_lines} satır."
+                )
+
+    if total_chars > _MAX_TOTAL_CANVAS_CHARS:
+        errors.append(
+            f"Toplam içerik metni sığmıyor: {total_chars}/{_MAX_TOTAL_CANVAS_CHARS} karakter."
+        )
+    return errors
+
+
 class ConceptManifest(BaseModel):
     """Eklenti konsept şablonunun tam manifest sözleşmesi."""
 
@@ -378,7 +494,7 @@ class ManifestValidationIssue(BaseModel):
 class TemplateSyncResult(BaseModel):
     """Şablon senkronizasyonu sonucu."""
 
-    synced: list[ConceptTemplateRecord] = Field(default_factory=list)
+    synced: list[RegisteredConceptTemplate] = Field(default_factory=list)
     errors: list[ManifestValidationIssue] = Field(default_factory=list)
     deactivated_codes: list[str] = Field(default_factory=list)
 
@@ -479,10 +595,16 @@ def sync_templates(
         for manifest_path, manifest in valid_manifests:
             seen_codes.add(manifest.code)
             existing = conn.execute(
-                "SELECT version, is_active, overflow_validated FROM concept_templates WHERE code = ?",
+                """
+                SELECT version, manifest_json, is_active, overflow_validated,
+                       visual_approved, visual_approved_at
+                FROM concept_templates
+                WHERE code = ?
+                """,
                 (manifest.code,),
             ).fetchone()
 
+            serialized_manifest = json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False)
             layout_check = validate_template_layout_constraints(
                 manifest,
                 longest_branch_name=longest_branch_name,
@@ -490,22 +612,36 @@ def sync_templates(
 
             if existing is None:
                 overflow_validated = manifest.overflow_validated and layout_check.is_valid
-                is_active = manifest.is_active and overflow_validated
+                visual_approved = False
+                visual_approved_at: str | None = None
+                is_active = False
             else:
-                if existing["version"] == manifest.version:
+                unchanged = (
+                    existing["version"] == manifest.version
+                    and existing["manifest_json"] == serialized_manifest
+                )
+                if unchanged:
                     overflow_validated = (
                         bool(existing["overflow_validated"]) or manifest.overflow_validated
                     ) and layout_check.is_valid
+                    visual_approved = bool(existing["visual_approved"]) and layout_check.is_valid
+                    visual_approved_at = existing["visual_approved_at"] if visual_approved else None
                     is_active = (
-                        bool(existing["is_active"]) or manifest.is_active
-                    ) and overflow_validated
+                        (bool(existing["is_active"]) or manifest.is_active)
+                        and overflow_validated
+                        and visual_approved
+                    )
                 else:
                     overflow_validated = manifest.overflow_validated and layout_check.is_valid
-                    is_active = manifest.is_active and overflow_validated
+                    visual_approved = False
+                    visual_approved_at = None
+                    is_active = False
 
             if not layout_check.is_valid:
                 is_active = False
                 overflow_validated = False
+                visual_approved = False
+                visual_approved_at = None
                 errors.append(
                     ManifestValidationIssue(
                         manifest_path=str(manifest_path),
@@ -520,8 +656,9 @@ def sync_templates(
                     INSERT INTO concept_templates (
                         code, name, version, media_type, width, height,
                         duration_seconds, fps, manifest_json, manifest_path,
-                        is_active, overflow_validated, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        is_active, overflow_validated, visual_approved, visual_approved_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         manifest.code,
@@ -532,10 +669,12 @@ def sync_templates(
                         manifest.height,
                         manifest.duration_seconds,
                         manifest.fps,
-                        json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False),
+                        serialized_manifest,
                         str(manifest_path),
                         1 if is_active else 0,
                         1 if overflow_validated else 0,
+                        1 if visual_approved else 0,
+                        visual_approved_at,
                         timestamp,
                         timestamp,
                     ),
@@ -555,6 +694,8 @@ def sync_templates(
                         manifest_path = ?,
                         is_active = ?,
                         overflow_validated = ?,
+                        visual_approved = ?,
+                        visual_approved_at = ?,
                         updated_at = ?
                     WHERE code = ?
                     """,
@@ -566,10 +707,12 @@ def sync_templates(
                         manifest.height,
                         manifest.duration_seconds,
                         manifest.fps,
-                        json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False),
+                        serialized_manifest,
                         str(manifest_path),
                         1 if is_active else 0,
                         1 if overflow_validated else 0,
+                        1 if visual_approved else 0,
+                        visual_approved_at,
                         timestamp,
                         manifest.code,
                     ),
@@ -600,22 +743,49 @@ def list_templates(
     conn: sqlite3.Connection,
     *,
     active_only: bool = False,
-) -> list[ConceptTemplateRecord]:
+) -> list[RegisteredConceptTemplate]:
     """Kayıtlı konsept şablonlarını ada göre sıralı döndürür."""
     query = "SELECT * FROM concept_templates"
     if active_only:
-        query += " WHERE is_active = 1"
+        query += " WHERE is_active = 1 AND visual_approved = 1"
     query += " ORDER BY name ASC, code ASC"
     rows = conn.execute(query).fetchall()
-    return [ConceptTemplateRecord.from_row(row) for row in rows]
+    return [RegisteredConceptTemplate.from_row(row) for row in rows]
 
 
-def list_active_templates(conn: sqlite3.Connection) -> list[ConceptTemplateRecord]:
-    """Yalnızca aktif konsept şablonlarını döndürür."""
+def list_active_templates(conn: sqlite3.Connection) -> list[RegisteredConceptTemplate]:
+    """Yalnızca görsel olarak onaylanmış ve aktif konsept şablonlarını döndürür."""
     return list_templates(conn, active_only=True)
 
 
-def get_template(conn: sqlite3.Connection, code: str) -> ConceptTemplateRecord:
+def is_template_selectable_for_batch(record: RegisteredConceptTemplate) -> bool:
+    """Yeni kampanya partisinde seçilebilirlik kapısını değerlendirir."""
+    if record.is_active and record.overflow_validated and record.visual_approved:
+        return True
+    if (
+        record.code in PILOT_TEMPLATE_CODES
+        and record.version == "1.0.0"
+        and not record.is_active
+        and not record.overflow_validated
+        and not record.visual_approved
+        and record.visual_approved_at is None
+    ):
+        return True
+    return False
+
+
+def list_selectable_templates(
+    conn: sqlite3.Connection,
+) -> list[RegisteredConceptTemplate]:
+    """Yeni kampanya partisinde seçilebilir şablonları döndürür."""
+    return [
+        tpl
+        for tpl in list_templates(conn, active_only=False)
+        if is_template_selectable_for_batch(tpl)
+    ]
+
+
+def get_template(conn: sqlite3.Connection, code: str) -> RegisteredConceptTemplate:
     """Kodu verilen konsept şablonunu döndürür; bulunamazsa TemplateNotFoundError fırlatır."""
     row = conn.execute(
         "SELECT * FROM concept_templates WHERE code = ?",
@@ -623,7 +793,7 @@ def get_template(conn: sqlite3.Connection, code: str) -> ConceptTemplateRecord:
     ).fetchone()
     if row is None:
         raise TemplateNotFoundError(f"Konsept şablonu bulunamadı: '{code}'.")
-    return ConceptTemplateRecord.from_row(row)
+    return RegisteredConceptTemplate.from_row(row)
 
 
 def parse_template_manifest(record: ConceptTemplateRecord) -> ConceptManifest:
@@ -642,11 +812,11 @@ def set_template_overflow_validated(
     validated: bool,
     *,
     now: datetime | None = None,
-) -> ConceptTemplateRecord:
+) -> RegisteredConceptTemplate:
     """Şablonun taşma/güvenli alan doğrulama durumunu günceller."""
     existing = get_template(conn, code)
     timestamp = (now or datetime.now(timezone.utc)).isoformat()
-    next_active = existing.is_active if validated else False
+    next_active = (existing.is_active and existing.visual_approved) if validated else False
 
     with conn:
         conn.execute(
@@ -660,14 +830,47 @@ def set_template_overflow_validated(
     return get_template(conn, code)
 
 
+def set_template_visual_approved(
+    conn: sqlite3.Connection,
+    code: str,
+    approved: bool,
+    *,
+    now: datetime | None = None,
+) -> RegisteredConceptTemplate:
+    """Şablonun görsel inceleme onay durumunu ve onay zamanını günceller."""
+    get_template(conn, code)
+    timestamp = (now or datetime.now(timezone.utc)).isoformat()
+
+    with conn:
+        if approved:
+            conn.execute(
+                """
+                UPDATE concept_templates
+                SET visual_approved = 1, visual_approved_at = ?, updated_at = ?
+                WHERE code = ?
+                """,
+                (timestamp, timestamp, code),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE concept_templates
+                SET visual_approved = 0, visual_approved_at = NULL, is_active = 0, updated_at = ?
+                WHERE code = ?
+                """,
+                (timestamp, code),
+            )
+    return get_template(conn, code)
+
+
 def set_template_active(
     conn: sqlite3.Connection,
     code: str,
     is_active: bool,
     *,
     now: datetime | None = None,
-) -> ConceptTemplateRecord:
-    """Şablonu aktif veya pasif yapar; taşma ve güvenli alan kapısını geçmeyen aktivasyonu reddeder."""
+) -> RegisteredConceptTemplate:
+    """Şablonu aktif veya pasif yapar; taşma ve görsel onay kapısını geçmeyen aktivasyonu reddeder."""
     existing = get_template(conn, code)
     timestamp = (now or datetime.now(timezone.utc)).isoformat()
     if is_active:
@@ -685,7 +888,8 @@ def set_template_active(
                 conn.execute(
                     """
                     UPDATE concept_templates
-                    SET is_active = 0, overflow_validated = 0, updated_at = ?
+                    SET is_active = 0, overflow_validated = 0,
+                        visual_approved = 0, visual_approved_at = NULL, updated_at = ?
                     WHERE code = ?
                     """,
                     (timestamp, code),
@@ -694,10 +898,60 @@ def set_template_active(
                 f"'{code}' şablonu taşma/güvenli alan ön doğrulamasından geçemedi: "
                 + " | ".join(layout_check.errors)
             )
+        if not existing.visual_approved:
+            raise TemplateActivationError(
+                f"'{code}' şablonu görsel inceleme onayı (visual_approved=1) olmadan aktif edilemez."
+            )
 
     with conn:
         conn.execute(
             "UPDATE concept_templates SET is_active = ?, updated_at = ? WHERE code = ?",
             (1 if is_active else 0, timestamp, code),
+        )
+    return get_template(conn, code)
+
+
+def approve_and_activate_template(
+    conn: sqlite3.Connection,
+    code: str,
+    *,
+    now: datetime | None = None,
+) -> RegisteredConceptTemplate:
+    """Taşma/SafeZone doğrulaması geçen şablona görsel onay verir ve aktifleştirir."""
+    existing = get_template(conn, code)
+    manifest = parse_template_manifest(existing)
+    timestamp = (now or datetime.now(timezone.utc)).isoformat()
+    layout_check = validate_template_layout_constraints(
+        manifest,
+        longest_branch_name=_get_longest_branch_name(conn),
+    )
+    if not layout_check.is_valid:
+        with conn:
+            conn.execute(
+                """
+                UPDATE concept_templates
+                SET is_active = 0, overflow_validated = 0,
+                    visual_approved = 0, visual_approved_at = NULL, updated_at = ?
+                WHERE code = ?
+                """,
+                (timestamp, code),
+            )
+        raise TemplateActivationError(
+            f"'{code}' şablonu taşma/güvenli alan ön doğrulamasından geçemedi: "
+            + " | ".join(layout_check.errors)
+        )
+
+    with conn:
+        conn.execute(
+            """
+            UPDATE concept_templates
+            SET overflow_validated = 1,
+                visual_approved = 1,
+                visual_approved_at = ?,
+                is_active = 1,
+                updated_at = ?
+            WHERE code = ?
+            """,
+            (timestamp, timestamp, code),
         )
     return get_template(conn, code)

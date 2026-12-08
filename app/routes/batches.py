@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import unicodedata
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -30,12 +32,20 @@ from app.services.branch_service import (
 from app.services.render_worker import RenderError
 from app.services.template_registry import (
     FORBIDDEN_TEXT_FIELD_NAMES,
+    PILOT_TEMPLATE_CODES,
+    TURKISH_STRESS_CHARS,
     ConceptManifest,
+    RegisteredConceptTemplate,
+    TemplateActivationError,
     TemplateNotFoundError,
+    approve_and_activate_template,
     get_template,
     get_template_manifest,
+    is_template_selectable_for_batch,
+    list_selectable_templates,
     list_templates,
     parse_template_manifest,
+    validate_template_layout_constraints,
 )
 from app.services.variation_agent import (
     VariationError,
@@ -45,6 +55,16 @@ from app.services.variation_agent import (
 from app.web_app import AppContext, get_ctx, open_db
 
 router = APIRouter(prefix="/batches", tags=["batches"])
+
+_NON_ALNUM_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
+_WHITESPACE_RE = re.compile(r"\s+", flags=re.UNICODE)
+
+
+def _normalize_turkish_text(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text or "")
+    normalized = normalized.replace("İ", "i").replace("I", "ı").lower()
+    normalized = _NON_ALNUM_RE.sub(" ", normalized)
+    return _WHITESPACE_RE.sub(" ", normalized).strip()
 
 
 def _default_shared_params(manifest: ConceptManifest) -> dict[str, Any]:
@@ -92,6 +112,63 @@ def _build_branch_items(
     return items
 
 
+def _sample_text_for_field(label: str, max_chars: int) -> str:
+    base = f"{label}: {TURKISH_STRESS_CHARS} örnek metin"
+    if len(base) <= max_chars:
+        return base
+    return base[:max_chars]
+
+
+def _build_template_review_cards(
+    conn: sqlite3.Connection,
+    all_templates: list[RegisteredConceptTemplate],
+) -> list[dict[str, Any]]:
+    row = conn.execute(
+        "SELECT display_name FROM branch_accounts ORDER BY LENGTH(display_name) DESC LIMIT 1"
+    ).fetchone()
+    longest_branch_name = str(row["display_name"]).strip() if row and row["display_name"] else None
+
+    cards: list[dict[str, Any]] = []
+    for tpl in all_templates:
+        manifest = parse_template_manifest(tpl)
+        layout_check = validate_template_layout_constraints(
+            manifest,
+            longest_branch_name=longest_branch_name,
+        )
+        is_selectable = is_template_selectable_for_batch(tpl)
+        is_pilot_default = (
+            tpl.code in PILOT_TEMPLATE_CODES and not tpl.visual_approved and is_selectable
+        )
+        sample_preview = {
+            "resolution": f"{manifest.width}x{manifest.height}",
+            "composition_id": manifest.renderer_composition_id,
+            "safe_zone": layout_check.safe_zone,
+            "usable_size": f"{layout_check.usable_width}x{layout_check.usable_height}",
+            "sample_branch_name": layout_check.sample_branch_name,
+            "text_samples": [
+                {
+                    "name": field.name,
+                    "label": field.label,
+                    "max_chars": field.max_chars,
+                    "sample": _sample_text_for_field(field.label, field.max_chars),
+                }
+                for field in manifest.text_fields
+            ],
+            "reference_screenshots": manifest.reference_screenshots,
+        }
+        cards.append(
+            {
+                "record": tpl,
+                "manifest": manifest,
+                "layout_check": layout_check,
+                "is_selectable": is_selectable,
+                "is_pilot_default": is_pilot_default,
+                "sample_preview": sample_preview,
+            }
+        )
+    return cards
+
+
 def _load_batch_and_manifest(
     conn: sqlite3.Connection,
     batch_id: int,
@@ -136,15 +213,26 @@ def _compute_queue_summary(jobs: list[dict[str, Any]]) -> dict[str, Any]:
         status_val = item["job"].status.value
         counts[status_val] = counts.get(status_val, 0) + 1
     queued_count = counts.get(JobStatus.RENDER_KUYRUKTA.value, 0)
+    awaiting_approval_count = counts.get(JobStatus.RENDER_EDILDI.value, 0)
+    approved_count = counts.get(JobStatus.ONAYLANDI.value, 0)
+    manual_entry_needed_count = sum(
+        1
+        for item in jobs
+        if item["job"].status in (JobStatus.TASLAK, JobStatus.HATA)
+        and (item["job"].error_message or item["job"].error_log)
+    )
     return {
         "total": len(jobs),
         "ready_count": counts.get(JobStatus.METIN_HAZIR.value, 0),
         "queued_count": queued_count,
-        "rendered_count": counts.get(JobStatus.RENDER_EDILDI.value, 0)
-        + counts.get(JobStatus.ONAYLANDI.value, 0)
+        "rendered_count": awaiting_approval_count
+        + approved_count
         + counts.get(JobStatus.PAYLASILDI.value, 0),
+        "awaiting_approval_count": awaiting_approval_count,
+        "approved_count": approved_count,
         "revision_count": counts.get(JobStatus.REVIZE_GEREKLI.value, 0),
         "error_count": counts.get(JobStatus.HATA.value, 0),
+        "manual_entry_needed_count": manual_entry_needed_count,
         "has_queued": queued_count > 0,
     }
 
@@ -207,7 +295,9 @@ def new_batch_page(
 ) -> HTMLResponse:
     """Yeni kampanya partisi oluşturma ekranını render eder."""
     with open_db(ctx) as conn:
-        templates = list_templates(conn, active_only=False)
+        all_templates = list_templates(conn, active_only=False)
+        templates = list_selectable_templates(conn)
+        template_cards = _build_template_review_cards(conn, all_templates)
         selected_template = None
         manifest: ConceptManifest | None = None
         if templates:
@@ -229,6 +319,7 @@ def new_batch_page(
         context={
             "active_nav": "batches",
             "templates": templates,
+            "template_cards": template_cards,
             "selected_template": selected_template,
             "manifest": manifest,
             "shared_params": shared_params,
@@ -295,12 +386,20 @@ async def create_batch_submit(
         target_date = date.today()
         error_message = f"Geçersiz tarih formatı: '{target_date_raw}'."
 
+    all_templates: list[RegisteredConceptTemplate] = []
+    templates: list[RegisteredConceptTemplate] = []
     with open_db(ctx) as conn:
-        templates = list_templates(conn, active_only=False)
+        all_templates = list_templates(conn, active_only=False)
+        templates = list_selectable_templates(conn)
         try:
             selected_template = get_template(conn, concept_code)
             manifest = parse_template_manifest(selected_template)
             shared_params = _default_shared_params(manifest)
+            if not is_template_selectable_for_batch(selected_template):
+                error_message = (
+                    f"'{selected_template.name}' ({selected_template.code}) şablonu "
+                    "görsel inceleme onayı (visual_approved=1) olmadan yeni kampanya partisinde seçilemez."
+                )
         except TemplateNotFoundError as exc:
             error_message = str(exc)
 
@@ -422,6 +521,7 @@ async def create_batch_submit(
 
     if error_message is not None or manifest is None or selected_template is None:
         with open_db(ctx) as conn:
+            template_cards = _build_template_review_cards(conn, all_templates)
             branch_items = _build_branch_items(
                 conn,
                 manifest,
@@ -435,6 +535,7 @@ async def create_batch_submit(
             context={
                 "active_nav": "batches",
                 "templates": templates,
+                "template_cards": template_cards,
                 "selected_template": selected_template,
                 "manifest": manifest,
                 "shared_params": shared_params,
@@ -487,8 +588,66 @@ async def create_batch_submit(
                     ),
                 )
 
-        ctx.variation_service.generate_for_batch(conn, batch_id)
+        try:
+            ctx.variation_service.generate_for_batch(conn, batch_id)
+        except Exception as exc:
+            err_msg = (
+                f"LLM servisine erişilemedi veya metin üretimi başarısız oldu: {exc}. "
+                "Dinamik metin alanlarını aşağıdan elle doldurup kaydedebilirsiniz."
+            )
+            err_ts = datetime.now(timezone.utc).isoformat()
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE content_jobs
+                    SET error_message = ?,
+                        error_log = ?,
+                        updated_at = ?
+                    WHERE batch_id = ? AND status = ?
+                    """,
+                    (err_msg, err_msg, err_ts, batch_id, JobStatus.TASLAK.value),
+                )
     return RedirectResponse(url=f"/batches/{batch_id}", status_code=303)
+
+
+@router.post("/templates/{concept_code}/approve", response_model=None)
+def approve_template_visual_review(
+    concept_code: str,
+    request: Request,
+    ctx: AppContext = Depends(get_ctx),
+) -> Response:
+    """Şablonu görsel inceleme onayıyla birlikte aktifleştirir."""
+    with open_db(ctx) as conn:
+        try:
+            approve_and_activate_template(conn, concept_code)
+        except TemplateNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except TemplateActivationError as exc:
+            all_templates = list_templates(conn, active_only=False)
+            templates = list_selectable_templates(conn)
+            template_cards = _build_template_review_cards(conn, all_templates)
+            selected_template = templates[0] if templates else None
+            manifest = parse_template_manifest(selected_template) if selected_template else None
+            shared_params = _default_shared_params(manifest) if manifest is not None else {}
+            branch_items = _build_branch_items(conn, manifest, shared_params, ctx=ctx)
+            return ctx.jinja.TemplateResponse(
+                request=request,
+                name="batches/new.html",
+                context={
+                    "active_nav": "batches",
+                    "templates": templates,
+                    "template_cards": template_cards,
+                    "selected_template": selected_template,
+                    "manifest": manifest,
+                    "shared_params": shared_params,
+                    "branch_items": branch_items,
+                    "target_date": date.today().isoformat(),
+                    "error_message": str(exc),
+                },
+                status_code=400,
+            )
+
+    return RedirectResponse(url=f"/batches/new?concept_code={concept_code}", status_code=303)
 
 
 @router.get("/{batch_id}", response_class=HTMLResponse)
@@ -571,21 +730,61 @@ async def save_job_text_fields(
                 continue
             raw_val = form.get(f"field__{spec.name}")
             val = raw_val.strip() if isinstance(raw_val, str) else ""
-            if spec.required and not val:
-                validation_error = f"'{spec.label}' alanı boş bırakılamaz."
-                break
-            if len(val) > spec.max_chars:
-                validation_error = (
-                    f"'{spec.label}' alanı en fazla {spec.max_chars} karakter olabilir "
-                    f"(girilen: {len(val)})."
-                )
-                break
             cleaned_fields[spec.name] = val
+            if validation_error is None:
+                if spec.required and not val:
+                    validation_error = f"'{spec.label}' alanı boş bırakılamaz."
+                elif len(val) > spec.max_chars:
+                    validation_error = (
+                        f"'{spec.label}' alanı en fazla {spec.max_chars} karakter olabilir "
+                        f"(girilen: {len(val)})."
+                    )
 
         raw_caption = form.get("caption")
         caption_text = raw_caption.strip() if isinstance(raw_caption, str) else ""
         if validation_error is None and manifest.caption_rules.required and not caption_text:
             validation_error = "Instagram açıklaması (caption) boş bırakılamaz."
+        caption_max = getattr(manifest.caption_rules, "max_chars", None)
+        if validation_error is None and caption_max and len(caption_text) > caption_max:
+            validation_error = (
+                f"Instagram açıklaması (caption) en fazla {caption_max} karakter olabilir "
+                f"(girilen: {len(caption_text)})."
+            )
+
+        if validation_error is None:
+            other_rows = conn.execute(
+                """
+                SELECT cj.id, cj.text_fields, cj.caption, ba.display_name AS branch_display_name
+                FROM content_jobs cj
+                JOIN branch_accounts ba ON ba.id = cj.branch_id
+                WHERE cj.batch_id = ? AND cj.id != ?
+                """,
+                (batch_id, job_id),
+            ).fetchall()
+            norm_caption = _normalize_turkish_text(caption_text)
+            for other_row in other_rows:
+                other_branch_name = str(other_row["branch_display_name"])
+                other_fields = json.loads(other_row["text_fields"] or "{}")
+                for spec in manifest.text_fields:
+                    if spec.name in FORBIDDEN_TEXT_FIELD_NAMES:
+                        continue
+                    norm_val = _normalize_turkish_text(cleaned_fields.get(spec.name, ""))
+                    norm_other = _normalize_turkish_text(str(other_fields.get(spec.name, "")))
+                    if norm_val and norm_val == norm_other:
+                        validation_error = (
+                            f"'{spec.label}' alanı aynı partideki '{other_branch_name}' şubesiyle aynı "
+                            "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir metin girin."
+                        )
+                        break
+                if validation_error is not None:
+                    break
+                norm_other_caption = _normalize_turkish_text(str(other_row["caption"] or ""))
+                if norm_caption and norm_caption == norm_other_caption:
+                    validation_error = (
+                        f"Instagram açıklaması (caption) aynı partideki '{other_branch_name}' şubesiyle aynı "
+                        "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir açıklama girin."
+                    )
+                    break
 
         if validation_error is not None:
             if request.headers.get("HX-Request") == "true":
@@ -702,20 +901,47 @@ def regenerate_single_job(
     with open_db(ctx) as conn:
         batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
         row = conn.execute(
-            "SELECT 1 FROM content_jobs WHERE id = ? AND batch_id = ?",
+            "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
             (job_id, batch_id),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"İş bulunamadı (job_id={job_id}).")
 
+        card_error: str | None = None
+        saved_notice: str | None = None
         try:
             result = ctx.variation_service.generate_for_job(conn, job_id)
+            job_out = result.job
+            branch = get_branch(conn, result.branch_id)
+            card_error = result.error if not result.succeeded else None
+            saved_notice = "Yeni varyasyon üretildi ✓" if result.succeeded else None
         except InvalidTransitionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except VariationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            err_msg = (
+                f"LLM servisine erişilemedi veya metin üretilemedi: {exc}. "
+                "Alanları elle doldurup Metni Kaydet ile devam edebilirsiniz."
+            )
+            err_ts = datetime.now(timezone.utc).isoformat()
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE content_jobs
+                    SET error_message = ?,
+                        error_log = ?,
+                        updated_at = ?
+                    WHERE id = ? AND batch_id = ?
+                    """,
+                    (err_msg, err_msg, err_ts, job_id, batch_id),
+                )
+            updated_row = conn.execute(
+                "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
+                (job_id, batch_id),
+            ).fetchone()
+            job_out = ContentJob.from_row(updated_row)
+            branch = get_branch(conn, job_out.branch_id)
+            card_error = err_msg
 
-        branch = get_branch(conn, result.branch_id)
     if request.headers.get("HX-Request") == "true":
         return ctx.jinja.TemplateResponse(
             request=request,
@@ -723,12 +949,104 @@ def regenerate_single_job(
             context={
                 "batch": batch,
                 "manifest": manifest,
-                "job": result.job,
+                "job": job_out,
                 "branch": branch,
-                "card_error": result.error if not result.succeeded else None,
-                "saved_notice": "Yeni varyasyon üretildi ✓" if result.succeeded else None,
+                "card_error": card_error,
+                "saved_notice": saved_notice,
             },
         )
+    return RedirectResponse(url=f"/batches/{batch_id}#job-{job_id}", status_code=303)
+
+
+@router.post("/{batch_id}/approve-all", response_model=None)
+def approve_all_batch_jobs(
+    batch_id: int,
+    ctx: AppContext = Depends(get_ctx),
+) -> Response:
+    """Partideki tüm RENDER_EDILDI işleri operatör onayıyla ONAYLANDI durumuna geçirir."""
+    with open_db(ctx) as conn:
+        _load_batch_and_manifest(conn, batch_id)
+        rows = conn.execute(
+            "SELECT * FROM content_jobs WHERE batch_id = ? AND status = ? ORDER BY id ASC",
+            (batch_id, JobStatus.RENDER_EDILDI.value),
+        ).fetchall()
+        timestamp = datetime.now(timezone.utc)
+        for row in rows:
+            job = ContentJob.from_row(row)
+            try:
+                updated = job.transition_to(
+                    JobStatus.ONAYLANDI,
+                    by_operator=True,
+                    note="Parti görünümünden toplu onaylandı.",
+                    now=timestamp,
+                )
+            except InvalidTransitionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            _persist_edited_job(
+                conn,
+                updated,
+                transitions=[
+                    (
+                        JobStatus.RENDER_EDILDI,
+                        JobStatus.ONAYLANDI,
+                        "Parti görünümünden toplu onaylandı.",
+                    )
+                ],
+                actor="operator",
+            )
+    return RedirectResponse(url=f"/batches/{batch_id}", status_code=303)
+
+
+@router.post("/{batch_id}/jobs/{job_id}/retry", response_model=None)
+def retry_single_job(
+    batch_id: int,
+    job_id: int,
+    request: Request,
+    ctx: AppContext = Depends(get_ctx),
+) -> Response:
+    """HATA durumundaki tek bir işi diğer işleri etkilemeden yeniden render kuyruğuna ekler."""
+    with open_db(ctx) as conn:
+        batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
+        row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
+            (job_id, batch_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı (job_id={job_id}).")
+
+        job = ContentJob.from_row(row)
+        if job.status != JobStatus.HATA:
+            raise HTTPException(
+                status_code=409,
+                detail="Yalnızca HATA durumundaki işler tekrar denenebilir.",
+            )
+
+        try:
+            ctx.render_worker.enqueue_job(conn, job_id, by_operator=True)
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except RenderError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        if request.headers.get("HX-Request") == "true":
+            updated_row = conn.execute(
+                "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
+                (job_id, batch_id),
+            ).fetchone()
+            updated_job = ContentJob.from_row(updated_row)
+            branch = get_branch(conn, updated_job.branch_id)
+            return ctx.jinja.TemplateResponse(
+                request=request,
+                name="batches/_job_card.html",
+                context={
+                    "batch": batch,
+                    "manifest": manifest,
+                    "job": updated_job,
+                    "branch": branch,
+                    "card_error": None,
+                    "saved_notice": "İş yeniden render kuyruğuna alındı ✓",
+                },
+            )
     return RedirectResponse(url=f"/batches/{batch_id}#job-{job_id}", status_code=303)
 
 

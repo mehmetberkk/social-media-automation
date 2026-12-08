@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS branch_accounts (
     logo_dark_path TEXT,
     primary_color TEXT NOT NULL,
     secondary_color TEXT NOT NULL,
-    font_family TEXT,
+    font_family TEXT DEFAULT 'Inter',
     tone_notes TEXT NOT NULL DEFAULT '',
     default_hashtags TEXT NOT NULL DEFAULT '[]',
     is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS concept_templates (
     manifest_path TEXT,
     is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0, 1)),
     overflow_validated INTEGER NOT NULL DEFAULT 0 CHECK(overflow_validated IN (0, 1)),
+    visual_approved INTEGER DEFAULT 0,
+    visual_approved_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -117,6 +119,8 @@ CREATE TABLE IF NOT EXISTS publication_records (
     adapter_name TEXT NOT NULL,
     output_dir TEXT,
     media_path TEXT,
+    status TEXT DEFAULT 'PUBLISHED',
+    external_post_id TEXT,
     published_at TEXT NOT NULL,
     metadata_json TEXT NOT NULL DEFAULT '{}'
 );
@@ -148,6 +152,17 @@ BRANCH_ACCOUNT_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("address", "TEXT NOT NULL DEFAULT ''"),
     ("application_url", "TEXT NOT NULL DEFAULT ''"),
     ("brand_tagline", "TEXT NOT NULL DEFAULT ''"),
+    ("font_family", "TEXT DEFAULT 'Inter'"),
+)
+
+CONCEPT_TEMPLATE_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("visual_approved", "INTEGER DEFAULT 0"),
+    ("visual_approved_at", "TEXT"),
+)
+
+PUBLICATION_RECORD_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("status", "TEXT DEFAULT 'PUBLISHED'"),
+    ("external_post_id", "TEXT"),
 )
 
 CONTENT_JOB_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -187,11 +202,23 @@ def migrate_content_jobs(conn: sqlite3.Connection) -> list[str]:
     return _migrate_table_columns(conn, "content_jobs", CONTENT_JOB_MIGRATIONS)
 
 
+def migrate_concept_templates(conn: sqlite3.Connection) -> list[str]:
+    """Mevcut concept_templates tablosuna görsel onay sütunlarını güvenle ekler."""
+    return _migrate_table_columns(conn, "concept_templates", CONCEPT_TEMPLATE_MIGRATIONS)
+
+
+def migrate_publication_records(conn: sqlite3.Connection) -> list[str]:
+    """Mevcut publication_records tablosuna durum ve harici gönderi sütunlarını güvenle ekler."""
+    return _migrate_table_columns(conn, "publication_records", PUBLICATION_RECORD_MIGRATIONS)
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     """Veritabanı tablolarını ve indekslerini kurar, eksik sütunları göçürür."""
     conn.executescript(SCHEMA_SQL)
     migrate_branch_accounts(conn)
     migrate_content_jobs(conn)
+    migrate_concept_templates(conn)
+    migrate_publication_records(conn)
     conn.execute("PRAGMA user_version = 1")
     conn.commit()
 

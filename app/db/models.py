@@ -31,6 +31,18 @@ _TR_CHAR_MAP = str.maketrans(
 
 _HANDLE_PATTERN = re.compile(r"^[A-Za-z0-9._]{1,30}$")
 
+DEFAULT_FONT_FAMILY = "Inter"
+ALLOWED_FONT_FAMILIES: tuple[str, ...] = (
+    "Inter",
+    "Montserrat",
+    "Plus Jakarta Sans",
+    "Poppins",
+    "Playfair Display",
+)
+_ALLOWED_FONT_LOOKUP: dict[str, str] = {
+    font.casefold(): font for font in ALLOWED_FONT_FAMILIES
+}
+
 
 class JobStatus(StrEnum):
     """Üretim işinin yaşam döngüsü durumları."""
@@ -50,7 +62,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
         {JobStatus.METIN_HAZIR, JobStatus.HATA, JobStatus.REVIZE_GEREKLI}
     ),
     JobStatus.METIN_HAZIR: frozenset(
-        {JobStatus.RENDER_KUYRUKTA, JobStatus.REVIZE_GEREKLI}
+        {JobStatus.RENDER_KUYRUKTA, JobStatus.HATA, JobStatus.REVIZE_GEREKLI}
     ),
     JobStatus.RENDER_KUYRUKTA: frozenset({JobStatus.RENDER_EDILDI, JobStatus.HATA}),
     JobStatus.RENDER_EDILDI: frozenset(
@@ -58,7 +70,7 @@ ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     ),
     JobStatus.ONAYLANDI: frozenset({JobStatus.PAYLASILDI, JobStatus.REVIZE_GEREKLI}),
     JobStatus.PAYLASILDI: frozenset({JobStatus.REVIZE_GEREKLI}),
-    JobStatus.REVIZE_GEREKLI: frozenset({JobStatus.METIN_HAZIR}),
+    JobStatus.REVIZE_GEREKLI: frozenset({JobStatus.METIN_HAZIR, JobStatus.HATA}),
     JobStatus.HATA: frozenset({JobStatus.RENDER_KUYRUKTA, JobStatus.METIN_HAZIR}),
 }
 
@@ -206,7 +218,7 @@ class BranchAccountBase(BaseModel):
     logo_dark_path: str | None = None
     primary_color: str = Field(..., pattern=r"^#[0-9A-Fa-f]{6}$")
     secondary_color: str = Field(..., pattern=r"^#[0-9A-Fa-f]{6}$")
-    font_family: str | None = None
+    font_family: str = DEFAULT_FONT_FAMILY
     tone_notes: str = ""
     default_hashtags: list[str] = Field(default_factory=list)
     is_active: bool = True
@@ -241,6 +253,24 @@ class BranchAccountBase(BaseModel):
                 "içerebilir (1-30 karakter)."
             )
         return cleaned.lower()
+
+    @field_validator("font_family", mode="before")
+    @classmethod
+    def _validate_font_family(cls, value: Any) -> str:
+        if value is None:
+            return DEFAULT_FONT_FAMILY
+        if not isinstance(value, str):
+            raise ValueError("Yazı tipi (font_family) metin olmalıdır.")
+        cleaned = value.strip()
+        if not cleaned:
+            return DEFAULT_FONT_FAMILY
+        canonical = _ALLOWED_FONT_LOOKUP.get(cleaned.casefold())
+        if canonical is None:
+            allowed_list = ", ".join(ALLOWED_FONT_FAMILIES)
+            raise ValueError(
+                f"Desteklenmeyen yazı tipi: '{cleaned}'. İzin verilen yerel fontlar: {allowed_list}."
+            )
+        return canonical
 
 
 class BranchAccountCreate(BranchAccountBase):
@@ -279,7 +309,7 @@ class BranchAccount(BranchAccountBase):
             logo_dark_path=row["logo_dark_path"] if "logo_dark_path" in keys else None,
             primary_color=row["primary_color"],
             secondary_color=row["secondary_color"],
-            font_family=row["font_family"],
+            font_family=row["font_family"] if "font_family" in keys else None,
             tone_notes=row["tone_notes"],
             default_hashtags=hashtags,
             is_active=bool(row["is_active"]),
@@ -523,4 +553,47 @@ class ContentJob(BaseModel):
                 "error_log": next_error_log,
                 "updated_at": timestamp,
             }
+        )
+
+
+class PublicationRecord(BaseModel):
+    """Dışa aktarma veya yayın adaptörü sonucu oluşan paylaşım kaydı."""
+
+    id: int | None = None
+    job_id: int
+    adapter_name: str = Field(..., min_length=1)
+    output_dir: str | None = None
+    media_path: str | None = None
+    status: str = "PUBLISHED"
+    external_post_id: str | None = None
+    published_at: datetime
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> PublicationRecord:
+        """SQLite satırından PublicationRecord modeli oluşturur."""
+        keys = set(row.keys())
+        raw_meta = row["metadata"] if "metadata" in keys else row["metadata_json"]
+        metadata = (
+            json.loads(raw_meta)
+            if isinstance(raw_meta, str)
+            else (dict(raw_meta) if raw_meta is not None else {})
+        )
+        raw_published = row["published_at"]
+        published_at = (
+            raw_published
+            if isinstance(raw_published, datetime)
+            else datetime.fromisoformat(raw_published)
+        )
+        raw_status = row["status"] if "status" in keys and row["status"] else "PUBLISHED"
+        return cls(
+            id=row["id"],
+            job_id=row["job_id"],
+            adapter_name=row["adapter_name"],
+            output_dir=row["output_dir"] if "output_dir" in keys else None,
+            media_path=row["media_path"] if "media_path" in keys else None,
+            status=raw_status,
+            external_post_id=row["external_post_id"] if "external_post_id" in keys else None,
+            published_at=published_at,
+            metadata=metadata,
         )

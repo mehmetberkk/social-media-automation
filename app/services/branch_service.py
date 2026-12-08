@@ -30,7 +30,7 @@ class BranchConflictError(BranchServiceError):
     """Yinelenen slug/@handle veya ilişkili kayıt nedeniyle işlem engellendiğinde fırlatılır."""
 
 
-class BranchSlugLockedError(BranchServiceError):
+class BranchSlugLockedError(BranchServiceError, ValueError):
     """Bağlı iş kaydı bulunan şubenin slug değeri değiştirilmek istendiğinde fırlatılır."""
 
 

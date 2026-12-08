@@ -19,6 +19,13 @@
 
 {% include "batches/_queue_status.html" %}
 
+{% if summary.error_count > 0 or summary.manual_entry_needed_count > 0 %}
+<div class="alert alert-error" role="alert" style="margin-bottom: 1.25rem;">
+  <strong>Metin Üretim / Render Hatası:</strong>
+  LLM servisine erişilemeyen veya hata veren işler için aşağıdaki kartlardan tüm dinamik metin alanlarını elle doldurup <em>Metni Kaydet</em> ile <em>Metin Hazır</em> durumuna geçirebilirsiniz.
+</div>
+{% endif %}
+
 <article style="margin-bottom: 1.25rem;">
   <form id="enqueue-form" method="post" action="/batches/{{ batch.id }}/enqueue" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; margin: 0;">
     <div>
@@ -26,6 +33,15 @@
       <small class="muted-meta">Seçili ve <em>Metin Hazır</em> durumundaki şubeler sırayla render edilir.</small>
     </div>
     <button type="submit" style="width: auto; margin: 0;">Onayla ve Render Kuyruğuna Gönder</button>
+  </form>
+  <form method="post" action="/batches/{{ batch.id }}/approve-all" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px solid var(--pico-muted-border-color, #cbd5e1); margin-bottom: 0;">
+    <div>
+      <strong>Render Sonrası Toplu Onay</strong><br />
+      <small class="muted-meta">Onay bekleyen <em>Render Edildi</em> iş sayısı: <strong>{{ summary.awaiting_approval_count }}</strong></small>
+    </div>
+    <button type="submit" class="outline" style="width: auto; margin: 0;" {% if summary.awaiting_approval_count == 0 %}disabled{% endif %}>
+      Tümünü Onayla ({{ summary.awaiting_approval_count }})
+    </button>
   </form>
 </article>
 

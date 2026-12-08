@@ -14,6 +14,7 @@ from app import config
 from app.config import DB_PATH, Settings, TEMPLATES_DIR, ensure_directories
 from app.db.database import (
     RECOVERY_MESSAGE,
+    get_connection,
     init_db,
     initialize_database,
     recover_interrupted_jobs,
@@ -27,6 +28,7 @@ from app.db.models import (
     InvalidTransitionError,
     JobStatus,
     MediaType,
+    PublicationRecord,
     slugify_tr,
 )
 from tests.conftest import insert_batch, insert_branch, insert_concept, insert_job
@@ -372,3 +374,178 @@ def test_config_paths_and_settings_env(
     ensure_directories(custom_settings)
     assert custom_settings.db_path.parent.is_dir()
     assert custom_settings.exports_dir.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("start", "target"),
+    [
+        (JobStatus.TASLAK, JobStatus.REVIZE_GEREKLI),
+        (JobStatus.METIN_HAZIR, JobStatus.HATA),
+        (JobStatus.METIN_HAZIR, JobStatus.REVIZE_GEREKLI),
+        (JobStatus.REVIZE_GEREKLI, JobStatus.HATA),
+    ],
+)
+def test_extended_job_status_transitions(start: JobStatus, target: JobStatus) -> None:
+    job = ContentJob(id=1, batch_id=1, branch_id=1, status=start)
+    updated = job.transition_to(target, note="Durum güncellemesi")
+    assert updated.status == target
+    assert updated.status_history[-1].from_status == start
+    assert updated.status_history[-1].to_status == target
+
+
+def test_revize_gerekli_cannot_skip_to_onaylandi() -> None:
+    job = ContentJob(id=1, batch_id=1, branch_id=1, status=JobStatus.REVIZE_GEREKLI)
+    with pytest.raises(InvalidTransitionError):
+        job.transition_to(JobStatus.ONAYLANDI, by_operator=True)
+
+
+def test_t030_migrations_add_columns_safely_on_legacy_tables(tmp_path: Path) -> None:
+    db_file = tmp_path / "legacy_t030" / "studio.db"
+    conn = get_connection(db_file)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE branch_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                handle TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                city TEXT NOT NULL,
+                district TEXT NOT NULL,
+                phone TEXT NOT NULL DEFAULT '',
+                logo_path TEXT,
+                primary_color TEXT NOT NULL,
+                secondary_color TEXT NOT NULL,
+                tone_notes TEXT NOT NULL DEFAULT '',
+                default_hashtags TEXT NOT NULL DEFAULT '[]',
+                is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE concept_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                media_type TEXT NOT NULL CHECK(media_type IN ('REELS', 'VIDEO_STORY', 'STATIC_STORY', 'POST')),
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                duration_seconds REAL,
+                fps INTEGER,
+                manifest_json TEXT NOT NULL,
+                manifest_path TEXT,
+                is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0, 1)),
+                overflow_validated INTEGER NOT NULL DEFAULT 0 CHECK(overflow_validated IN (0, 1)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE campaign_batches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                concept_code TEXT NOT NULL,
+                concept_version TEXT NOT NULL,
+                target_date TEXT NOT NULL,
+                shared_params TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE content_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER NOT NULL,
+                branch_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'TASLAK',
+                text_fields TEXT NOT NULL DEFAULT '{}',
+                caption TEXT NOT NULL DEFAULT '',
+                hashtags TEXT NOT NULL DEFAULT '[]',
+                revision INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT,
+                output_media_path TEXT,
+                output_caption_path TEXT,
+                output_metadata_path TEXT,
+                published_at TEXT,
+                status_history TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE publication_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL,
+                adapter_name TEXT NOT NULL,
+                output_dir TEXT,
+                media_path TEXT,
+                published_at TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+            """
+        )
+        now_iso = "2026-12-01T10:00:00+00:00"
+        conn.execute(
+            """
+            INSERT INTO branch_accounts (
+                slug, handle, display_name, city, district, primary_color, secondary_color,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("pilot-sube", "pilot_sube", "Pilot Şube", "İstanbul", "Kadıköy", "#112233", "#445566", now_iso, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO concept_templates (
+                code, name, version, media_type, width, height, manifest_json,
+                is_active, overflow_validated, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("brand_overlay_post", "Pilot Post", "1.0.0", "POST", 1080, 1350, "{}", 1, 1, now_iso, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO campaign_batches (concept_code, concept_version, target_date, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            ("brand_overlay_post", "1.0.0", "2026-12-02", now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO content_jobs (batch_id, branch_id, created_at, updated_at)
+            VALUES (1, 1, ?, ?)
+            """,
+            (now_iso, now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO publication_records (job_id, adapter_name, output_dir, media_path, published_at, metadata_json)
+            VALUES (1, 'local_export', 'exports/1', 'exports/1/post.jpg', ?, '{"ok": true}')
+            """,
+            (now_iso,),
+        )
+        conn.commit()
+
+        init_db(conn)
+        init_db(conn)
+
+        branch_cols = {r["name"] for r in conn.execute("PRAGMA table_info(branch_accounts)").fetchall()}
+        concept_cols = {r["name"] for r in conn.execute("PRAGMA table_info(concept_templates)").fetchall()}
+        pub_cols = {r["name"] for r in conn.execute("PRAGMA table_info(publication_records)").fetchall()}
+
+        assert "font_family" in branch_cols
+        assert {"visual_approved", "visual_approved_at"}.issubset(concept_cols)
+        assert {"status", "external_post_id"}.issubset(pub_cols)
+
+        branch_row = conn.execute("SELECT * FROM branch_accounts WHERE slug = 'pilot-sube'").fetchone()
+        assert branch_row["font_family"] == "Inter"
+        assert BranchAccount.from_row(branch_row).font_family == "Inter"
+
+        concept_row = conn.execute("SELECT * FROM concept_templates WHERE code = 'brand_overlay_post'").fetchone()
+        assert concept_row["visual_approved"] == 0
+        assert concept_row["visual_approved_at"] is None
+        assert concept_row["is_active"] == 1
+
+        pub_row = conn.execute("SELECT * FROM publication_records WHERE job_id = 1").fetchone()
+        pub_model = PublicationRecord.from_row(pub_row)
+        assert pub_model.status == "PUBLISHED"
+        assert pub_model.external_post_id is None
+        assert pub_model.metadata == {"ok": True}
+    finally:
+        conn.close()

@@ -35,7 +35,7 @@
       hx-swap="outerHTML"
       style="margin-top: 0.6rem; margin-bottom: 0;"
     >
-      <button type="submit" style="width: auto; padding: 0.35rem 0.7rem; font-size: 0.82rem;">Tekrar Render Et</button>
+      <button type="submit" style="width: auto; padding: 0.35rem 0.7rem; font-size: 0.82rem;">Tekrar Dene</button>
     </form>
   </div>
   {% else %}
@@ -82,13 +82,38 @@
       Klasörde Göster
     </button>
 
-    {% if job.status.value != 'RENDER_KUYRUKTA' %}
+    {% if job.status.value == 'PAYLASILDI' %}
+    <form
+      method="post"
+      action="/jobs/{{ job.id }}/revise"
+      data-confirm-published-revise="true"
+      onsubmit="return confirm('Bu içerik daha önce paylaşıldı olarak işaretlendi. Önceki paylaşım kaydı korunarak revize durumuna geçirmek istediğinize emin misiniz?');"
+    >
+      <button type="submit" class="outline secondary">Revize İste</button>
+    </form>
+    {% elif job.status.value != 'RENDER_KUYRUKTA' %}
     <form method="post" action="/jobs/{{ job.id }}/revise">
       <button type="submit" class="outline secondary">Revize İste</button>
     </form>
     {% endif %}
 
-    {% if job.status.value in ['RENDER_EDILDI', 'ONAYLANDI'] %}
+    {% if job.status.value == 'RENDER_EDILDI' %}
+    <button
+      type="button"
+      hx-post="/jobs/{{ job.id }}/approve"
+      hx-target="#dashboard-card-{{ job.id }}"
+      hx-swap="outerHTML"
+    >
+      Onayla
+    </button>
+    <button
+      type="button"
+      disabled
+      title="Paylaşıldı işaretlemek için önce onaylayın"
+    >
+      Paylaşıldı İşaretle
+    </button>
+    {% elif job.status.value == 'ONAYLANDI' %}
     <button
       type="button"
       hx-post="/jobs/{{ job.id }}/mark-published"

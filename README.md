@@ -45,9 +45,11 @@ Sabit şube marka alanları (logo, renk, resmi ad, telefon, adres) her zaman SQL
 - **Yerel Ollama:**
   ```env
   STUDIO_LLM_PROVIDER=ollama
-  STUDIO_LLM_MODEL=llama3.1
+  STUDIO_LLM_MODEL=qwen2.5:7b
   STUDIO_OLLAMA_BASE_URL=http://localhost:11434
+  STUDIO_LLM_TIMEOUT=60
   ```
+  > İpucu: Düşük VRAM veya daha hızlı yanıt için `qwen2.5:3b` modelini tercih edebilirsiniz (`ollama pull qwen2.5:7b` veya `ollama pull qwen2.5:3b`). Ollama kapalı veya erişilemezse panel otomatik olarak çevrimdışı manuel metin girişi moduna düşer.
 
 ## 3. Uygulamayı Başlatma
 

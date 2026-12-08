@@ -1,0 +1,34 @@
+{
+  "post_image": {
+    "width": 1080,
+    "height": 1350,
+    "top": 60,
+    "bottom": 60,
+    "left": 60,
+    "right": 60
+  },
+  "story_image": {
+    "width": 1080,
+    "height": 1920,
+    "top": 250,
+    "bottom": 340,
+    "left": 60,
+    "right": 60
+  },
+  "story_video": {
+    "width": 1080,
+    "height": 1920,
+    "top": 250,
+    "bottom": 340,
+    "left": 60,
+    "right": 60
+  },
+  "reels": {
+    "width": 1080,
+    "height": 1920,
+    "top": 250,
+    "bottom": 420,
+    "left": 60,
+    "right": 60
+  }
+}

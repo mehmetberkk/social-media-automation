@@ -83,45 +83,79 @@ const reelDefaultProps: ConceptRenderProps = {
   brand_props: DEFAULT_BRAND_PROPS,
 };
 
+export interface ConceptCompositionRegistration {
+  id: string;
+  conceptCode: string;
+  component: React.FC<Record<string, unknown>>;
+  durationInFrames: number;
+  fps: number;
+  width: number;
+  height: number;
+  defaultProps: ConceptRenderProps;
+}
+
+export const CONCEPT_COMPONENT_REGISTRY: Readonly<
+  Record<string, ConceptCompositionRegistration>
+> = {
+  BrandOverlayPost: {
+    id: "BrandOverlayPost",
+    conceptCode: "brand_overlay_post",
+    component: BrandOverlayPost as unknown as React.FC<Record<string, unknown>>,
+    durationInFrames: 1,
+    fps: 30,
+    width: 1080,
+    height: 1350,
+    defaultProps: overlayDefaultProps,
+  },
+  EditorialCardPost: {
+    id: "EditorialCardPost",
+    conceptCode: "editorial_card_post",
+    component: EditorialCardPost as unknown as React.FC<Record<string, unknown>>,
+    durationInFrames: 1,
+    fps: 30,
+    width: 1080,
+    height: 1350,
+    defaultProps: editorialDefaultProps,
+  },
+  ExamSchedulePost: {
+    id: "ExamSchedulePost",
+    conceptCode: "exam_schedule_post",
+    component: ExamSchedulePost as unknown as React.FC<Record<string, unknown>>,
+    durationInFrames: 1,
+    fps: 30,
+    width: 1080,
+    height: 1350,
+    defaultProps: scheduleDefaultProps,
+  },
+  BrandedReelVideo: {
+    id: "BrandedReelVideo",
+    conceptCode: "branded_reel_video",
+    component: BrandedReelVideo as unknown as React.FC<Record<string, unknown>>,
+    durationInFrames: 540,
+    fps: 30,
+    width: 1080,
+    height: 1920,
+    defaultProps: reelDefaultProps,
+  },
+};
+
+export const REGISTERED_COMPOSITION_IDS = Object.keys(CONCEPT_COMPONENT_REGISTRY);
+
 export const RemotionRoot: React.FC = () => {
   return (
     <>
-      <Composition
-        id="BrandOverlayPost"
-        component={BrandOverlayPost as unknown as React.FC<Record<string, unknown>>}
-        durationInFrames={1}
-        fps={30}
-        width={1080}
-        height={1350}
-        defaultProps={overlayDefaultProps as unknown as Record<string, unknown>}
-      />
-      <Composition
-        id="EditorialCardPost"
-        component={EditorialCardPost as unknown as React.FC<Record<string, unknown>>}
-        durationInFrames={1}
-        fps={30}
-        width={1080}
-        height={1350}
-        defaultProps={editorialDefaultProps as unknown as Record<string, unknown>}
-      />
-      <Composition
-        id="ExamSchedulePost"
-        component={ExamSchedulePost as unknown as React.FC<Record<string, unknown>>}
-        durationInFrames={1}
-        fps={30}
-        width={1080}
-        height={1350}
-        defaultProps={scheduleDefaultProps as unknown as Record<string, unknown>}
-      />
-      <Composition
-        id="BrandedReelVideo"
-        component={BrandedReelVideo as unknown as React.FC<Record<string, unknown>>}
-        durationInFrames={540}
-        fps={30}
-        width={1080}
-        height={1920}
-        defaultProps={reelDefaultProps as unknown as Record<string, unknown>}
-      />
+      {Object.values(CONCEPT_COMPONENT_REGISTRY).map((entry) => (
+        <Composition
+          key={entry.id}
+          id={entry.id}
+          component={entry.component}
+          durationInFrames={entry.durationInFrames}
+          fps={entry.fps}
+          width={entry.width}
+          height={entry.height}
+          defaultProps={entry.defaultProps as unknown as Record<string, unknown>}
+        />
+      ))}
     </>
   );
 };

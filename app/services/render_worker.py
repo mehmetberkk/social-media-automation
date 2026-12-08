@@ -8,6 +8,7 @@ import os
 import queue
 import shutil
 import sqlite3
+import struct
 import subprocess
 import tempfile
 import threading
@@ -34,13 +35,201 @@ from app.db.models import (
     get_output_profile,
 )
 from app.services.branch_service import get_branch
-from app.services.publisher import LocalPanelPublisher
-from app.services.template_registry import get_template, parse_template_manifest
+from app.services.publisher import LocalPanelPublisher, build_job_export_dir
+from app.services.template_registry import (
+    get_template,
+    parse_template_manifest,
+    validate_job_text_fit,
+)
 from app.services.variation_agent import build_brand_props
 
 
 class RenderError(Exception):
     """Medya render işlemi sırasında oluşan hata."""
+
+
+def _build_mock_jpeg_bytes(width: int, height: int) -> bytes:
+    """MockRenderer için geçerli JPEG SOI, APP0, SOF0 (boyut) ve EOI başlıkları üretir."""
+    soi = b"\xff\xd8"
+    app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    sof0_payload = struct.pack(">BHHB", 8, height, width, 1) + b"\x01\x11\x00"
+    sof0 = b"\xff\xc0" + struct.pack(">H", len(sof0_payload) + 2) + sof0_payload
+    eoi = b"\xff\xd9"
+    return soi + app0 + sof0 + eoi
+
+
+def _parse_jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        raise RenderError("Çıktı dosyası geçerli bir JPEG başlığına sahip değil.")
+    idx = 2
+    sof_markers = {
+        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+        0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+    }
+    length = len(data)
+    while idx < length - 1:
+        if data[idx] != 0xFF:
+            idx += 1
+            continue
+        while idx < length and data[idx] == 0xFF:
+            idx += 1
+        if idx >= length:
+            break
+        marker = data[idx]
+        idx += 1
+        if marker in (0xD8, 0xD9, 0x00) or (0xD0 <= marker <= 0xD7):
+            continue
+        if idx + 2 > length:
+            break
+        seg_len = struct.unpack(">H", data[idx : idx + 2])[0]
+        if seg_len < 2 or idx + seg_len > length:
+            break
+        if marker in sof_markers and seg_len >= 7:
+            height, width = struct.unpack(">HH", data[idx + 3 : idx + 7])
+            return width, height
+        idx += seg_len
+    raise RenderError("JPEG dosyasında çözünürlük bilgisi (SOF) bulunamadı.")
+
+
+def validate_jpeg_output(
+    file_path: Path,
+    *,
+    expected_width: int,
+    expected_height: int,
+) -> None:
+    """Üretilen JPEG dosyasının formatını ve piksel çözünürlüğünü doğrular."""
+    target = Path(file_path)
+    if not target.is_file() or target.stat().st_size == 0:
+        raise RenderError(f"JPEG çıktı dosyası bulunamadı veya boş: {target}")
+
+    try:
+        from PIL import Image, UnidentifiedImageError  # type: ignore[import-not-found]
+    except ImportError:
+        width, height = _parse_jpeg_dimensions(target.read_bytes())
+    else:
+        try:
+            with Image.open(target) as img:
+                if (img.format or "").upper() != "JPEG":
+                    raise RenderError(
+                        f"Beklenen çıktı formatı JPEG ancak '{img.format}' üretildi: {target}"
+                    )
+                width, height = img.size
+        except (UnidentifiedImageError, OSError) as exc:
+            raise RenderError(f"Geçersiz veya bozuk JPEG çıktısı ({target}): {exc}") from exc
+
+    if (width, height) != (expected_width, expected_height):
+        raise RenderError(
+            f"JPEG çözünürlük uyuşmazlığı: {width}x{height} "
+            f"(beklenen: {expected_width}x{expected_height})."
+        )
+
+
+def validate_mp4_output(
+    file_path: Path,
+    *,
+    expected_width: int,
+    expected_height: int,
+    ffprobe_bin: str | None = None,
+) -> None:
+    """Üretilen MP4 dosyasını ffprobe ile (1080x1920, H.264 video + AAC ses) doğrular."""
+    target = Path(file_path)
+    if not target.is_file() or target.stat().st_size == 0:
+        raise RenderError(f"MP4 çıktı dosyası bulunamadı veya boş: {target}")
+
+    resolved_ffprobe = ffprobe_bin or shutil.which("ffprobe")
+    if not resolved_ffprobe:
+        raise RenderError(
+            "MP4 çıktı doğrulaması için 'ffprobe' ikilisi PATH içinde bulunamadı."
+        )
+
+    cmd = [
+        resolved_ffprobe,
+        "-v",
+        "error",
+        "-show_streams",
+        "-of",
+        "json",
+        str(target),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RenderError(f"ffprobe doğrulaması çalıştırılamadı: {exc}") from exc
+
+    if proc.returncode != 0:
+        stderr_tail = (proc.stderr or "").strip()[-400:]
+        raise RenderError(
+            f"ffprobe medya çözümlemesi başarısız (kod={proc.returncode}): {stderr_tail}"
+        )
+
+    try:
+        payload = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise RenderError(f"ffprobe JSON çıktısı çözümlenemedi: {exc}") from exc
+
+    streams = payload.get("streams")
+    if not isinstance(streams, list) or not streams:
+        raise RenderError(f"MP4 dosyasında medya akışı bulunamadı: {target}")
+
+    video_streams = [s for s in streams if isinstance(s, Mapping) and s.get("codec_type") == "video"]
+    audio_streams = [s for s in streams if isinstance(s, Mapping) and s.get("codec_type") == "audio"]
+
+    if not video_streams:
+        raise RenderError(f"MP4 dosyasında video akışı bulunamadı: {target}")
+    video = video_streams[0]
+    codec_name = str(video.get("codec_name") or "").lower()
+    if codec_name != "h264":
+        raise RenderError(
+            f"MP4 video codec uyuşmazlığı: '{codec_name or 'yok'}' (beklenen: 'h264')."
+        )
+
+    width = int(video.get("width") or 0)
+    height = int(video.get("height") or 0)
+    if (width, height) != (expected_width, expected_height):
+        raise RenderError(
+            f"MP4 çözünürlük uyuşmazlığı: {width}x{height} "
+            f"(beklenen: {expected_width}x{expected_height})."
+        )
+
+    if not audio_streams:
+        raise RenderError(
+            "MP4 dosyasında AAC ses akışı bulunamadı (sessiz video dahil AAC akışı zorunludur)."
+        )
+    audio_codec = str(audio_streams[0].get("codec_name") or "").lower()
+    if audio_codec != "aac":
+        raise RenderError(
+            f"MP4 ses codec uyuşmazlığı: '{audio_codec or 'yok'}' (beklenen: 'aac')."
+        )
+
+
+def validate_rendered_output(
+    file_path: Path,
+    media_type: MediaType,
+    *,
+    ffprobe_bin: str | None = None,
+) -> None:
+    """Medya profiline göre render çıktısını doğrular."""
+    profile = get_output_profile(media_type)
+    if profile.extension == "jpg":
+        validate_jpeg_output(
+            file_path,
+            expected_width=profile.width,
+            expected_height=profile.height,
+        )
+    else:
+        validate_mp4_output(
+            file_path,
+            expected_width=profile.width,
+            expected_height=profile.height,
+            ffprobe_bin=ffprobe_bin,
+        )
 
 
 class RenderResult(BaseModel):
@@ -121,9 +310,10 @@ class MockRenderer(RendererBackend):
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = output_path.parent / f".tmp_mock_{job.id}_{uuid4().hex[:8]}{output_path.suffix}"
+        profile = get_output_profile(template.media_type)
         try:
             payload = (
-                b"\xff\xd8\xff\xe0\x00\x10JFIFMOCKJPEG\xff\xd9"
+                _build_mock_jpeg_bytes(profile.width, profile.height)
                 if template.media_type in (MediaType.POST, MediaType.STATIC_STORY)
                 else b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomMOCKMP4"
             )
@@ -300,6 +490,7 @@ class RemotionRenderer(RendererBackend):
                     composition_id,
                     str(tmp_output),
                     "--codec=h264",
+                    "--audio-codec=aac",
                     f"--props={tmp_props_path}",
                 ]
                 if frame_range:
@@ -367,15 +558,30 @@ class RenderWorker:
         renderer: RendererBackend,
         exports_dir: Path | None = None,
         publisher: LocalPanelPublisher | None = None,
+        output_validator: Callable[[Path, MediaType], None] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.renderer = renderer
         self.exports_dir = Path(exports_dir) if exports_dir is not None else EXPORTS_DIR
         self.publisher = publisher or LocalPanelPublisher(exports_dir=self.exports_dir)
+        self.output_validator = output_validator
         self._queue: queue.Queue[int | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+
+    def _validate_output(self, file_path: Path, media_type: MediaType) -> None:
+        if self.output_validator is not None:
+            self.output_validator(file_path, media_type)
+            return
+        if media_type in (MediaType.POST, MediaType.STATIC_STORY):
+            validate_rendered_output(file_path, media_type)
+            return
+        if isinstance(self.renderer, MockRenderer) and shutil.which("ffprobe") is None:
+            if not file_path.is_file() or b"ftyp" not in file_path.read_bytes()[:32]:
+                raise RenderError(f"Geçersiz MP4 çıktısı: {file_path}")
+            return
+        validate_rendered_output(file_path, media_type)
 
     def start(self) -> None:
         """Arka plan tüketici thread'ini başlatır ve bekleyen kuyruk işlerini yeniden besler."""
@@ -525,15 +731,33 @@ class RenderWorker:
                 batch = CampaignBatch.from_row(batch_row)
                 branch = get_branch(conn, job.branch_id)
                 template = get_template(conn, batch.concept_code)
+                manifest = parse_template_manifest(template)
                 profile = get_output_profile(template.media_type)
-                target_path = (
-                    self.exports_dir
-                    / batch.target_date.isoformat()
-                    / branch.slug
-                    / f"{template.code}.{profile.extension}"
+                job_export_dir = build_job_export_dir(
+                    self.exports_dir,
+                    batch.target_date,
+                    branch.slug,
+                    template.code,
+                    job.id or job_id,
                 )
+                target_path = job_export_dir / f"{template.code}.{profile.extension}"
 
                 render_props = _build_render_props(job, batch, branch)
+                overflow_errors = validate_job_text_fit(
+                    manifest,
+                    render_props.get("text_fields", {}),
+                )
+                if overflow_errors:
+                    raise RenderError(
+                        "Render iptal edildi - metin sığmıyor: "
+                        + " | ".join(overflow_errors)
+                    )
+
+                job_export_dir.mkdir(parents=True, exist_ok=True)
+                for stale_tmp in job_export_dir.glob(".tmp_*"):
+                    if stale_tmp.is_file():
+                        stale_tmp.unlink(missing_ok=True)
+
                 started_at = datetime.now(timezone.utc) if now is None else timestamp
                 with conn:
                     conn.execute(
@@ -542,12 +766,21 @@ class RenderWorker:
                     )
                 job = job.model_copy(update={"render_started_at": started_at})
 
-                self.renderer.render(
-                    job=job,
-                    template=template,
-                    props=render_props,
-                    output_path=target_path,
+                staged_output = job_export_dir / (
+                    f".tmp_stage_{job.id or job_id}_{uuid4().hex[:8]}.{profile.extension}"
                 )
+                try:
+                    self.renderer.render(
+                        job=job,
+                        template=template,
+                        props=render_props,
+                        output_path=staged_output,
+                    )
+                    self._validate_output(staged_output, template.media_type)
+                    os.replace(staged_output, target_path)
+                finally:
+                    if staged_output.exists():
+                        staged_output.unlink(missing_ok=True)
 
                 updated_job = job.transition_to(
                     JobStatus.RENDER_EDILDI,
