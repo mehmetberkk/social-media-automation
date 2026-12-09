@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import queue
+import re
 import shutil
 import sqlite3
 import struct
@@ -34,6 +35,7 @@ from app.db.models import (
     can_transition,
     get_output_profile,
 )
+from app.services.background_pool import assign_background_for_job
 from app.services.branch_service import get_branch
 from app.services.publisher import LocalPanelPublisher, build_job_export_dir
 from app.services.template_registry import (
@@ -344,6 +346,7 @@ class RemotionRenderer(RendererBackend):
     _SHARED_ASSET_KEYS: tuple[str, ...] = (
         "base_image_path",
         "background_asset_path",
+        "background_image",
         "mid_image_path",
         "audio_path",
     )
@@ -371,14 +374,18 @@ class RemotionRenderer(RendererBackend):
             )
         return npx_bin
 
-    def _resolve_local_file(self, raw_path: str) -> Path | None:
-        trimmed = raw_path.strip()
+    def _resolve_local_file(self, raw_path: str | Path) -> Path | None:
+        trimmed = str(raw_path) if isinstance(raw_path, Path) else raw_path.strip()
         if not trimmed or trimmed.startswith(("http://", "https://", "data:")):
             return None
-        candidate = Path(trimmed)
-        if not candidate.is_absolute():
-            candidate = self.base_dir / candidate
-        return candidate if candidate.is_file() else None
+        try:
+            candidate = Path(trimmed)
+            if not candidate.is_absolute():
+                candidate = self.base_dir / candidate
+            resolved = candidate.resolve()
+        except (OSError, ValueError):
+            return None
+        return resolved if resolved.is_file() else None
 
     def _stage_job_assets(
         self,
@@ -393,13 +400,15 @@ class RemotionRenderer(RendererBackend):
 
         def stage_path_value(raw_val: Any) -> Any:
             nonlocal counter
-            if not isinstance(raw_val, str):
+            if not isinstance(raw_val, (str, Path)):
                 return raw_val
             local_file = self._resolve_local_file(raw_val)
             if local_file is None:
                 return raw_val
             counter += 1
-            staged_filename = f"{counter:02d}_{local_file.name}"
+            safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", local_file.stem).strip("_") or f"asset_{job_id}"
+            ext = local_file.suffix.lower()
+            staged_filename = f"{counter:02d}_{safe_stem}{ext}"
             shutil.copy2(local_file, stage_dir / staged_filename)
             return (stage_rel / staged_filename).as_posix()
 
@@ -430,6 +439,12 @@ class RemotionRenderer(RendererBackend):
                 except json.JSONDecodeError:
                     shared_params["intro_media_paths"] = stage_path_value(intro_media)
 
+        bg_candidate = staged.get("background_image")
+        if not bg_candidate and staged.get("background_image_path"):
+            bg_candidate = staged.get("background_image_path")
+        if bg_candidate:
+            staged["background_image"] = stage_path_value(bg_candidate)
+
         return staged, stage_dir
 
     def render(
@@ -455,7 +470,12 @@ class RemotionRenderer(RendererBackend):
             f".tmp_render_{job_id_num}_{uuid4().hex[:8]}{output_path.suffix}"
         )
 
-        staged_props, stage_dir = self._stage_job_assets(job_id_num, props)
+        props_to_stage = dict(props)
+        if not props_to_stage.get("background_image"):
+            job_bg = getattr(job, "background_image_path", None)
+            if isinstance(job_bg, str) and job_bg.strip():
+                props_to_stage["background_image"] = job_bg.strip()
+        staged_props, stage_dir = self._stage_job_assets(job_id_num, props_to_stage)
         tmp_props_path: Path | None = None
 
         try:
@@ -673,6 +693,19 @@ class RenderWorker:
             raise RenderError(f"Kuyruğa alınacak iş bulunamadı (job_id={job_id}).")
 
         job = ContentJob.from_row(row)
+        batch_row = conn.execute(
+            "SELECT * FROM campaign_batches WHERE id = ?",
+            (job.batch_id,),
+        ).fetchone()
+        if batch_row is not None:
+            batch = CampaignBatch.from_row(batch_row)
+            assign_background_for_job(
+                conn,
+                job_id=job_id,
+                concept_code=batch.concept_code,
+                shared_params=batch.shared_params,
+                generated_props=job.generated_props,
+            )
         timestamp = now or datetime.now(timezone.utc)
 
         if job.status != JobStatus.RENDER_KUYRUKTA:
@@ -733,6 +766,13 @@ class RenderWorker:
                 template = get_template(conn, batch.concept_code)
                 manifest = parse_template_manifest(template)
                 profile = get_output_profile(template.media_type)
+                background_image_path = assign_background_for_job(
+                    conn,
+                    job_id=job.id or job_id,
+                    concept_code=batch.concept_code,
+                    shared_params=batch.shared_params,
+                    generated_props=job.generated_props,
+                )
                 job_export_dir = build_job_export_dir(
                     self.exports_dir,
                     batch.target_date,
@@ -742,7 +782,12 @@ class RenderWorker:
                 )
                 target_path = job_export_dir / f"{template.code}.{profile.extension}"
 
-                render_props = _build_render_props(job, batch, branch)
+                render_props = _build_render_props(
+                    job,
+                    batch,
+                    branch,
+                    background_image_path=background_image_path,
+                )
                 overflow_errors = validate_job_text_fit(
                     manifest,
                     render_props.get("text_fields", {}),
@@ -850,16 +895,33 @@ def _build_render_props(
     job: ContentJob,
     batch: CampaignBatch,
     branch: BranchAccount,
+    *,
+    background_image_path: str | None = None,
 ) -> dict[str, Any]:
     base_props = copy.deepcopy(job.generated_props) if job.generated_props else {}
     shared_params = base_props.get("shared_params") or dict(batch.shared_params)
     text_fields = base_props.get("text_fields") or dict(job.text_fields)
     brand_props = build_brand_props(branch, shared_params=shared_params)
-    return {
+    result: dict[str, Any] = {
         "shared_params": dict(shared_params),
         "text_fields": dict(text_fields),
         "brand_props": brand_props,
     }
+    manual_bg = None
+    for candidate in (
+        shared_params.get("background_image")
+        if isinstance(shared_params, Mapping)
+        else None,
+        base_props.get("background_image"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            manual_bg = candidate.strip()
+            break
+    if manual_bg:
+        result["background_image"] = manual_bg
+    elif isinstance(background_image_path, str) and background_image_path.strip():
+        result["background_image"] = background_image_path.strip()
+    return result
 
 
 def _persist_render_job(

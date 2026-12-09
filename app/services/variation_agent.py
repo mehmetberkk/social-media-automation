@@ -220,9 +220,28 @@ def build_brand_props(
     }
 
 
+_CAPTION_PLACEHOLDER_NORMS: frozenset[str] = frozenset(
+    {
+        "caption",
+        "caption body",
+        "aciklama",
+        "açıklama",
+        "paylasim aciklamasi",
+        "paylaşım açıklaması",
+        "paylasim aciklamasi govde metni",
+        "paylaşım açıklaması gövde metni",
+    }
+)
+_NON_TOPIC_SHARED_PARAM_KEYS: frozenset[str] = frozenset(
+    {"background_tone", "aspect_ratio", "media_type", "layout_variant"}
+)
+
+
 def validate_variation_output(
     output: VariationOutput,
     manifest: ConceptManifest,
+    *,
+    shared_params: Mapping[str, Any] | None = None,
 ) -> VariationOutput:
     """Sağlayıcı çıktısını manifest kurallarına göre doğrular; marka alanlarını yok sayar."""
     allowed_names = {field.name for field in manifest.text_fields} - FORBIDDEN_TEXT_FIELD_NAMES
@@ -246,11 +265,50 @@ def validate_variation_output(
                 f"'{spec.name}' alanı maksimum {spec.max_chars} karakter sınırını "
                 f"aşıyor ({len(value)} karakter)."
             )
+        if value:
+            norm_val = normalize_for_dedup(value)
+            field_placeholders = {
+                normalize_for_dedup(spec.name),
+                normalize_for_dedup(spec.label),
+            } - {""}
+            if norm_val in field_placeholders:
+                raise VariationSchemaError(
+                    f"'{spec.name}' alanı kendi manifest etiketi veya alan adıyla ('{value}') "
+                    "birebir aynı olamaz; şubeye ve kampanyaya uygun özgün Türkçe metin üretin."
+                )
         cleaned_fields[spec.name] = value
 
     caption_body = output.caption_body.strip()
     if manifest.caption_rules.required and not caption_body:
         raise VariationSchemaError("caption_body alanı zorunludur ve boş olamaz.")
+
+    if caption_body:
+        norm_caption = normalize_for_dedup(caption_body)
+        if norm_caption in _CAPTION_PLACEHOLDER_NORMS:
+            raise VariationSchemaError(
+                f"'caption_body' alanı yer tutucu veya alan etiketi ('{caption_body}') "
+                "olamaz; bilgilendirme ve harekete geçirici çağrı içeren en az 2 anlamlı "
+                "Türkçe cümle üretin."
+            )
+        raw_topics: list[str] = []
+        if shared_params:
+            for key, raw_val in shared_params.items():
+                if (
+                    key not in _NON_TOPIC_SHARED_PARAM_KEYS
+                    and isinstance(raw_val, str)
+                    and raw_val.strip()
+                ):
+                    raw_topics.append(raw_val.strip())
+        if manifest.name.strip():
+            raw_topics.append(manifest.name.strip())
+        for raw_topic in raw_topics:
+            norm_topic = normalize_for_dedup(raw_topic)
+            if norm_topic and norm_caption == norm_topic:
+                raise VariationSchemaError(
+                    f"'caption_body' yalnızca ham kampanya konusunun ('{raw_topic}') aynısı "
+                    "olamaz; bilgilendirme ve harekete geçirici çağrı içeren en az 2 anlamlı "
+                    "Türkçe cümle üretin."
+                )
 
     cleaned_hashtags = merge_hashtags(
         (),
@@ -678,23 +736,69 @@ class OllamaVariationProvider(VariationProvider):
         attempt: int,
         retry_reason: str | None,
     ) -> tuple[str, str]:
+        one_shot_example = json.dumps(
+            {
+                "text_fields": {
+                    "headline": "Bakırköy'de Ara Tatil Etütleri",
+                    "subheadline": "Eksik konular için planlı çalışma fırsatı",
+                    "body_or_quote": (
+                        "Düzenli deneme analizi ve birebir soru çözüm dersleriyle "
+                        "sınav hedeflerinize emin adımlarla hazırlanın."
+                    ),
+                    "quote_author": "Bakırköy Rehberlik Birimi",
+                    "pill_tags": "Etüt • Deneme • Rehberlik",
+                },
+                "caption_body": (
+                    "Bakırköy şubemizde ara tatil hızlandırma ve soru çözüm grupları "
+                    "için erken kayıt dönemi başladı. Sınırlı kontenjan fırsatlarından "
+                    "yararlanmak için şubemizden bilgi alın ve hemen kayıt olun."
+                ),
+                "hashtags": ["#erkenkayit", "#dershane", "#yks2026"],
+            },
+            ensure_ascii=False,
+        )
         system_parts = [
-            "Sen bir eğitim kurumu (dershane) sosyal medya metin yazarısın.",
+            "Sen Türkiye'deki bir eğitim kurumu (dershane / kurs merkezi) için "
+            "Instagram içerikleri hazırlayan deneyimli bir Türkçe sosyal medya metin yazarısın.",
             "Yalnızca manifestte tanımlanan dinamik metin alanlarını (`text_fields`), "
             "`caption_body` ve `hashtags` alanlarını üret.",
             "ASLA marka adı, logo yolu, renk kodu, telefon numarası, adres, font adı, "
             "başvuru URL'i veya sabit marka sloganı üretme/uydurma; bu sabit marka "
             "varlıkları Python tarafında SQLite veritabanından otomatik enjekte edilir.",
-            "Her alan için manifestteki `max_chars` maksimum karakter sınırına (boşluklar "
+            "KURALLAR:",
+            "1) Alan etiketlerini ve yer tutucuları ('Ana Başlık', 'Alt Başlık', 'Kanca', "
+            "'Alıntı veya Gövde Metni', 'Caption', 'Etiketler' veya 'headline' gibi alan adlarını) "
+            "AYNEN ÇIKTI OLARAK YAZMA. Her alana kampanya konusuna ve şube ilçesine uygun özgün "
+            "bir Türkçe metin yaz.",
+            "2) `branch_context.tone_notes` içindeki iletişim tonu sıfatlarını ('Akademik, Dinamik', "
+            "'Samimi', 'Disiplinli' gibi) kelimesi kelimesine başlığa veya gövde metnine kopyalama; "
+            "bunları yalnızca yazım üslubunu belirleyen bir rehber olarak kullan.",
+            "3) Yalnızca ham kampanya adını/konusunu tek başına başlık ya da caption olarak AYNEN "
+            "TEKRAR ETME. Başlık (`headline`) kısa, vurucu ve tam anlamlı 3-5 kelimelik olsun; "
+            "`max_chars` sınırına sığdırmak için son kelimeyi yarıda kesme.",
+            "4) Türkiye'deki dershane ve kurs merkezi Instagram paylaşımlarına uygun, doğal, "
+            "dil bilgisi hatasız ve akıcı Türkçe kullan. 'kaydedin', 'yaklaşıyın' veya 'eski sınav' "
+            "gibi uydurma/anlamsız ifadeler ASLA kullanma; temiz 'siz' kipiyle 'kayıt olun', "
+            "'bilgi alın', 'kontenjan', 'erken kayıt', 'birebir rehberlik', 'deneme analizi' "
+            "gibi doğal ifadeler tercih et.",
+            "5) `caption_body` en az 2 anlamlı ve eksiksiz Türkçe cümle içermelidir "
+            "(1. cümle: kampanya/program hakkında bilgilendirme; 2. cümle: harekete geçirici çağrı) "
+            "ve kampanya başlığının birebir kopyası olmamalıdır.",
+            "6) `hashtags` alanına yalnızca kısa, okunaklı ve anlamlı Türkçe eğitim etiketleri yaz "
+            "(örn. '#erkenkayit', '#dershane', '#yks2026'); harf hatası veya bitişik anlamsız kelimeler üretme.",
+            "7) Her alan için manifestteki `max_chars` maksimum karakter sınırına (boşluklar "
             "ve noktalama işaretleri dahil) kesinlikle uy.",
+            f"ÖRNEK ÇIKTI STİLİ (buradaki ilçe ve kampanya adını kopyalama; yalnızca mevcut "
+            f"şemada istenen `text_fields` anahtarlarını doldur): {one_shot_example}",
             "Yalnızca verilen JSON şemasına birebir uyan geçerli JSON döndür; açıklama "
             "veya markdown kod çiti ekleme.",
         ]
         if retry_reason or avoid_texts:
             system_parts.append(
-                "YENİDEN DENEME KURALI: Verilen `retry_reason` veya `forbidden_texts` "
-                "(yasaklı başlık/caption listesi) içindeki önceki çakışan metinlerden "
-                "belirgin biçimde farklı bir açı, vurgu ve ifade kullan."
+                "YENİDEN DENEME KURALI: Verilen `retry_reason` sorununu mutlaka düzelt; "
+                "alan etiketlerini ('Ana Başlık' vb.), ton sıfatlarını veya ham kampanya adını "
+                "aynen yazma, karakter sınırını aşma ve `forbidden_texts` listesindeki önceki "
+                "metinlerden belirgin biçimde farklı bir ifade kullan."
             )
         system_prompt = " ".join(system_parts)
 
@@ -830,9 +934,10 @@ class OllamaVariationProvider(VariationProvider):
             "format": build_ollama_json_schema(manifest),
             "stream": False,
             "options": {
-                "temperature": min(
-                    0.95, round(self.temperature + 0.1 * max(attempt - 1, 0), 2)
-                ),
+                "temperature": self.temperature,
+                "top_p": 0.9,
+                "repeat_penalty": 1.1,
+                "num_ctx": 4096,
             },
         }
 
@@ -864,7 +969,7 @@ class OllamaVariationProvider(VariationProvider):
                 f"Ollama yanıtı temel çıktı şemasına uymuyor: {exc}"
             ) from exc
 
-        return validate_variation_output(output, manifest)
+        return validate_variation_output(output, manifest, shared_params=shared_params)
 
 
 def create_variation_provider(settings: Settings | None = None) -> VariationProvider:
@@ -1134,13 +1239,19 @@ class VariationService:
                     attempt=attempt,
                     retry_reason=retry_reason,
                 )
-                validated = validate_variation_output(raw_output, manifest)
+                validated = validate_variation_output(
+                    raw_output,
+                    manifest,
+                    shared_params=batch.shared_params,
+                )
             except VariationSchemaError as exc:
                 if schema_retries_used < self.max_schema_retries:
                     schema_retries_used += 1
                     retry_reason = (
-                        f"Önceki çıktı şema veya karakter sınırı kuralını ihlal etti: {exc}. "
-                        "Tüm alan adlarına, zorunluluk kurallarına ve max_chars sınırlarına uy."
+                        f"Önceki çıktı doğrulama veya karakter sınırı kuralını ihlal etti: {exc} "
+                        "Alan etiketlerini ('Ana Başlık' vb.) veya yalnızca ham kampanya adını "
+                        "aynen yazma; tüm alan kurallarına, en az 2 cümlelik caption şartına ve "
+                        "max_chars sınırlarına uy."
                     )
                     continue
                 err_msg = str(exc)

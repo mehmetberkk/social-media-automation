@@ -221,9 +221,9 @@ def test_e2e_full_studio_lifecycle(tmp_path: Path) -> None:
         assert enqueue_res.status_code == 303
         assert env["worker"].wait_idle(timeout=5.0)
 
-        # 4) exports/YYYY-AA-GG/<sube_slug>/ altında medya, caption.txt ve metadata.json
-        for slug in ("natavega", "yesilbayir"):
-            export_dir = env["exports_dir"] / today_str / slug
+        # 4) exports/YYYY-AA-GG/<sube_slug>/<concept_code>-<job_id>/ altında medya, caption.txt ve metadata.json
+        for slug, job_id in (("natavega", job_natavega_id), ("yesilbayir", job_yesilbayir_id)):
+            export_dir = env["exports_dir"] / today_str / slug / f"brand_overlay_post-{job_id}"
             assert (export_dir / "brand_overlay_post.jpg").is_file()
             assert (export_dir / "caption.txt").is_file()
             meta_file = export_dir / "metadata.json"
@@ -267,6 +267,18 @@ def test_e2e_full_studio_lifecycle(tmp_path: Path) -> None:
         assert re_enqueue.status_code == 303
         assert env["worker"].wait_idle(timeout=5.0)
 
+        pub_blocked = client.post(
+            f"/jobs/{job_yesilbayir_id}/mark-published",
+            headers={"HX-Request": "true"},
+        )
+        assert pub_blocked.status_code == 409
+
+        approve_res = client.post(
+            f"/jobs/{job_yesilbayir_id}/approve",
+            headers={"HX-Request": "true"},
+        )
+        assert approve_res.status_code == 200
+
         pub_res = client.post(
             f"/jobs/{job_yesilbayir_id}/mark-published",
             headers={"HX-Request": "true"},
@@ -294,9 +306,13 @@ def test_e2e_full_studio_lifecycle(tmp_path: Path) -> None:
             conn.close()
 
         yes_meta = json.loads(
-            (env["exports_dir"] / today_str / "yesilbayir" / "metadata.json").read_text(
-                encoding="utf-8"
-            )
+            (
+                env["exports_dir"]
+                / today_str
+                / "yesilbayir"
+                / f"brand_overlay_post-{job_yesilbayir_id}"
+                / "metadata.json"
+            ).read_text(encoding="utf-8")
         )
         assert yes_meta["status"] == JobStatus.PAYLASILDI.value
         assert yes_meta["published_at"] is not None

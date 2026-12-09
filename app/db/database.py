@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     caption TEXT NOT NULL DEFAULT '',
     hashtags TEXT NOT NULL DEFAULT '[]',
     generated_props_json TEXT NOT NULL DEFAULT '{}',
+    background_image_path TEXT,
     revision INTEGER NOT NULL DEFAULT 0,
     error_message TEXT,
     error_log TEXT,
@@ -125,11 +126,21 @@ CREATE TABLE IF NOT EXISTS publication_records (
     metadata_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS background_asset_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    concept_code TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    cycle_number INTEGER NOT NULL,
+    job_id INTEGER,
+    used_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_content_jobs_status ON content_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_content_jobs_batch_id ON content_jobs(batch_id);
 CREATE INDEX IF NOT EXISTS idx_campaign_batches_target_date ON campaign_batches(target_date);
 CREATE INDEX IF NOT EXISTS idx_job_status_history_job_id ON job_status_history(job_id);
 CREATE INDEX IF NOT EXISTS idx_publication_records_job_id ON publication_records(job_id);
+CREATE INDEX IF NOT EXISTS idx_background_asset_usage_concept_cycle ON background_asset_usage(concept_code, cycle_number);
 """
 
 
@@ -167,6 +178,7 @@ PUBLICATION_RECORD_MIGRATIONS: tuple[tuple[str, str], ...] = (
 
 CONTENT_JOB_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("generated_props_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("background_image_path", "TEXT"),
     ("output_dir", "TEXT"),
     ("error_log", "TEXT"),
     ("render_started_at", "TEXT"),

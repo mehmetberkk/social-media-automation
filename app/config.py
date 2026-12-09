@@ -13,6 +13,7 @@ EXPORTS_DIR = BASE_DIR / "exports"
 TEMPLATES_DIR = BASE_DIR / "templates"
 RENDERER_DIR = BASE_DIR / "renderer"
 LOGOS_DIR = DATA_DIR / "assets" / "logos"
+BACKGROUNDS_DIR = DATA_DIR / "assets" / "backgrounds"
 DB_PATH = DATA_DIR / "studio.db"
 
 
@@ -87,5 +88,5 @@ def get_settings() -> Settings:
 def ensure_directories(settings: Settings | None = None) -> None:
     """Çalışma zamanı için gerekli yerel veri ve çıktı dizinlerini oluşturur."""
     active = settings or get_settings()
-    for directory in (DATA_DIR, LOGOS_DIR, active.db_path.parent, active.exports_dir):
+    for directory in (DATA_DIR, LOGOS_DIR, BACKGROUNDS_DIR, active.db_path.parent, active.exports_dir):
         directory.mkdir(parents=True, exist_ok=True)

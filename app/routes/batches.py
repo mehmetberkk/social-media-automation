@@ -21,6 +21,7 @@ from app.routes._uploads import (
     has_uploaded_file,
     save_upload_file,
 )
+from app.services.background_pool import assign_background_for_job
 from app.services.branch_service import (
     BranchAccount,
     BranchServiceError,
@@ -566,7 +567,7 @@ async def create_batch_submit(
             batch_id = int(cursor.lastrowid)
 
             for branch_id in selected_ids:
-                conn.execute(
+                job_cursor = conn.execute(
                     """
                     INSERT INTO content_jobs (
                         batch_id, branch_id, status, text_fields, caption, hashtags,
@@ -586,6 +587,13 @@ async def create_batch_submit(
                         now_iso,
                         now_iso,
                     ),
+                )
+                job_id = int(job_cursor.lastrowid)
+                assign_background_for_job(
+                    conn,
+                    job_id=job_id,
+                    concept_code=manifest.code,
+                    shared_params=shared_params,
                 )
 
         try:

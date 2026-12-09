@@ -1036,3 +1036,187 @@ def test_ollama_provider_connection_timeout_and_404_raise_clear_turkish_errors(
     )
     with pytest.raises(VariationProviderError, match="ollama pull qwen2.5:7b"):
         not_found_provider.generate(branch=branch, manifest=manifest, shared_params={})
+
+
+def test_ollama_provider_rejects_placeholder_ana_baslik_and_raw_topic_caption(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    sync_templates(db_conn, TEMPLATES_DIR)
+    branch = _create_sample_branches(db_conn, tmp_path, count=1)[0]
+    manifest = ConceptManifest.model_validate(
+        get_template(db_conn, "editorial_card_post").manifest
+    )
+    shared_params = {"occasion_name": "2026 YKS Erken Kayıt Kampanyası"}
+
+    # Doğrudan generate() çağrısında "Ana Başlık" yer tutucusu VariationSchemaError fırlatmalı
+    captured_options: list[dict[str, object]] = []
+    captured_system: list[str] = []
+
+    def _direct_placeholder_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_options.append(body["options"])
+        captured_system.append(body["messages"][0]["content"])
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "text_fields": {
+                                "headline": "Ana Başlık",
+                                "subheadline": "Kısa alt başlık",
+                                "body_or_quote": "Kadıköy şubemizde deneme kulübü ve etüt desteği.",
+                                "quote_author": "Kadıköy Rehberlik",
+                                "pill_tags": "YKS • Etüt",
+                            },
+                            "caption_body": (
+                                "Kadıköy şubemizde yeni dönem kayıtları başladı. "
+                                "Detaylı bilgi almak için hemen kayıt olun."
+                            ),
+                            "hashtags": ["#kadikoy", "#yks2026"],
+                        },
+                        ensure_ascii=False,
+                    )
+                }
+            },
+        )
+
+    direct_provider = OllamaVariationProvider(
+        model="qwen2.5:3b",
+        transport=httpx.MockTransport(_direct_placeholder_handler),
+    )
+    with pytest.raises(VariationSchemaError, match="Ana Başlık"):
+        direct_provider.generate(
+            branch=branch,
+            manifest=manifest,
+            shared_params=shared_params,
+        )
+
+    assert captured_options == [
+        {
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "repeat_penalty": 1.1,
+            "num_ctx": 4096,
+        }
+    ]
+    assert "Ana Başlık" in captured_system[0]
+    assert "Bakırköy" in captured_system[0]
+    assert "kayıt olun" in captured_system[0]
+
+    # VariationService içinde önce "Ana Başlık", sonra ham kampanya adı caption reddedilip 3. denemede düzelmeli
+    batch_ok = insert_batch(
+        db_conn,
+        concept_code="editorial_card_post",
+        concept_version="1.0.0",
+        target_date="2026-12-29",
+    )
+    batch_cols = {
+        r["name"] for r in db_conn.execute("PRAGMA table_info(campaign_batches)").fetchall()
+    }
+    sp_col = "shared_params_json" if "shared_params_json" in batch_cols else "shared_params"
+    db_conn.execute(
+        f"UPDATE campaign_batches SET {sp_col} = ? WHERE id = ?",
+        (json.dumps(shared_params, ensure_ascii=False), batch_ok),
+    )
+    db_conn.commit()
+    job_ok = insert_job(db_conn, batch_id=batch_ok, branch_id=branch.id)
+
+    attempt_payloads: list[dict[str, object]] = []
+
+    def _retry_recovery_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_payload = json.loads(body["messages"][1]["content"])
+        attempt_payloads.append(user_payload)
+        call_num = len(attempt_payloads)
+        if call_num == 1:
+            content = {
+                "text_fields": {
+                    "headline": "Ana Başlık",
+                    "body_or_quote": "Kadıköy şubemizde birebir rehberlik ve etüt programı.",
+                },
+                "caption_body": (
+                    "Kadıköy şubemizde yeni dönem kayıtları başladı. "
+                    "Erken kayıt için şubemizden bilgi alın."
+                ),
+                "hashtags": ["#kadikoy"],
+            }
+        elif call_num == 2:
+            content = {
+                "text_fields": {
+                    "headline": "Kadıköy'de YKS Erken Kayıt",
+                    "body_or_quote": "Birebir soru çözümü ve düzenli deneme analizleriyle sınava hazırlanın.",
+                },
+                "caption_body": "2026 YKS Erken Kayıt Kampanyası",
+                "hashtags": ["#kadikoy"],
+            }
+        else:
+            content = {
+                "text_fields": {
+                    "headline": "Kadıköy'de YKS Erken Kayıt",
+                    "body_or_quote": "Birebir soru çözümü ve düzenli deneme analizleriyle sınava hazırlanın.",
+                },
+                "caption_body": (
+                    "Kadıköy şubemizde 2026 YKS hazırlık grupları için erken kayıt dönemi başladı. "
+                    "Sınırlı kontenjan fırsatları için şubemizden bilgi alın ve hemen kayıt olun."
+                ),
+                "hashtags": ["#kadikoy", "#erkenkayit"],
+            }
+        return httpx.Response(
+            200,
+            json={"message": {"content": json.dumps(content, ensure_ascii=False)}},
+        )
+
+    res_ok = VariationService(
+        OllamaVariationProvider(
+            model="qwen2.5:3b",
+            transport=httpx.MockTransport(_retry_recovery_handler),
+        ),
+        max_schema_retries=2,
+    ).generate_for_batch(db_conn, batch_ok)
+
+    assert res_ok.ready_count == 1
+    assert res_ok.error_count == 0
+    assert res_ok.results[0].attempts == 3
+    assert attempt_payloads[0].get("retry_reason") is None
+    assert "Ana Başlık" in str(attempt_payloads[1].get("retry_reason"))
+    assert "2026 YKS Erken Kayıt Kampanyası" in str(attempt_payloads[2].get("retry_reason"))
+
+    saved_ok = ContentJob.from_row(
+        db_conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_ok,)).fetchone()
+    )
+    assert saved_ok.status == JobStatus.METIN_HAZIR
+    assert saved_ok.text_fields["headline"] == "Kadıköy'de YKS Erken Kayıt"
+
+    # Tüm retry denemelerinde "Ana Başlık" dönerse HATA durumuna düşmeli
+    batch_fail = insert_batch(
+        db_conn,
+        concept_code="editorial_card_post",
+        concept_version="1.0.0",
+        target_date="2026-12-30",
+    )
+    db_conn.execute(
+        f"UPDATE campaign_batches SET {sp_col} = ? WHERE id = ?",
+        (json.dumps(shared_params, ensure_ascii=False), batch_fail),
+    )
+    db_conn.commit()
+    job_fail = insert_job(db_conn, batch_id=batch_fail, branch_id=branch.id)
+
+    res_fail = VariationService(
+        OllamaVariationProvider(
+            model="qwen2.5:3b",
+            transport=httpx.MockTransport(_direct_placeholder_handler),
+        ),
+        max_schema_retries=2,
+    ).generate_for_batch(db_conn, batch_fail)
+
+    assert res_fail.error_count == 1
+    assert res_fail.results[0].attempts == 3
+    assert res_fail.results[0].job.status == JobStatus.HATA
+
+    saved_fail = ContentJob.from_row(
+        db_conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_fail,)).fetchone()
+    )
+    assert saved_fail.status == JobStatus.HATA
+    assert saved_fail.error_log is not None and "Ana Başlık" in saved_fail.error_log

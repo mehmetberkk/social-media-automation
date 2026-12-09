@@ -1,0 +1,243 @@
+import React from "react";
+import { Img } from "remotion";
+import { BrandProps, resolveMediaSrc } from "../types";
+import { resolveFontFamily } from "./fonts";
+
+export type BranchLockupBrand = Partial<BrandProps> & {
+  name?: string | null;
+  corporate_title?: string | null;
+};
+
+export interface BranchLogoLockupProps {
+  branch: BranchLockupBrand;
+  tone?: "dark" | "light";
+  corporateTitle?: string;
+  logoMaxHeight?: number;
+  compact?: boolean;
+  textCase?: "lower" | "preserve";
+  style?: React.CSSProperties;
+}
+
+const LIGHT_NAVY = "#001258";
+const LIGHT_RED = "#E30613";
+
+function getBranchNameFontSize(len: number, compact: boolean): number {
+  if (len > 50) return compact ? 16 : 18.5;
+  if (len > 38) return compact ? 17.5 : 20.5;
+  if (len > 28) return compact ? 19.5 : 23.5;
+  return compact ? 22 : 27;
+}
+
+function containsFinalWord(raw: string): boolean {
+  const folded = raw
+    .replace(/İ/g, "i")
+    .replace(/I/g, "i")
+    .replace(/ı/g, "i")
+    .toLowerCase();
+  return /\bfinal\b/.test(folded);
+}
+
+function formatText(text: string, textCase: "lower" | "preserve"): string {
+  return textCase === "lower" ? text.toLocaleLowerCase("tr-TR") : text;
+}
+
+interface BranchNameToken {
+  text: string;
+  isVip: boolean;
+  prefixPunct?: string;
+  suffixPunct?: string;
+}
+
+function tokenizeBranchName(rawName: string): BranchNameToken[] {
+  const parts = rawName.trim().split(/\s+/).filter(Boolean);
+  return parts.map((token) => {
+    const match = token.match(/^([([{"'“”]*)([vV][iİıI][pP])([)\]}"'“”]*)$/);
+    if (match) {
+      return {
+        text: "VIP",
+        isVip: true,
+        prefixPunct: match[1] || "",
+        suffixPunct: match[3] || "",
+      };
+    }
+    return {
+      text: token,
+      isVip: false,
+    };
+  });
+}
+
+export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
+  branch,
+  tone = "dark",
+  corporateTitle,
+  logoMaxHeight = 108,
+  compact = false,
+  textCase = "lower",
+  style,
+}) => {
+  const isLight = tone === "light";
+
+  const chosenLogoPath = isLight
+    ? branch.logo_path || branch.logo_dark_path || branch.effective_logo_path
+    : branch.logo_dark_path || branch.logo_path || branch.effective_logo_path;
+  const logoSrc = resolveMediaSrc(chosenLogoPath);
+
+  const rawBranchName = (branch.name || branch.display_name || "").trim();
+  const isFinalBranch = containsFinalWord(rawBranchName);
+
+  const resolvedCorporateRaw = (
+    corporateTitle?.trim() ||
+    branch.corporate_title?.trim() ||
+    branch.brand_tagline?.trim() ||
+    (isFinalBranch ? "final eğitim kurumları" : "")
+  ).trim();
+  const corporateLine = resolvedCorporateRaw
+    ? formatText(resolvedCorporateRaw, textCase)
+    : "";
+
+  const resolvedLogoHeight = compact
+    ? Math.min(logoMaxHeight, 84)
+    : logoMaxHeight;
+
+  const textColor = isLight ? LIGHT_NAVY : "#FFFFFF";
+  const eyebrowColor = isLight ? LIGHT_NAVY : "rgba(255, 255, 255, 0.96)";
+  const vipColor = isLight ? LIGHT_RED : "#FFFFFF";
+  const textShadow = isLight ? "none" : "0 2px 8px rgba(0, 5, 32, 0.45)";
+
+  const nameFontSize = getBranchNameFontSize(rawBranchName.length, compact);
+  const subtitleFontSize = compact
+    ? 14
+    : corporateLine.length > 34
+      ? 14.5
+      : 16.5;
+
+  const tokens = tokenizeBranchName(rawBranchName);
+
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: compact ? 5 : 7,
+        width: "100%",
+        fontFamily: resolveFontFamily(branch.font_family),
+        ...style,
+      }}
+    >
+      {logoSrc ? (
+        <Img
+          src={logoSrc}
+          style={{
+            height: resolvedLogoHeight,
+            maxHeight: resolvedLogoHeight,
+            width: "auto",
+            maxWidth: compact ? 240 : 320,
+            objectFit: "contain",
+            display: "block",
+            filter: isLight
+              ? "drop-shadow(0 3px 10px rgba(15, 23, 42, 0.14))"
+              : "drop-shadow(0 6px 16px rgba(0, 6, 36, 0.42))",
+          }}
+        />
+      ) : null}
+
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          gap: compact ? 2 : 3,
+          width: "100%",
+        }}
+      >
+        {corporateLine ? (
+          <div
+            style={{
+              color: eyebrowColor,
+              fontSize: subtitleFontSize,
+              fontWeight: 800,
+              fontStyle: "italic",
+              lineHeight: 1.15,
+              letterSpacing: -0.2,
+              textAlign: "center",
+              textShadow,
+              maxWidth: 680,
+              overflowWrap: "anywhere",
+              wordBreak: "break-word",
+              display: "-webkit-box",
+              WebkitLineClamp: 2,
+              WebkitBoxOrient: "vertical",
+              overflow: "hidden",
+            }}
+          >
+            {corporateLine}
+          </div>
+        ) : null}
+
+        {tokens.length > 0 ? (
+          <div
+            style={{
+              color: textColor,
+              fontSize: nameFontSize,
+              fontWeight: 900,
+              fontStyle: "italic",
+              lineHeight: 1.2,
+              letterSpacing: -0.45,
+              textAlign: "center",
+              textShadow,
+              maxWidth: 780,
+              overflowWrap: "anywhere",
+              wordBreak: "break-word",
+            }}
+          >
+            {tokens.map((tok, idx) => {
+              const spacer = idx > 0 ? " " : "";
+              if (tok.isVip) {
+                return (
+                  <React.Fragment key={`vip-${idx}`}>
+                    {spacer}
+                    {tok.prefixPunct || null}
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        verticalAlign: "middle",
+                        margin: "0 5px",
+                        padding: "2.5px 8.5px 3px 8px",
+                        borderRadius: "50%",
+                        border: `1.7px solid ${vipColor}`,
+                        backgroundColor: "transparent",
+                        color: vipColor,
+                        fontSize: Math.round(nameFontSize * 0.57),
+                        fontWeight: 900,
+                        fontStyle: "italic",
+                        letterSpacing: -0.3,
+                        lineHeight: 1,
+                        transform: "translateY(-1.5px) rotate(-5deg)",
+                        boxSizing: "border-box",
+                      }}
+                    >
+                      VIP
+                    </span>
+                    {tok.suffixPunct || null}
+                  </React.Fragment>
+                );
+              }
+
+              return (
+                <React.Fragment key={`${tok.text}-${idx}`}>
+                  {spacer}
+                  {formatText(tok.text, textCase)}
+                </React.Fragment>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+};

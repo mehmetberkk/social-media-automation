@@ -1,0 +1,213 @@
+"""Konsept bazlı tekrarsız rastgele arka plan görseli havuzu servisi."""
+
+from __future__ import annotations
+
+import random
+import sqlite3
+from collections.abc import Iterable, Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from app import config as app_config
+
+VALID_BACKGROUND_EXTENSIONS: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".webp"}
+)
+_MANUAL_BACKGROUND_KEYS: tuple[str, ...] = (
+    "background_image",
+    "background_image_path",
+    "background_asset_path",
+)
+_DEFAULT_BACKGROUNDS_DIR: Path = app_config.BACKGROUNDS_DIR
+BACKGROUNDS_DIR: Path = app_config.BACKGROUNDS_DIR
+
+
+def _resolve_backgrounds_dir(backgrounds_dir: Path | None = None) -> Path:
+    if backgrounds_dir is not None:
+        return Path(backgrounds_dir)
+    if BACKGROUNDS_DIR != _DEFAULT_BACKGROUNDS_DIR:
+        return Path(BACKGROUNDS_DIR)
+    return Path(app_config.BACKGROUNDS_DIR)
+
+
+def _concept_background_dir(
+    concept_code: str,
+    backgrounds_dir: Path | None = None,
+) -> Path | None:
+    cleaned = str(concept_code or "").strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        return None
+    return _resolve_backgrounds_dir(backgrounds_dir) / cleaned
+
+
+def ensure_background_dirs(
+    concept_codes: Iterable[str],
+    *,
+    backgrounds_dir: Path | None = None,
+) -> list[Path]:
+    """Her geçerli konsept kodu için arka plan havuzu klasörünü oluşturur."""
+    ensured: list[Path] = []
+    for concept_code in concept_codes:
+        concept_dir = _concept_background_dir(concept_code, backgrounds_dir)
+        if concept_dir is None:
+            continue
+        concept_dir.mkdir(parents=True, exist_ok=True)
+        ensured.append(concept_dir)
+    return ensured
+
+
+def _has_non_empty_string(mapping: Mapping[str, Any] | None) -> bool:
+    if not isinstance(mapping, Mapping):
+        return False
+    for key in _MANUAL_BACKGROUND_KEYS:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+
+def has_manual_background_image(
+    shared_params: Mapping[str, Any] | None = None,
+    generated_props: Mapping[str, Any] | None = None,
+) -> bool:
+    """Operatör tarafından manuel arka plan görseli sağlanıp sağlanmadığını döndürür."""
+    if _has_non_empty_string(shared_params):
+        return True
+    if _has_non_empty_string(generated_props):
+        return True
+    if isinstance(generated_props, Mapping):
+        nested_shared = generated_props.get("shared_params")
+        if _has_non_empty_string(nested_shared):
+            return True
+    return False
+
+
+def pick_next_background(
+    conn: sqlite3.Connection,
+    concept_code: str,
+    job_id: int | None = None,
+    rng: random.Random | None = None,
+    *,
+    backgrounds_dir: Path | None = None,
+) -> Path | None:
+    """Konsept havuzundan mevcut döngüde kullanılmamış rastgele bir arka plan seçer."""
+    concept_dir = _concept_background_dir(concept_code, backgrounds_dir)
+    if concept_dir is None or not concept_dir.is_dir():
+        return None
+
+    files_by_name: dict[str, Path] = {}
+    for entry in sorted(concept_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_file() and entry.suffix.lower() in VALID_BACKGROUND_EXTENSIONS:
+            files_by_name[entry.name] = entry
+
+    all_filenames = list(files_by_name.keys())
+    if not all_filenames:
+        return None
+
+    max_row = conn.execute(
+        "SELECT MAX(cycle_number) FROM background_asset_usage WHERE concept_code = ?",
+        (concept_code,),
+    ).fetchone()
+    max_cycle = max_row[0] if max_row is not None else None
+
+    if max_cycle is None:
+        current_cycle = 1
+        used_in_cycle: set[str] = set()
+    else:
+        current_cycle = int(max_cycle)
+        used_rows = conn.execute(
+            """
+            SELECT filename
+            FROM background_asset_usage
+            WHERE concept_code = ? AND cycle_number = ?
+            """,
+            (concept_code, current_cycle),
+        ).fetchall()
+        used_in_cycle = {str(row[0]) for row in used_rows}
+
+    remaining = [name for name in all_filenames if name not in used_in_cycle]
+    if remaining:
+        chosen_cycle = current_cycle
+        candidates = remaining
+    else:
+        chosen_cycle = current_cycle + 1
+        candidates = list(all_filenames)
+        if len(all_filenames) >= 2:
+            last_row = conn.execute(
+                """
+                SELECT filename
+                FROM background_asset_usage
+                WHERE concept_code = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (concept_code,),
+            ).fetchone()
+            if last_row is not None:
+                last_filename = str(last_row[0])
+                filtered = [name for name in candidates if name != last_filename]
+                if filtered:
+                    candidates = filtered
+
+    selector = rng if rng is not None else random
+    chosen_name = selector.choice(candidates)
+    chosen_path = files_by_name[chosen_name].resolve()
+
+    used_at = datetime.now(timezone.utc).isoformat()
+    insert_sql = """
+        INSERT INTO background_asset_usage (
+            concept_code, filename, cycle_number, job_id, used_at
+        ) VALUES (?, ?, ?, ?, ?)
+    """
+    params = (concept_code, chosen_name, chosen_cycle, job_id, used_at)
+    if conn.in_transaction:
+        conn.execute(insert_sql, params)
+    else:
+        with conn:
+            conn.execute(insert_sql, params)
+
+    return chosen_path
+
+
+def assign_background_for_job(
+    conn: sqlite3.Connection,
+    *,
+    job_id: int,
+    concept_code: str,
+    shared_params: Mapping[str, Any] | None = None,
+    generated_props: Mapping[str, Any] | None = None,
+    rng: random.Random | None = None,
+    backgrounds_dir: Path | None = None,
+) -> str | None:
+    """İşin mevcut arka planını korur; yoksa ve manuel verilmediyse havuzdan atar."""
+    existing_row = conn.execute(
+        "SELECT background_image_path FROM content_jobs WHERE id = ?",
+        (job_id,),
+    ).fetchone()
+    if existing_row is not None:
+        existing_val = existing_row[0]
+        if isinstance(existing_val, str) and existing_val.strip():
+            return existing_val.strip()
+
+    if has_manual_background_image(shared_params, generated_props):
+        return None
+
+    picked = pick_next_background(
+        conn,
+        concept_code,
+        job_id=job_id,
+        rng=rng,
+        backgrounds_dir=backgrounds_dir,
+    )
+    if picked is None:
+        return None
+
+    picked_str = str(picked)
+    update_sql = "UPDATE content_jobs SET background_image_path = ? WHERE id = ?"
+    if conn.in_transaction:
+        conn.execute(update_sql, (picked_str, job_id))
+    else:
+        with conn:
+            conn.execute(update_sql, (picked_str, job_id))
+    return picked_str
