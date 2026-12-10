@@ -2,7 +2,7 @@
   "code": "editorial_card_post",
   "name": "Editoryal Kart / Özel Gün ve Motivasyon (Post)",
   "version": "1.0.0",
-  "description": "Rehberlik, motivasyon ve özel günler (ör. 24-25 Kasım) için şube renkleri ve logosuyla üretilen 1080x1350 dikey kart şablonu.",
+  "description": "Kraliyet mavisi kolaj/editoryal estetikle rehberlik, motivasyon ve özel günler için şube logosu ve kesim rehberleriyle üretilen 1080x1350 dikey post şablonu.",
   "media_type": "post_image",
   "renderer_composition_id": "EditorialCardPost",
   "width": 1080,
@@ -36,10 +36,10 @@
     },
     {
       "name": "background_asset_path",
-      "label": "Arka Plan Görseli (Opsiyonel)",
+      "label": "Odak Öğrenci / Arka Plan Görseli (Opsiyonel)",
       "type": "asset_path",
       "required": false,
-      "placeholder": "data/assets/editorial_bg.jpg"
+      "placeholder": "data/assets/backgrounds/editorial_card_post/student sitting floor holding papers 2.png"
     }
   ],
   "text_fields": [
@@ -49,7 +49,7 @@
       "type": "text",
       "max_chars": 45,
       "required": true,
-      "placeholder": "Geleceğe Değer Katanlara"
+      "placeholder": "BİLGİYİ KENDİ DİLİNE ÇEVİR."
     },
     {
       "name": "subheadline",
@@ -65,7 +65,7 @@
       "type": "textarea",
       "max_chars": 160,
       "required": true,
-      "placeholder": "Başarı tesadüf değil; düzenli çalışma ve doğru rehberliğin sonucudur."
+      "placeholder": "Anladıklarını not al, pratiğe dökerek test et, eksik kalan yerleri rehberlikle tamamla."
     },
     {
       "name": "quote_author",
@@ -81,7 +81,7 @@
       "type": "text",
       "max_chars": 45,
       "required": false,
-      "placeholder": "#YKS #Rehberlik #Motivasyon"
+      "placeholder": "NOT AL • PEKİŞTİR • ÇÖZÜMLE"
     }
   ],
   "branch_bindings": [
@@ -97,7 +97,21 @@
     "include_brand_tagline": false,
     "max_hashtags": 5
   },
-  "reference_screenshots": [],
+  "editor": {
+    "enabled": true,
+    "editable_blocks": ["headline", "subheadline", "media_block", "pill_tags", "footer_logo"],
+    "photo_orientation": "landscape",
+    "default_stock_queries": [
+      "high school student studying desk",
+      "university library students studying",
+      "teacher helping student classroom"
+    ],
+    "target_frame_width": 820,
+    "target_frame_height": 514
+  },
+  "reference_screenshots": [
+    "screenshots/Ekran görüntüsü 2026-12-02 211559.png"
+  ],
   "overflow_validated": false,
   "is_active": false
 }

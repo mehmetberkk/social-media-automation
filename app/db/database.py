@@ -89,6 +89,8 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     hashtags TEXT NOT NULL DEFAULT '[]',
     generated_props_json TEXT NOT NULL DEFAULT '{}',
     background_image_path TEXT,
+    layout_overrides_json TEXT NOT NULL DEFAULT '{}',
+    stock_photo_query TEXT,
     revision INTEGER NOT NULL DEFAULT 0,
     error_message TEXT,
     error_log TEXT,
@@ -132,7 +134,36 @@ CREATE TABLE IF NOT EXISTS background_asset_usage (
     filename TEXT NOT NULL,
     cycle_number INTEGER NOT NULL,
     job_id INTEGER,
-    used_at TEXT NOT NULL
+    used_at TEXT NOT NULL,
+    selection_source TEXT NOT NULL DEFAULT 'auto' CHECK(selection_source IN ('auto', 'manual_pool', 'stock'))
+);
+
+CREATE TABLE IF NOT EXISTS stock_search_cache (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL CHECK(provider IN ('unsplash', 'pixabay')),
+    normalized_query TEXT NOT NULL,
+    orientation TEXT NOT NULL CHECK(orientation IN ('landscape', 'portrait')),
+    results_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    UNIQUE(provider, normalized_query, orientation)
+);
+
+CREATE TABLE IF NOT EXISTS stock_photo_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL CHECK(provider IN ('unsplash', 'pixabay')),
+    photo_id TEXT NOT NULL,
+    concept_code TEXT NOT NULL,
+    photographer_name TEXT NOT NULL DEFAULT '',
+    photographer_url TEXT NOT NULL DEFAULT '',
+    source_page_url TEXT NOT NULL DEFAULT '',
+    download_location TEXT,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    local_path TEXT NOT NULL,
+    downloaded_at TEXT NOT NULL,
+    pending_notification INTEGER NOT NULL DEFAULT 0 CHECK(pending_notification IN (0, 1)),
+    UNIQUE(provider, photo_id, concept_code)
 );
 
 CREATE INDEX IF NOT EXISTS idx_content_jobs_status ON content_jobs(status);
@@ -141,6 +172,9 @@ CREATE INDEX IF NOT EXISTS idx_campaign_batches_target_date ON campaign_batches(
 CREATE INDEX IF NOT EXISTS idx_job_status_history_job_id ON job_status_history(job_id);
 CREATE INDEX IF NOT EXISTS idx_publication_records_job_id ON publication_records(job_id);
 CREATE INDEX IF NOT EXISTS idx_background_asset_usage_concept_cycle ON background_asset_usage(concept_code, cycle_number);
+CREATE INDEX IF NOT EXISTS idx_background_asset_usage_job_id ON background_asset_usage(job_id);
+CREATE INDEX IF NOT EXISTS idx_stock_search_cache_lookup ON stock_search_cache(provider, normalized_query, orientation, expires_at);
+CREATE INDEX IF NOT EXISTS idx_stock_photo_assets_local_path ON stock_photo_assets(local_path);
 """
 
 
@@ -182,6 +216,15 @@ CONTENT_JOB_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("output_dir", "TEXT"),
     ("error_log", "TEXT"),
     ("render_started_at", "TEXT"),
+    ("layout_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("stock_photo_query", "TEXT"),
+)
+
+BACKGROUND_ASSET_USAGE_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    (
+        "selection_source",
+        "TEXT NOT NULL DEFAULT 'auto' CHECK(selection_source IN ('auto', 'manual_pool', 'stock'))",
+    ),
 )
 
 
@@ -224,6 +267,17 @@ def migrate_publication_records(conn: sqlite3.Connection) -> list[str]:
     return _migrate_table_columns(conn, "publication_records", PUBLICATION_RECORD_MIGRATIONS)
 
 
+def migrate_background_asset_usage(conn: sqlite3.Connection) -> list[str]:
+    """Mevcut background_asset_usage tablosuna selection_source sütunu ve job_id indeksini ekler."""
+    added = _migrate_table_columns(
+        conn, "background_asset_usage", BACKGROUND_ASSET_USAGE_MIGRATIONS
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_background_asset_usage_job_id ON background_asset_usage(job_id)"
+    )
+    return added
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     """Veritabanı tablolarını ve indekslerini kurar, eksik sütunları göçürür."""
     conn.executescript(SCHEMA_SQL)
@@ -231,6 +285,7 @@ def init_db(conn: sqlite3.Connection) -> None:
     migrate_content_jobs(conn)
     migrate_concept_templates(conn)
     migrate_publication_records(conn)
+    migrate_background_asset_usage(conn)
     conn.execute("PRAGMA user_version = 1")
     conn.commit()
 

@@ -74,6 +74,18 @@
     "include_brand_tagline": true,
     "max_hashtags": 6
   },
+  "editor": {
+    "enabled": true,
+    "editable_blocks": ["media_block", "footer_logo"],
+    "photo_orientation": "portrait",
+    "default_stock_queries": [
+      "modern classroom students portrait",
+      "education campus building vertical",
+      "teacher classroom presentation"
+    ],
+    "target_frame_width": 1080,
+    "target_frame_height": 1350
+  },
   "reference_screenshots": [],
   "overflow_validated": false,
   "is_active": false

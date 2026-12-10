@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{% if unsupported_scope %}Editör Kapsam Dışı{% else %}Stüdyo Editörü — İş #{{ job_id }}{% endif %}</title>
+  <link rel="stylesheet" href="/static/studio.css" />
+  <link rel="stylesheet" href="/static/editor/editor_bundle.css" />
+  {% if not unsupported_scope %}
+  <script src="/static/editor/editor_bundle.js" defer></script>
+  {% endif %}
+</head>
+<body class="editor-page">
+  {% if unsupported_scope %}
+  <main class="editor-scope-shell">
+    <section class="editor-scope-card">
+      <h1>Etkileşimli Editör Kapsam Dışı</h1>
+      <p>
+        <strong>{{ concept_name or concept_code }}</strong>
+        (format: <code>{{ media_type }}</code>) statik Instagram Post formatında olmadığı için
+        etkileşimli kadraj/konum editörü kapsamı dışındadır.
+      </p>
+      <p class="editor-muted-hint">
+        Etkileşimli editör yalnızca statik <code>POST</code> konseptleri için desteklenmektedir.
+      </p>
+      <div class="editor-scope-actions">
+        {% if batch_id %}
+        <a href="/batches/{{ batch_id }}#job-{{ job_id }}" class="editor-btn editor-btn-primary">
+          Parti Sayfasına Dön
+        </a>
+        {% endif %}
+        <a href="/" class="editor-btn editor-btn-outline">Dağıtım Panosuna Dön</a>
+      </div>
+    </section>
+  </main>
+  {% else %}
+  <div id="studio-editor-root" data-job-id="{{ job_id }}">
+    <div class="editor-loading-screen">
+      <p>Etkileşimli stüdyo editörü başlatılıyor…</p>
+    </div>
+  </div>
+  {% endif %}
+</body>
+</html>

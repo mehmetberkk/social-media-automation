@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.config import BASE_DIR, EXPORTS_DIR, RENDERER_DIR, get_settings
 from app.db.database import get_connection, record_status_transition
@@ -31,9 +31,11 @@ from app.db.models import (
     ConceptTemplateRecord,
     ContentJob,
     JobStatus,
+    LayoutOverrides,
     MediaType,
     can_transition,
     get_output_profile,
+    parse_layout_overrides,
 )
 from app.services.background_pool import assign_background_for_job
 from app.services.branch_service import get_branch
@@ -766,7 +768,20 @@ class RenderWorker:
                 template = get_template(conn, batch.concept_code)
                 manifest = parse_template_manifest(template)
                 profile = get_output_profile(template.media_type)
-                background_image_path = assign_background_for_job(
+                try:
+                    layout_overrides = parse_layout_overrides(job.layout_overrides_json)
+                except (ValueError, ValidationError) as exc:
+                    raise RenderError(
+                        f"Geçersiz layout_overrides_json verisi; render iptal edildi: {exc}"
+                    ) from exc
+
+                explicit_bg = (
+                    job.background_image_path.strip()
+                    if isinstance(job.background_image_path, str)
+                    and job.background_image_path.strip()
+                    else None
+                )
+                background_image_path = explicit_bg or assign_background_for_job(
                     conn,
                     job_id=job.id or job_id,
                     concept_code=batch.concept_code,
@@ -787,6 +802,7 @@ class RenderWorker:
                     batch,
                     branch,
                     background_image_path=background_image_path,
+                    layout_overrides=layout_overrides,
                 )
                 overflow_errors = validate_job_text_fit(
                     manifest,
@@ -822,6 +838,12 @@ class RenderWorker:
                         output_path=staged_output,
                     )
                     self._validate_output(staged_output, template.media_type)
+                    if job.revision >= 1:
+                        _archive_previous_revision(
+                            job_export_dir,
+                            prev_revision=job.revision,
+                            media_path=target_path,
+                        )
                     os.replace(staged_output, target_path)
                 finally:
                     if staged_output.exists():
@@ -891,12 +913,35 @@ class RenderWorker:
             conn.close()
 
 
+def _archive_previous_revision(
+    job_export_dir: Path,
+    *,
+    prev_revision: int,
+    media_path: Path,
+) -> Path | None:
+    """Önceki çıktıyı (medya, caption.txt, metadata.json) revisions/rev_XX/ altına kopyalar."""
+    sources = [
+        media_path,
+        job_export_dir / "caption.txt",
+        job_export_dir / "metadata.json",
+    ]
+    existing = [src for src in sources if src.is_file()]
+    if not existing:
+        return None
+    archive_dir = job_export_dir / "revisions" / f"rev_{prev_revision:02d}"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    for src in existing:
+        shutil.copy2(src, archive_dir / src.name)
+    return archive_dir
+
+
 def _build_render_props(
     job: ContentJob,
     batch: CampaignBatch,
     branch: BranchAccount,
     *,
     background_image_path: str | None = None,
+    layout_overrides: LayoutOverrides | None = None,
 ) -> dict[str, Any]:
     base_props = copy.deepcopy(job.generated_props) if job.generated_props else {}
     shared_params = base_props.get("shared_params") or dict(batch.shared_params)
@@ -907,20 +952,35 @@ def _build_render_props(
         "text_fields": dict(text_fields),
         "brand_props": brand_props,
     }
-    manual_bg = None
-    for candidate in (
-        shared_params.get("background_image")
-        if isinstance(shared_params, Mapping)
-        else None,
-        base_props.get("background_image"),
-    ):
-        if isinstance(candidate, str) and candidate.strip():
-            manual_bg = candidate.strip()
-            break
-    if manual_bg:
-        result["background_image"] = manual_bg
+    job_bg = (
+        job.background_image_path.strip()
+        if isinstance(job.background_image_path, str)
+        and job.background_image_path.strip()
+        else None
+    )
+    if job_bg:
+        result["background_image"] = job_bg
     elif isinstance(background_image_path, str) and background_image_path.strip():
         result["background_image"] = background_image_path.strip()
+    else:
+        manual_bg = None
+        for candidate in (
+            shared_params.get("background_image")
+            if isinstance(shared_params, Mapping)
+            else None,
+            base_props.get("background_image"),
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                manual_bg = candidate.strip()
+                break
+        if manual_bg:
+            result["background_image"] = manual_bg
+
+    if layout_overrides is not None and not layout_overrides.is_empty:
+        result["layout_overrides"] = layout_overrides.model_dump(
+            mode="json",
+            exclude_none=True,
+        )
     return result
 
 

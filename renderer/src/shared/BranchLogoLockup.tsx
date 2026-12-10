@@ -1,7 +1,8 @@
 import React from "react";
 import { Img } from "remotion";
-import { BrandProps, resolveMediaSrc } from "../types";
+import { BrandProps } from "../types";
 import { resolveFontFamily } from "./fonts";
+import { useResolvedAssetSrc } from "./resolveAssetSrc";
 
 export type BranchLockupBrand = Partial<BrandProps> & {
   name?: string | null;
@@ -81,7 +82,7 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
   const chosenLogoPath = isLight
     ? branch.logo_path || branch.logo_dark_path || branch.effective_logo_path
     : branch.logo_dark_path || branch.logo_path || branch.effective_logo_path;
-  const logoSrc = resolveMediaSrc(chosenLogoPath);
+  const logoSrc = useResolvedAssetSrc(chosenLogoPath);
 
   const rawBranchName = (branch.name || branch.display_name || "").trim();
   const isFinalBranch = containsFinalWord(rawBranchName);
@@ -194,7 +195,8 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
             }}
           >
             {tokens.map((tok, idx) => {
-              const spacer = idx > 0 ? " " : "";
+              const prevIsVip = idx > 0 && tokens[idx - 1].isVip;
+              const spacer = idx > 0 && !tok.isVip && !prevIsVip ? " " : "";
               if (tok.isVip) {
                 return (
                   <React.Fragment key={`vip-${idx}`}>
@@ -206,16 +208,16 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
                         alignItems: "center",
                         justifyContent: "center",
                         verticalAlign: "middle",
-                        margin: "0 5px",
-                        padding: "2.5px 8.5px 3px 8px",
+                        margin: "0 2.5px",
+                        padding: "1px 5px",
                         borderRadius: "50%",
-                        border: `1.7px solid ${vipColor}`,
+                        border: `1.4px solid ${vipColor}`,
                         backgroundColor: "transparent",
                         color: vipColor,
                         fontSize: Math.round(nameFontSize * 0.57),
                         fontWeight: 900,
                         fontStyle: "italic",
-                        letterSpacing: -0.3,
+                        letterSpacing: -0.5,
                         lineHeight: 1,
                         transform: "translateY(-1.5px) rotate(-5deg)",
                         boxSizing: "border-box",

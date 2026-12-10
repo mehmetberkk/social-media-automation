@@ -19,8 +19,10 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from app.config import (
+    BACKGROUNDS_DIR,
     BASE_DIR,
     DATA_DIR,
+    EXPORTS_DIR,
     LOGOS_DIR,
     TEMPLATES_DIR,
     Settings,
@@ -32,12 +34,15 @@ from app.db.models import JobStatus, MediaType
 from app.services.branch_service import BranchNotFoundError, get_branch
 from app.services.publisher import LocalPanelPublisher, PublisherAdapter
 from app.services.render_worker import RemotionRenderer, RenderWorker
+from app.services.stock_photo_service import StockPhotoService
 from app.services.template_registry import sync_templates
 from app.services.variation_agent import VariationService, create_variation_provider
 
-_WEB_DIR = Path(__file__).resolve().parent / "web"
+_APP_DIR = Path(__file__).resolve().parent
+_WEB_DIR = _APP_DIR / "web"
 _TEMPLATES_HTML_DIR = _WEB_DIR / "templates"
 _STATIC_DIR = _WEB_DIR / "static"
+_EDITOR_STATIC_DIR = _APP_DIR / "static" / "editor"
 
 _MEDIA_MIME_TYPES: dict[str, str] = {
     ".mp4": "video/mp4",
@@ -91,10 +96,12 @@ class AppContext:
     templates_dir: Path
     logos_dir: Path
     campaign_assets_dir: Path
+    backgrounds_dir: Path
     base_dir: Path
     variation_service: VariationService
     render_worker: RenderWorker
     publisher: PublisherAdapter
+    stock_photo_service: StockPhotoService
     folder_opener: Callable[[Path], None]
     jinja: Jinja2Templates
     settings: Settings
@@ -208,10 +215,12 @@ def create_app(
     templates_dir: Path | None = None,
     logos_dir: Path | None = None,
     campaign_assets_dir: Path | None = None,
+    backgrounds_dir: Path | None = None,
     base_dir: Path | None = None,
     variation_service: VariationService | None = None,
     render_worker: RenderWorker | None = None,
     publisher: PublisherAdapter | None = None,
+    stock_photo_service: StockPhotoService | None = None,
     folder_opener: Callable[[Path], None] | None = None,
     settings: Settings | None = None,
     start_worker: bool = True,
@@ -232,6 +241,11 @@ def create_app(
         if campaign_assets_dir is not None
         else DATA_DIR / "campaign_assets"
     )
+    resolved_backgrounds_dir = (
+        Path(backgrounds_dir)
+        if backgrounds_dir is not None
+        else BACKGROUNDS_DIR
+    )
 
     active_publisher = publisher or LocalPanelPublisher(exports_dir=resolved_exports_dir)
     active_variation = variation_service or VariationService(
@@ -245,6 +259,10 @@ def create_app(
         if isinstance(active_publisher, LocalPanelPublisher)
         else LocalPanelPublisher(exports_dir=resolved_exports_dir),
     )
+    active_stock_service = stock_photo_service or StockPhotoService(
+        settings=active_settings,
+        backgrounds_dir=resolved_backgrounds_dir,
+    )
     active_opener = folder_opener or default_folder_opener
 
     ctx = AppContext(
@@ -253,10 +271,12 @@ def create_app(
         templates_dir=resolved_templates_dir,
         logos_dir=resolved_logos_dir,
         campaign_assets_dir=resolved_campaign_assets_dir,
+        backgrounds_dir=resolved_backgrounds_dir,
         base_dir=resolved_base_dir,
         variation_service=active_variation,
         render_worker=active_worker,
         publisher=active_publisher,
+        stock_photo_service=active_stock_service,
         folder_opener=active_opener,
         jinja=_create_jinja_templates(),
         settings=active_settings,
@@ -271,6 +291,7 @@ def create_app(
             ctx.exports_dir,
             ctx.logos_dir,
             ctx.campaign_assets_dir,
+            ctx.backgrounds_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -292,6 +313,13 @@ def create_app(
 
     app = FastAPI(title="Yerel İçerik Stüdyosu", lifespan=lifespan)
     app.state.ctx = ctx
+
+    _EDITOR_STATIC_DIR.mkdir(parents=True, exist_ok=True)
+    app.mount(
+        "/static/editor",
+        StaticFiles(directory=str(_EDITOR_STATIC_DIR)),
+        name="editor_static",
+    )
 
     if _STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
@@ -366,10 +394,11 @@ def create_app(
             filename=candidate.name,
         )
 
-    from app.routes import batches, branches, dashboard
+    from app.routes import batches, branches, dashboard, editor
 
     app.include_router(dashboard.router)
     app.include_router(batches.router)
     app.include_router(branches.router)
+    app.include_router(editor.router)
 
     return app

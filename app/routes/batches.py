@@ -68,6 +68,96 @@ def _normalize_turkish_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", normalized).strip()
 
 
+normalize_turkish_text = _normalize_turkish_text
+
+
+def validate_editor_text_edit(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: int,
+    job_id: int,
+    manifest: ConceptManifest,
+    text_fields: dict[str, Any],
+    caption: str | None,
+    existing_text_fields: dict[str, Any] | None = None,
+    existing_caption: str = "",
+) -> tuple[dict[str, str], str, str | None]:
+    """Editör metin doğrulaması: max_chars, zorunlu alan, kampanya içi Türkçe benzersizlik.
+
+    Şube/marka alanları (FORBIDDEN_TEXT_FIELD_NAMES) ve manifest dışı alanlar değiştirilemez.
+    Dönüş: (temizlenmiş alanlar, caption, hata mesajı | None).
+    """
+    spec_names = {spec.name for spec in manifest.text_fields}
+    for key in text_fields:
+        if key in FORBIDDEN_TEXT_FIELD_NAMES:
+            return {}, existing_caption, f"'{key}' alanı değiştirilemez (şube/marka verisi)."
+        if key not in spec_names:
+            return {}, existing_caption, f"Bilinmeyen metin alanı: '{key}'."
+
+    base = dict(existing_text_fields or {})
+    cleaned: dict[str, str] = {}
+    for spec in manifest.text_fields:
+        if spec.name in FORBIDDEN_TEXT_FIELD_NAMES:
+            continue
+        raw = text_fields.get(spec.name, base.get(spec.name, ""))
+        val = str(raw or "").strip()
+        cleaned[spec.name] = val
+        if spec.required and not val:
+            return {}, existing_caption, f"'{spec.label}' alanı boş bırakılamaz."
+        if len(val) > spec.max_chars:
+            return (
+                {},
+                existing_caption,
+                f"'{spec.label}' alanı en fazla {spec.max_chars} karakter olabilir "
+                f"(girilen: {len(val)}).",
+            )
+
+    caption_text = (existing_caption if caption is None else caption).strip()
+    if manifest.caption_rules.required and not caption_text:
+        return {}, caption_text, "Instagram açıklaması (caption) boş bırakılamaz."
+    caption_max = getattr(manifest.caption_rules, "max_chars", None)
+    if caption_max and len(caption_text) > caption_max:
+        return (
+            {},
+            caption_text,
+            f"Instagram açıklaması (caption) en fazla {caption_max} karakter olabilir "
+            f"(girilen: {len(caption_text)}).",
+        )
+
+    other_rows = conn.execute(
+        """
+        SELECT cj.text_fields, cj.caption, ba.display_name AS branch_display_name
+        FROM content_jobs cj
+        JOIN branch_accounts ba ON ba.id = cj.branch_id
+        WHERE cj.batch_id = ? AND cj.id != ?
+        """,
+        (batch_id, job_id),
+    ).fetchall()
+    norm_caption = _normalize_turkish_text(caption_text)
+    for other_row in other_rows:
+        other_name = str(other_row["branch_display_name"])
+        other_fields = json.loads(other_row["text_fields"] or "{}")
+        for spec in manifest.text_fields:
+            if spec.name in FORBIDDEN_TEXT_FIELD_NAMES:
+                continue
+            norm_val = _normalize_turkish_text(cleaned.get(spec.name, ""))
+            if norm_val and norm_val == _normalize_turkish_text(str(other_fields.get(spec.name, ""))):
+                return (
+                    {},
+                    caption_text,
+                    f"'{spec.label}' alanı aynı partideki '{other_name}' şubesiyle aynı "
+                    "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir metin girin.",
+                )
+        if norm_caption and norm_caption == _normalize_turkish_text(str(other_row["caption"] or "")):
+            return (
+                {},
+                caption_text,
+                f"Instagram açıklaması (caption) aynı partideki '{other_name}' şubesiyle aynı "
+                "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir açıklama girin.",
+            )
+    return cleaned, caption_text, None
+
+
 def _default_shared_params(manifest: ConceptManifest) -> dict[str, Any]:
     defaults: dict[str, Any] = {}
     for field in manifest.shared_fields:

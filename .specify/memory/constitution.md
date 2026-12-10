@@ -1,34 +1,26 @@
 <!--
 SYNC IMPACT REPORT
 ==================
-Version change: (şablon, sürümsüz) → 1.0.0
-Bump gerekçesi: İlk onay (initial ratification). Tüm yer tutucular somut ilkelerle dolduruldu.
+Version change: 1.0.0 → 1.1.0
+Bump gerekçesi: MINOR — İlke II (Marka Verisi İzolasyonu ve LLM Ajan Sınırı) kapsamına
+marka verisi içermeyen opsiyonel yardımcı stok fotoğraf arama terimi alanı (`stock_query_en`,
+maks. 80 karakter, yalnızca genel İngilizce anahtar kelimeler) eklendi. Marka kimliği ve
+sabit kurumsal alanlara ilişkin yasaklar aynen korundu; başka hiçbir ilke gevşetilmedi.
 
-Değiştirilen ilkeler (şablon yer tutucusu → yeni başlık):
-  - [PRINCIPLE_1_NAME] → I. Deterministik Medya Üretimi (AI Ham Görsel Yasağı)
-  - [PRINCIPLE_2_NAME] → II. Marka Verisi İzolasyonu ve LLM Ajan Sınırı
-  - [PRINCIPLE_3_NAME] → III. Yayın Adaptörü Sınırı ve Faz 1 / Faz 2 Ayrımı
-  - [PRINCIPLE_4_NAME] → IV. Zorunlu İnsan Onay Kapısı ve Durum Makinesi
-  - [PRINCIPLE_5_NAME] → V. Yerel-Öncelikli Windows Operasyonu
+Değiştirilen ilkeler:
+  - II. Marka Verisi İzolasyonu ve LLM Ajan Sınırı (başlık değişmedi; izinli LLM çıktı
+    kapsamına `stock_query_en` eklendi, marka verisi yasağı aynen korundu)
 
-Eklenen bölümler:
-  - VI. Eklenti Tabanlı Konsept Şablon Mimarisi (yeni ilke)
-  - VII. Çevrimdışı Test ve Taşma Doğrulaması (yeni ilke)
-  - Teknik Kısıtlar ve Çıktı Standartları ([SECTION_2_NAME])
-  - Geliştirme İş Akışı ve Kalite Kapıları ([SECTION_3_NAME])
-  - Governance altında Uyum Kontrol Listesi
-
+Eklenen bölümler: Yok
 Kaldırılan bölümler: Yok
 
 Şablon uyum durumu (bu komut şablonları değiştirmez; çalışma zamanında okunur):
   - .specify/templates/plan-template.md      ✅ "Constitution Check" kapısı bu dosyayı okur; ek değişiklik gerekmez
   - .specify/templates/spec-template.md      ✅ Zorunlu bölüm çakışması yok
-  - .specify/templates/tasks-template.md     ✅ Test/taşma görevleri ilke VII ile uyumlu üretilebilir
+  - .specify/templates/tasks-template.md     ✅ Ek değişiklik gerekmez
   - .specify/templates/checklist-template.md ✅ Etkilenmez
 
 Ertelenen TODO'lar: Yok.
-Not: Güvenli alan piksel değerleri (İlke VII) başlangıç varsayılanı olarak tanımlandı;
-ayarlanması PATCH düzeyinde değişiklik sayılır.
 -->
 
 # Dershane İçerik Stüdyosu Constitution
@@ -64,8 +56,10 @@ render tekrar üretilebilirlik ve test edilebilirlik sağlar.
 LLM ajanları yalnızca metin varyasyonu üretir; marka gerçekliğinin tek kaynağı yerel
 veritabanıdır.
 
-- LLM ajanları yalnızca şube bazlı metin varyasyonu üretir: başlık, kanca cümlesi, sahne
-  metinleri, caption ve yerel hashtag (MUST).
+- LLM ajanları yalnızca şube bazlı metin varyasyonu (başlık, kanca cümlesi, sahne metinleri,
+  caption ve yerel hashtag) ile opsiyonel, marka verisi içermeyen yardımcı görsel arama terimi
+  alanını (`stock_query_en`, en fazla 80 karakter, yalnızca genel stok fotoğraf araması için
+  İngilizce anahtar kelimeler; görsele veya caption'a basılmaz) üretir (MUST).
 - Her LLM yanıtı, sürümlü kesin bir JSON şemasına karşı doğrulanMALIDIR (MUST); şemaya uymayan
   yanıt reddedilir ve iş kaydına hata olarak yazılır, sessizce düzeltilip kabul edilMEZ.
 - Sabit marka varlıkları (logo dosya yolu, birincil/ikincil renk, font, şube resmi adı,
@@ -248,8 +242,9 @@ plan, görev listesi veya kod bu anayasayla çelişirse anayasa geçerlidir.
       çıktılar Remotion veya HTML/CSS + FFmpeg şablonlarıyla render ediliyor. (I)
 - [ ] Çıktılar standart profillere uyuyor: 1080x1920 MP4 H.264/AAC, 1080x1920 JPG,
       1080x1350 JPG. (I)
-- [ ] LLM yalnızca başlık, kanca, sahne metni, caption ve hashtag üretiyor; yanıt kesin JSON
-      şemasıyla doğrulanıyor. (II)
+- [ ] LLM yalnızca başlık, kanca, sahne metni, caption, yerel hashtag ve opsiyonel marka
+      verisiz `stock_query_en` (maks. 80 karakter) üretiyor; yanıt kesin JSON şemasıyla
+      doğrulanıyor. (II)
 - [ ] Logo, renk, font, resmi ad, il/ilçe ve telefon yalnızca yerel veritabanından okunuyor;
       LLM bu alanlara erişip değiştiremiyor. (II)
 - [ ] Aynı kampanyada şubeler arası birebir aynı caption/başlık engelleniyor. (II)
@@ -268,4 +263,4 @@ plan, görev listesi veya kod bu anayasayla çelişirse anayasa geçerlidir.
 - [ ] Yeni/değişen şablon en uzun şube adı + maksimum uzunlukta Türkçe metinle taşma ve güvenli
       alan testinden geçti. (VII)
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-02 | **Last Amended**: 2026-12-02
+**Version**: 1.1.0 | **Ratified**: 2026-12-02 | **Last Amended**: 2026-12-09

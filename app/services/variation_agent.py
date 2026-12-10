@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from app.config import Settings, get_settings
 from app.db.database import record_status_transition
 from app.db.models import (
+    _TR_CHAR_MAP,
     BranchAccount,
     CampaignBatch,
     ContentJob,
@@ -33,6 +34,48 @@ from app.services.template_registry import (
 )
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+STOCK_QUERY_EN_MAX_CHARS = 80
+_STOCK_QUERY_ALLOWED_RE = re.compile(r"^[A-Za-z0-9 ,'\-]+$")
+_STOCK_QUERY_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_STOCK_QUERY_URL_OR_EMAIL_RE = re.compile(
+    r"(@|https?://|www\.|\b\S+\.(?:com|net|org|edu|gov|tr|io)\b)",
+    re.IGNORECASE,
+)
+_STOCK_QUERY_PHONE_RE = re.compile(r"(\+90|\b0\d{3}\b|\d{3}[\s\-]\d{3}|\d{6,})")
+_GENERIC_ENGLISH_EDUCATION_WORDS: frozenset[str] = frozenset(
+    {
+        "school",
+        "education",
+        "center",
+        "academy",
+        "course",
+        "college",
+        "study",
+        "studying",
+        "student",
+        "students",
+        "campus",
+        "class",
+        "classroom",
+        "learning",
+        "training",
+        "institute",
+        "high",
+        "exam",
+        "university",
+        "library",
+        "teacher",
+        "desk",
+        "notebook",
+        "building",
+        "vertical",
+        "portrait",
+        "landscape",
+        "office",
+        "book",
+        "books",
+    }
+)
 
 
 class VariationError(Exception):
@@ -55,6 +98,7 @@ class VariationOutput(BaseModel):
     text_fields: dict[str, str] = Field(default_factory=dict)
     caption_body: str = ""
     hashtags: list[str] = Field(default_factory=list)
+    stock_query_en: str = ""
 
 
 class BranchVariationResult(BaseModel):
@@ -237,11 +281,84 @@ _NON_TOPIC_SHARED_PARAM_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _to_ascii_lower(text: str) -> str:
+    return text.translate(_TR_CHAR_MAP).lower()
+
+
+def sanitize_stock_query_en(
+    raw_query: str | None,
+    *,
+    branch: BranchAccount | None = None,
+) -> str:
+    """Opsiyonel İngilizce stok arama terimini doğrular, 80 karakterle sınırlar ve marka sızıntısını temizler."""
+    if not isinstance(raw_query, str):
+        return ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", raw_query)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return ""
+
+    if len(cleaned) > STOCK_QUERY_EN_MAX_CHARS:
+        truncated = cleaned[:STOCK_QUERY_EN_MAX_CHARS].rstrip()
+        if " " in truncated:
+            candidate = truncated.rsplit(" ", 1)[0].strip()
+            cleaned = candidate or truncated
+        else:
+            cleaned = truncated
+
+    if not _STOCK_QUERY_ALLOWED_RE.match(cleaned):
+        return ""
+    if not _STOCK_QUERY_WORD_RE.search(cleaned):
+        return ""
+    if _STOCK_QUERY_URL_OR_EMAIL_RE.search(cleaned):
+        return ""
+    if _STOCK_QUERY_PHONE_RE.search(cleaned):
+        return ""
+
+    if branch is not None:
+        lowered_query = _to_ascii_lower(cleaned)
+        query_digits = re.sub(r"\D+", "", cleaned)
+        for phone_raw in (branch.phone, branch.phone_primary, branch.phone_secondary):
+            phone_digits = re.sub(r"\D+", "", phone_raw or "")
+            if len(phone_digits) >= 5 and phone_digits in query_digits:
+                return ""
+
+        brand_phrases = [
+            branch.display_name,
+            branch.slug,
+            branch.handle,
+            branch.city,
+            branch.district,
+            branch.address,
+            branch.application_url,
+            branch.brand_tagline,
+        ]
+        forbidden_tokens: set[str] = set()
+        for phrase in brand_phrases:
+            ascii_phrase = _to_ascii_lower(phrase or "").strip()
+            if not ascii_phrase:
+                continue
+            normalized_phrase = re.sub(r"[^a-z0-9]+", " ", ascii_phrase).strip()
+            if len(normalized_phrase) >= 4 and normalized_phrase not in _GENERIC_ENGLISH_EDUCATION_WORDS:
+                if re.search(rf"\b{re.escape(normalized_phrase)}\b", lowered_query):
+                    return ""
+            for token in normalized_phrase.split():
+                if len(token) >= 4 and token not in _GENERIC_ENGLISH_EDUCATION_WORDS:
+                    forbidden_tokens.add(token)
+
+        for token in forbidden_tokens:
+            if re.search(rf"\b{re.escape(token)}\b", lowered_query):
+                return ""
+
+    return cleaned
+
+
 def validate_variation_output(
     output: VariationOutput,
     manifest: ConceptManifest,
     *,
     shared_params: Mapping[str, Any] | None = None,
+    branch: BranchAccount | None = None,
 ) -> VariationOutput:
     """Sağlayıcı çıktısını manifest kurallarına göre doğrular; marka alanlarını yok sayar."""
     allowed_names = {field.name for field in manifest.text_fields} - FORBIDDEN_TEXT_FIELD_NAMES
@@ -315,11 +432,16 @@ def validate_variation_output(
         output.hashtags,
         max_hashtags=max(manifest.caption_rules.max_hashtags, 0),
     )
+    cleaned_stock_query = sanitize_stock_query_en(
+        output.stock_query_en,
+        branch=branch,
+    )
 
     return VariationOutput(
         text_fields=cleaned_fields,
         caption_body=caption_body,
         hashtags=cleaned_hashtags,
+        stock_query_en=cleaned_stock_query,
     )
 
 
@@ -331,7 +453,7 @@ def build_generated_props(
     caption_text: str,
 ) -> dict[str, Any]:
     """Render ve önizleme için birleşik generated_props yapısını oluşturur."""
-    return {
+    props: dict[str, Any] = {
         "concept_code": manifest.code,
         "concept_version": manifest.version,
         "composition_id": manifest.renderer_composition_id,
@@ -346,6 +468,13 @@ def build_generated_props(
             max_hashtags=manifest.caption_rules.max_hashtags,
         ),
     }
+    cleaned_stock_query = sanitize_stock_query_en(
+        validated_output.stock_query_en,
+        branch=branch,
+    )
+    if cleaned_stock_query:
+        props["stock_query_en"] = cleaned_stock_query
+    return props
 
 
 def build_variation_response_model(manifest: ConceptManifest) -> type[BaseModel]:
@@ -413,12 +542,25 @@ def build_variation_response_model(manifest: ConceptManifest) -> type[BaseModel]
         ),
     )
 
+    stock_query_en_field: Any = (
+        str,
+        Field(
+            default="",
+            max_length=STOCK_QUERY_EN_MAX_CHARS,
+            description=(
+                "Konuyla ilgili kısa İngilizce stok fotoğraf arama terimi (2-5 kelime); "
+                "marka/şube/telefon içermez."
+            ),
+        ),
+    )
+
     return create_model(
         f"{manifest.code}_VariationResponse",
         __config__=ConfigDict(extra="forbid"),
         text_fields=(text_fields_model, ...),
         caption_body=caption_field,
         hashtags=hashtags_field,
+        stock_query_en=stock_query_en_field,
     )
 
 
@@ -561,7 +703,8 @@ class HttpLLMVariationProvider(VariationProvider):
             "Sen bir eğitim kurumu (dershane) sosyal medya metin yazarısın. "
             "Yalnızca geçerli JSON üret. Şube logosu, telefon numarası, adres, renk veya "
             "URL gibi sabit marka alanlarını üretme; bunları sistem veritabanından ekler. "
-            "JSON anahtarları: text_fields (nesne), caption_body (metin), hashtags (dizi)."
+            "JSON anahtarları: text_fields (nesne), caption_body (metin), hashtags (dizi), "
+            "stock_query_en (opsiyonel 2-5 kelimelik İngilizce stok fotoğraf arama terimi, marka verisi içermez)."
         )
         fields_desc = [
             {
@@ -754,6 +897,7 @@ class OllamaVariationProvider(VariationProvider):
                     "yararlanmak için şubemizden bilgi alın ve hemen kayıt olun."
                 ),
                 "hashtags": ["#erkenkayit", "#dershane", "#yks2026"],
+                "stock_query_en": "students studying classroom desk",
             },
             ensure_ascii=False,
         )
@@ -761,7 +905,8 @@ class OllamaVariationProvider(VariationProvider):
             "Sen Türkiye'deki bir eğitim kurumu (dershane / kurs merkezi) için "
             "Instagram içerikleri hazırlayan deneyimli bir Türkçe sosyal medya metin yazarısın.",
             "Yalnızca manifestte tanımlanan dinamik metin alanlarını (`text_fields`), "
-            "`caption_body` ve `hashtags` alanlarını üret.",
+            "`caption_body`, `hashtags` ve opsiyonel `stock_query_en` (marka/şube bilgisi içermeyen "
+            "2-5 kelimelik İngilizce stok arama terimi, en fazla 80 karakter) alanlarını üret.",
             "ASLA marka adı, logo yolu, renk kodu, telefon numarası, adres, font adı, "
             "başvuru URL'i veya sabit marka sloganı üretme/uydurma; bu sabit marka "
             "varlıkları Python tarafında SQLite veritabanından otomatik enjekte edilir.",
@@ -969,7 +1114,12 @@ class OllamaVariationProvider(VariationProvider):
                 f"Ollama yanıtı temel çıktı şemasına uymuyor: {exc}"
             ) from exc
 
-        return validate_variation_output(output, manifest, shared_params=shared_params)
+        return validate_variation_output(
+            output,
+            manifest,
+            shared_params=shared_params,
+            branch=branch,
+        )
 
 
 def create_variation_provider(settings: Settings | None = None) -> VariationProvider:
@@ -1243,6 +1393,7 @@ class VariationService:
                     raw_output,
                     manifest,
                     shared_params=batch.shared_params,
+                    branch=branch,
                 )
             except VariationSchemaError as exc:
                 if schema_retries_used < self.max_schema_retries:

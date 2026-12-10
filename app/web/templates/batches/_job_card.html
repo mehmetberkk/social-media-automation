@@ -119,6 +119,12 @@
       </button>
     </form>
 
+    {% if manifest and manifest.is_editor_enabled %}
+    <a href="/jobs/{{ job.id }}/editor" role="button" class="outline">
+      Düzenle / Görsel Seç
+    </a>
+    {% endif %}
+
     {% if job.status.value in ['RENDER_EDILDI', 'ONAYLANDI', 'PAYLASILDI'] %}
     <a href="/?target_date={{ batch.target_date.isoformat() }}&branch_id={{ branch.id }}" role="button" class="outline">
       Panoda Önizle

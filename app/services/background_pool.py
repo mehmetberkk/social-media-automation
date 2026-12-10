@@ -7,9 +7,12 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from app import config as app_config
+
+SelectionSource = Literal["auto", "manual_pool", "stock"]
+VALID_SELECTION_SOURCES: frozenset[str] = frozenset({"auto", "manual_pool", "stock"})
 
 VALID_BACKGROUND_EXTENSIONS: frozenset[str] = frozenset(
     {".jpg", ".jpeg", ".png", ".webp"}
@@ -81,6 +84,114 @@ def has_manual_background_image(
         if _has_non_empty_string(nested_shared):
             return True
     return False
+
+
+def list_concept_backgrounds(
+    concept_code: str,
+    *,
+    backgrounds_dir: Path | None = None,
+) -> list[Path]:
+    """Konsept havuzundaki geçerli görsel dosyalarını kullanım kaydı yazmadan sıralı döndürür."""
+    concept_dir = _concept_background_dir(concept_code, backgrounds_dir)
+    if concept_dir is None or not concept_dir.is_dir():
+        return []
+
+    return [
+        entry.resolve()
+        for entry in sorted(concept_dir.iterdir(), key=lambda p: p.name)
+        if entry.is_file() and entry.suffix.lower() in VALID_BACKGROUND_EXTENSIONS
+    ]
+
+
+def bind_manual_background_for_job(
+    conn: sqlite3.Connection,
+    *,
+    job_id: int,
+    concept_code: str,
+    image_path: Path | str,
+    selection_source: SelectionSource = "manual_pool",
+    backgrounds_dir: Path | None = None,
+) -> Path:
+    """İşin aktif döngü kullanımını güncelleyerek manuel/stok görseli bağlar."""
+    if selection_source not in VALID_SELECTION_SOURCES:
+        raise ValueError(
+            f"Geçersiz selection_source değeri: '{selection_source}'."
+        )
+
+    concept_dir = _concept_background_dir(concept_code, backgrounds_dir)
+    if concept_dir is None:
+        raise ValueError(f"Geçersiz konsept kodu: '{concept_code}'.")
+    concept_dir_resolved = concept_dir.resolve()
+
+    raw_str = str(image_path).strip() if image_path is not None else ""
+    if not raw_str:
+        raise ValueError("Görsel yolu boş olamaz.")
+
+    raw_path = Path(raw_str)
+    if raw_path.is_absolute():
+        resolved_target = raw_path.resolve()
+    elif len(raw_path.parts) == 1:
+        resolved_target = (concept_dir_resolved / raw_path.name).resolve()
+    else:
+        resolved_target = raw_path.resolve()
+
+    if (
+        not resolved_target.is_relative_to(concept_dir_resolved)
+        or resolved_target.parent != concept_dir_resolved
+    ):
+        raise ValueError(
+            f"Görsel dosyası konsept havuzu dışında olamaz: '{resolved_target}'."
+        )
+    if not resolved_target.is_file():
+        raise FileNotFoundError(
+            f"Seçilen arka plan görseli bulunamadı: '{resolved_target}'."
+        )
+    if resolved_target.suffix.lower() not in VALID_BACKGROUND_EXTENSIONS:
+        raise ValueError(
+            f"Desteklenmeyen görsel uzantısı: '{resolved_target.suffix}'."
+        )
+
+    max_row = conn.execute(
+        "SELECT MAX(cycle_number) FROM background_asset_usage WHERE concept_code = ?",
+        (concept_code,),
+    ).fetchone()
+    max_cycle = max_row[0] if max_row is not None else None
+    active_cycle = int(max_cycle) if max_cycle is not None else 1
+
+    used_at = datetime.now(timezone.utc).isoformat()
+    delete_sql = """
+        DELETE FROM background_asset_usage
+        WHERE concept_code = ? AND cycle_number = ? AND job_id = ?
+    """
+    insert_sql = """
+        INSERT INTO background_asset_usage (
+            concept_code, filename, cycle_number, job_id, used_at, selection_source
+        ) VALUES (?, ?, ?, ?, ?, ?)
+    """
+    update_sql = "UPDATE content_jobs SET background_image_path = ? WHERE id = ?"
+
+    def _apply() -> None:
+        conn.execute(delete_sql, (concept_code, active_cycle, job_id))
+        conn.execute(
+            insert_sql,
+            (
+                concept_code,
+                resolved_target.name,
+                active_cycle,
+                job_id,
+                used_at,
+                selection_source,
+            ),
+        )
+        conn.execute(update_sql, (str(resolved_target), job_id))
+
+    if conn.in_transaction:
+        _apply()
+    else:
+        with conn:
+            _apply()
+
+    return resolved_target
 
 
 def pick_next_background(
@@ -157,10 +268,10 @@ def pick_next_background(
     used_at = datetime.now(timezone.utc).isoformat()
     insert_sql = """
         INSERT INTO background_asset_usage (
-            concept_code, filename, cycle_number, job_id, used_at
-        ) VALUES (?, ?, ?, ?, ?)
+            concept_code, filename, cycle_number, job_id, used_at, selection_source
+        ) VALUES (?, ?, ?, ?, ?, ?)
     """
-    params = (concept_code, chosen_name, chosen_cycle, job_id, used_at)
+    params = (concept_code, chosen_name, chosen_cycle, job_id, used_at, "auto")
     if conn.in_transaction:
         conn.execute(insert_sql, params)
     else:

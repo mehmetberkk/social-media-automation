@@ -54,6 +54,7 @@ from app.services.template_registry import (
 from app.services.variation_agent import (
     HttpLLMVariationProvider,
     MockVariationProvider,
+    VariationService,
     validate_variation_output,
 )
 from app.web_app import create_app
@@ -1012,6 +1013,7 @@ def test_dynamic_fifth_concept_discovery_schemas_and_visual_approval_gate(
         logos_dir=logos_dir,
         campaign_assets_dir=tmp_path / "assets",
         base_dir=tmp_path,
+        variation_service=VariationService(MockVariationProvider()),
         start_worker=False,
     )
 

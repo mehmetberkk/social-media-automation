@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -189,6 +189,158 @@ def slugify_tr(text: str) -> str:
     if not slug:
         raise ValueError("Geçerli bir slug oluşturulamadı: metin en az bir harf veya rakam içermelidir.")
     return slug
+
+
+LAYOUT_OVERRIDES_VERSION: Literal[1] = 1
+PHOTO_CROP_DEFAULT_FOCAL_X = 50.0
+PHOTO_CROP_DEFAULT_FOCAL_Y = 20.0
+PHOTO_CROP_DEFAULT_ZOOM = 1.0
+PHOTO_CROP_FOCAL_MIN = 0.0
+PHOTO_CROP_FOCAL_MAX = 100.0
+PHOTO_CROP_ZOOM_MIN = 1.0
+PHOTO_CROP_ZOOM_MAX = 2.0
+BLOCK_DX_MIN = -1080.0
+BLOCK_DX_MAX = 1080.0
+BLOCK_DY_MIN = -1350.0
+BLOCK_DY_MAX = 1350.0
+BLOCK_SCALE_MIN = 0.80
+BLOCK_SCALE_MAX = 1.20
+
+EditableBlockId = Literal[
+    "headline",
+    "subheadline",
+    "media_block",
+    "pill_tags",
+    "footer_logo",
+]
+
+EDITABLE_BLOCK_IDS: tuple[EditableBlockId, ...] = (
+    "headline",
+    "subheadline",
+    "media_block",
+    "pill_tags",
+    "footer_logo",
+)
+
+
+def _reject_bool(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("Sayısal alan boolean olamaz.")
+    return value
+
+
+class PhotoCropOverride(BaseModel):
+    """Arka plan / medya kartı fotoğraf kadraj ayarları."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    focalX: float = Field(
+        default=PHOTO_CROP_DEFAULT_FOCAL_X,
+        ge=PHOTO_CROP_FOCAL_MIN,
+        le=PHOTO_CROP_FOCAL_MAX,
+        allow_inf_nan=False,
+    )
+    focalY: float = Field(
+        default=PHOTO_CROP_DEFAULT_FOCAL_Y,
+        ge=PHOTO_CROP_FOCAL_MIN,
+        le=PHOTO_CROP_FOCAL_MAX,
+        allow_inf_nan=False,
+    )
+    zoom: float = Field(
+        default=PHOTO_CROP_DEFAULT_ZOOM,
+        ge=PHOTO_CROP_ZOOM_MIN,
+        le=PHOTO_CROP_ZOOM_MAX,
+        allow_inf_nan=False,
+    )
+
+    @field_validator("focalX", "focalY", "zoom", mode="before")
+    @classmethod
+    def _reject_bool_values(cls, value: Any) -> Any:
+        return _reject_bool(value)
+
+
+class BlockTransformOverride(BaseModel):
+    """1080x1350 referans tuval üzerinde düzenlenebilir blok ofset ve ölçeği."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dx: float = Field(
+        default=0.0,
+        ge=BLOCK_DX_MIN,
+        le=BLOCK_DX_MAX,
+        allow_inf_nan=False,
+    )
+    dy: float = Field(
+        default=0.0,
+        ge=BLOCK_DY_MIN,
+        le=BLOCK_DY_MAX,
+        allow_inf_nan=False,
+    )
+    scale: float = Field(
+        default=1.0,
+        ge=BLOCK_SCALE_MIN,
+        le=BLOCK_SCALE_MAX,
+        allow_inf_nan=False,
+    )
+
+    @field_validator("dx", "dy", "scale", mode="before")
+    @classmethod
+    def _reject_bool_values(cls, value: Any) -> Any:
+        return _reject_bool(value)
+
+
+class LayoutOverrides(BaseModel):
+    """Sürüm numaralı (v1) etkileşimli düzen ince ayar şeması."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    photoCrop: PhotoCropOverride | None = None
+    blocks: dict[EditableBlockId, BlockTransformOverride] = Field(default_factory=dict)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _reject_bool_version(cls, value: Any) -> Any:
+        return _reject_bool(value)
+
+    @property
+    def is_empty(self) -> bool:
+        """Hiçbir kadraj veya blok ayarı tanımlı değilse True döndürür."""
+        return self.photoCrop is None and not self.blocks
+
+
+def parse_layout_overrides(
+    raw: str | Mapping[str, Any] | LayoutOverrides | None,
+) -> LayoutOverrides | None:
+    """Ham layout_overrides JSON metnini veya sözlüğünü katı v1 şemasıyla ayrıştırır."""
+    if raw is None:
+        return None
+    if isinstance(raw, LayoutOverrides):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        try:
+            decoded = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Geçersiz layout_overrides JSON sözdizimi: {exc}"
+            ) from exc
+        if not isinstance(decoded, Mapping):
+            raise ValueError(
+                "layout_overrides JSON verisi bir nesne (object) olmalıdır."
+            )
+        if not decoded:
+            return None
+        return LayoutOverrides.model_validate(dict(decoded))
+    if isinstance(raw, Mapping):
+        if not raw:
+            return None
+        return LayoutOverrides.model_validate(dict(raw))
+    raise ValueError(
+        f"Desteklenmeyen layout_overrides veri tipi: {type(raw).__name__}."
+    )
 
 
 class StatusHistoryEntry(BaseModel):
@@ -434,6 +586,9 @@ class ContentJob(BaseModel):
     caption: str = ""
     hashtags: list[str] = Field(default_factory=list)
     generated_props: dict[str, Any] = Field(default_factory=dict)
+    background_image_path: str | None = None
+    layout_overrides_json: str = "{}"
+    stock_photo_query: str | None = None
     revision: int = Field(0, ge=0)
     error_message: str | None = None
     error_log: str | None = None
@@ -451,6 +606,11 @@ class ContentJob(BaseModel):
     def generated_props_json(self) -> str:
         """Render için hazırlanan birleşik props sözlüğünü JSON metni olarak döndürür."""
         return json.dumps(self.generated_props, ensure_ascii=False)
+
+    @property
+    def layout_overrides(self) -> LayoutOverrides | None:
+        """layout_overrides_json alanını doğrulanmış LayoutOverrides v1 modeline ayrıştırır."""
+        return parse_layout_overrides(self.layout_overrides_json)
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> ContentJob:
@@ -496,6 +656,11 @@ class ContentJob(BaseModel):
         created_at = datetime.fromisoformat(row["created_at"]) if row["created_at"] else None
         updated_at = datetime.fromisoformat(row["updated_at"]) if row["updated_at"] else None
 
+        raw_layout_overrides = (
+            row["layout_overrides_json"]
+            if "layout_overrides_json" in keys and row["layout_overrides_json"] is not None
+            else "{}"
+        )
         return cls(
             id=row["id"],
             batch_id=row["batch_id"],
@@ -505,6 +670,17 @@ class ContentJob(BaseModel):
             caption=row["caption"],
             hashtags=hashtags,
             generated_props=generated_props,
+            background_image_path=(
+                row["background_image_path"] if "background_image_path" in keys else None
+            ),
+            layout_overrides_json=(
+                raw_layout_overrides
+                if isinstance(raw_layout_overrides, str)
+                else json.dumps(raw_layout_overrides, ensure_ascii=False)
+            ),
+            stock_photo_query=(
+                row["stock_photo_query"] if "stock_photo_query" in keys else None
+            ),
             revision=row["revision"],
             error_message=row["error_message"],
             error_log=row["error_log"] if "error_log" in keys else None,

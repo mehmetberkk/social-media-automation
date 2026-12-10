@@ -56,6 +56,18 @@
     "include_brand_tagline": true,
     "max_hashtags": 5
   },
+  "editor": {
+    "enabled": true,
+    "editable_blocks": ["headline", "media_block", "footer_logo"],
+    "photo_orientation": "portrait",
+    "default_stock_queries": [
+      "university campus students vertical",
+      "student writing exam notebook",
+      "library architecture study atmosphere"
+    ],
+    "target_frame_width": 1080,
+    "target_frame_height": 1350
+  },
   "reference_screenshots": [
     "screenshots/Ekran görüntüsü 2026-12-02 212954.png"
   ],

@@ -74,6 +74,40 @@ class Settings(BaseSettings):
             "ollama_base_url",
         ),
     )
+    unsplash_access_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "STUDIO_UNSPLASH_ACCESS_KEY",
+            "UNSPLASH_ACCESS_KEY",
+            "unsplash_access_key",
+        ),
+    )
+    pixabay_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "STUDIO_PIXABAY_API_KEY",
+            "PIXABAY_API_KEY",
+            "pixabay_api_key",
+        ),
+    )
+    stock_search_timeout_sec: float = Field(
+        default=10.0,
+        gt=0,
+        validation_alias=AliasChoices(
+            "STUDIO_STOCK_SEARCH_TIMEOUT_SEC",
+            "STOCK_SEARCH_TIMEOUT_SEC",
+            "stock_search_timeout_sec",
+        ),
+    )
+    stock_max_download_bytes: int = Field(
+        default=25 * 1024 * 1024,
+        gt=0,
+        validation_alias=AliasChoices(
+            "STUDIO_STOCK_MAX_DOWNLOAD_BYTES",
+            "STOCK_MAX_DOWNLOAD_BYTES",
+            "stock_max_download_bytes",
+        ),
+    )
     host: str = "127.0.0.1"
     port: int = 8765
     render_timeout_seconds: int = 600

@@ -95,6 +95,45 @@ def _write_text_atomic(target_path: Path, content: str) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
+def _resolve_background_source_meta(
+    conn: sqlite3.Connection | None,
+    job: ContentJob,
+) -> dict[str, Any] | None:
+    """Arka plan kaynağı ve (varsa) fotoğrafçı atıf bilgisini döndürür."""
+    raw_bg = (job.background_image_path or "").strip()
+    if not raw_bg:
+        return None
+    meta: dict[str, Any] = {
+        "provider": "local_pool",
+        "photo_id": Path(raw_bg).name,
+        "photographer_name": "",
+        "source_page_url": "",
+        "local_path": raw_bg,
+    }
+    if conn is None:
+        return meta
+    try:
+        row = conn.execute(
+            """
+            SELECT provider, photo_id, photographer_name, source_page_url
+            FROM stock_photo_assets
+            WHERE local_path = ? OR local_path LIKE ?
+            LIMIT 1
+            """,
+            (raw_bg, "%" + Path(raw_bg).name),
+        ).fetchone()
+    except sqlite3.Error:
+        return meta
+    if row is not None:
+        meta.update(
+            provider=row["provider"],
+            photo_id=row["photo_id"],
+            photographer_name=row["photographer_name"] or "",
+            source_page_url=row["source_page_url"] or "",
+        )
+    return meta
+
+
 class LocalPanelPublisher(PublisherAdapter):
     """Faz 1: Çıktıları exports/YYYY-AA-GG/<sube_slug>/<concept_code>-<job_id>/ altına yazan yerel adaptör."""
 
@@ -171,6 +210,16 @@ class LocalPanelPublisher(PublisherAdapter):
 
         _write_text_atomic(caption_path, job.caption)
 
+        layout_overrides: dict[str, Any] = {}
+        raw_overrides = (job.layout_overrides_json or "").strip()
+        if raw_overrides:
+            try:
+                decoded = json.loads(raw_overrides)
+                if isinstance(decoded, dict) and (decoded.get("blocks") or decoded.get("photoCrop")):
+                    layout_overrides = decoded
+            except json.JSONDecodeError:
+                layout_overrides = {}
+
         metadata: dict[str, Any] = {
             "job_id": job.id,
             "batch_id": job.batch_id,
@@ -181,6 +230,10 @@ class LocalPanelPublisher(PublisherAdapter):
             "concept_code": template.code,
             "concept_name": template.name,
             "concept_version": template.version,
+            "template_version": template.version,
+            "layout_mode": "custom" if layout_overrides else "default",
+            "layout_overrides": layout_overrides,
+            "background_source": _resolve_background_source_meta(active_conn, job),
             "media_type": template.media_type.value,
             "target_date": date_folder,
             "status": job.status.value,

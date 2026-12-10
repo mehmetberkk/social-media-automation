@@ -2,18 +2,32 @@ import React from "react";
 import { AbsoluteFill, Img } from "remotion";
 import { SafeZone } from "../shared/SafeZone";
 import {
+  computeBlockStyle,
+  computePhotoCropStyle,
+} from "../shared/layoutOverrides";
+import { useResolvedAssetSrc } from "../shared/resolveAssetSrc";
+import {
   ConceptRenderProps,
   FONT_STACK,
   getBoolParam,
   getStringParam,
-  resolveMediaSrc,
 } from "../types";
 
 export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
   shared_params,
   brand_props,
+  background_image,
+  layout_overrides,
 }) => {
-  const baseImageSrc = resolveMediaSrc(getStringParam(shared_params, "base_image_path"));
+  const rawBgPath =
+    (typeof background_image === "string" && background_image.trim()
+      ? background_image.trim()
+      : "") ||
+    getStringParam(shared_params, "base_image_path") ||
+    getStringParam(shared_params, "background_image") ||
+    getStringParam(shared_params, "background_asset_path");
+  const baseImageSrc = useResolvedAssetSrc(rawBgPath || undefined);
+  const photoCropStyle = computePhotoCropStyle(layout_overrides);
   const backgroundTone =
     getStringParam(shared_params, "background_tone", "dark") === "light"
       ? "light"
@@ -30,7 +44,7 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
     isLight && brand_props.logo_dark_path
       ? brand_props.logo_dark_path
       : brand_props.logo_path;
-  const logoSrc = resolveMediaSrc(chosenLogoPath);
+  const logoSrc = useResolvedAssetSrc(chosenLogoPath);
 
   const phone1 = (brand_props.phone_primary || brand_props.phone || "").trim();
   const phone2 = (brand_props.phone_secondary || "").trim();
@@ -49,12 +63,15 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
     ? "2px solid rgba(15, 23, 42, 0.14)"
     : "2px solid rgba(255, 255, 255, 0.2)";
   const cardText = isLight ? "#0F172A" : "#FFFFFF";
+  const hasPhones = Boolean(showPhones && (phone1 || phone2));
+  const hasUrl = Boolean(showUrl && appUrl);
 
   return (
     <AbsoluteFill
       style={{
         background: `linear-gradient(155deg, ${primaryColor} 0%, #0F172A 65%, ${secondaryColor} 100%)`,
         fontFamily: brand_props.font_family || FONT_STACK,
+        overflow: "hidden",
       }}
     >
       {baseImageSrc ? (
@@ -66,6 +83,7 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
             width: "100%",
             height: "100%",
             objectFit: "cover",
+            ...photoCropStyle,
           }}
         />
       ) : null}
@@ -85,7 +103,18 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
           gap: 18,
         }}
       >
-        {showPhones && (phone1 || phone2) ? (
+        {(hasPhones || hasUrl) ? (
+          <div
+            data-editor-block="media_block"
+            style={{
+              width: "100%",
+              display: "flex",
+              flexDirection: "column",
+              gap: 18,
+              ...computeBlockStyle(layout_overrides, "media_block"),
+            }}
+          >
+        {hasPhones ? (
           <div
             style={{
               display: "flex",
@@ -176,7 +205,7 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
           </div>
         ) : null}
 
-        {showUrl && appUrl ? (
+        {hasUrl ? (
           <div
             style={{
               width: "100%",
@@ -199,13 +228,17 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
             {appUrl}
           </div>
         ) : null}
+          </div>
+        ) : null}
 
         <div
+          data-editor-block="footer_logo"
           style={{
             width: "100%",
             display: "flex",
             justifyContent: logoAlign,
             alignItems: "center",
+            ...computeBlockStyle(layout_overrides, "footer_logo"),
           }}
         >
           <div

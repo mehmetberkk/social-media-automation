@@ -15,6 +15,7 @@ from app.config import TEMPLATES_DIR
 from app.db.models import (
     OUTPUT_PROFILES,
     ConceptTemplateRecord,
+    EditableBlockId,
     MediaType,
     normalize_media_type,
 )
@@ -397,6 +398,40 @@ def validate_job_text_fit(
     return errors
 
 
+class EditorManifestSpec(BaseModel):
+    """Statik post konseptleri için etkileşimli editör yetenek ve çerçeve ayarları."""
+
+    enabled: bool = True
+    editable_blocks: list[EditableBlockId] = Field(default_factory=list)
+    photo_orientation: Literal["landscape", "portrait"] = "portrait"
+    default_stock_queries: list[str] = Field(default_factory=list)
+    target_frame_width: int = Field(1080, gt=0)
+    target_frame_height: int = Field(1350, gt=0)
+
+    @field_validator("editable_blocks")
+    @classmethod
+    def _dedupe_editable_blocks(
+        cls, value: list[EditableBlockId]
+    ) -> list[EditableBlockId]:
+        seen: set[EditableBlockId] = set()
+        deduped: list[EditableBlockId] = []
+        for item in value:
+            if item not in seen:
+                seen.add(item)
+                deduped.append(item)
+        return deduped
+
+    @field_validator("default_stock_queries")
+    @classmethod
+    def _clean_default_queries(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            stripped = str(item).strip()
+            if stripped:
+                cleaned.append(stripped)
+        return cleaned
+
+
 class ConceptManifest(BaseModel):
     """Eklenti konsept şablonunun tam manifest sözleşmesi."""
 
@@ -415,9 +450,19 @@ class ConceptManifest(BaseModel):
     text_fields: list[TextFieldSpec] = Field(..., min_length=1)
     branch_bindings: list[str] = Field(default_factory=list)
     caption_rules: CaptionRules = Field(default_factory=CaptionRules)
+    editor: EditorManifestSpec | None = None
     reference_screenshots: list[str] = Field(default_factory=list)
     overflow_validated: bool = False
     is_active: bool = False
+
+    @property
+    def is_editor_enabled(self) -> bool:
+        """Konsept POST türündeyse ve editör manifesti etkinse True döndürür."""
+        return (
+            self.media_type == MediaType.POST
+            and self.editor is not None
+            and self.editor.enabled
+        )
 
     @field_validator("media_type", mode="before")
     @classmethod
@@ -474,6 +519,9 @@ class ConceptManifest(BaseModel):
                     f"branch_bindings içinde yinelenen alan: '{binding}'."
                 )
             seen_bindings.add(binding)
+
+        if self.media_type != MediaType.POST and self.editor is not None and self.editor.enabled:
+            self.editor = self.editor.model_copy(update={"enabled": False})
 
         if self.is_active and not self.overflow_validated:
             raise ValueError(

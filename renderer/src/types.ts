@@ -1,4 +1,8 @@
-import { staticFile } from "remotion";
+import type { LayoutOverrides } from "./shared/layoutOverrides";
+import { AssetSrcContext, resolveAssetSrc } from "./shared/resolveAssetSrc";
+
+export type { LayoutOverrides };
+export { AssetSrcContext, resolveAssetSrc };
 
 export const FONT_STACK = '"Montserrat", "Segoe UI", Arial, sans-serif';
 
@@ -26,25 +30,15 @@ export interface ConceptRenderProps {
   shared_params: Record<string, unknown>;
   text_fields: Record<string, string>;
   brand_props: BrandProps;
+  background_image?: string | null;
+  layout_overrides?: LayoutOverrides | null;
 }
 
-export function resolveMediaSrc(path?: string | null): string | null {
-  if (!path) {
-    return null;
-  }
-  const trimmed = path.trim();
-  if (!trimmed) {
-    return null;
-  }
-  if (
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("data:")
-  ) {
-    return trimmed;
-  }
-  const normalized = trimmed.replace(/\\/g, "/").replace(/^\/+/, "");
-  return staticFile(normalized);
+export function resolveMediaSrc(
+  path?: string | null,
+  ctx?: AssetSrcContext,
+): string | null {
+  return resolveAssetSrc(path, ctx);
 }
 
 export function getStringParam(

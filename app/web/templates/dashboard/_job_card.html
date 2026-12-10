@@ -72,6 +72,12 @@
       Caption Kopyala
     </button>
 
+    {% if item.media_type.value == 'POST' %}
+    <a href="/jobs/{{ job.id }}/editor" role="button" class="outline">
+      Düzenle / Görsel Seç
+    </a>
+    {% endif %}
+
     <button
       type="button"
       class="outline secondary"

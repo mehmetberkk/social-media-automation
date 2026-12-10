@@ -4,9 +4,13 @@ import { BranchLogoLockup } from "../shared/BranchLogoLockup";
 import { SafeZone } from "../shared/SafeZone";
 import { resolveFontFamily } from "../shared/fonts";
 import {
+  computeBlockStyle,
+  computePhotoCropStyle,
+} from "../shared/layoutOverrides";
+import { useResolvedAssetSrc } from "../shared/resolveAssetSrc";
+import {
   ConceptRenderProps,
   getStringParam,
-  resolveMediaSrc,
 } from "../types";
 
 interface ScheduleRow {
@@ -707,7 +711,8 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
       : "") ||
     getStringParam(shared_params, "background_image") ||
     getStringParam(shared_params, "background_asset_path");
-  const bgAssetSrc = resolveMediaSrc(rawBgPath || undefined);
+  const bgAssetSrc = useResolvedAssetSrc(rawBgPath || undefined);
+  const photoCropStyle = computePhotoCropStyle(props.layout_overrides);
   const grainFilterId = `exam-grain-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   const headline = (text_fields.headline || "SINAV TAKVİMİ").trim();
@@ -738,6 +743,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
         backgroundImage:
           "linear-gradient(155deg, #001266 0%, #002099 44%, #0028B5 72%, #000F52 100%)",
         fontFamily: resolveFontFamily(brand_props.font_family),
+        overflow: "hidden",
       }}
     >
       {/* Optional Full-Canvas Background Photo + Royal Blue Atmospheric Blending */}
@@ -753,6 +759,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
               objectFit: "cover",
               opacity: 0.3,
               filter: "grayscale(100%) contrast(1.22) brightness(1.06)",
+              ...photoCropStyle,
             }}
           />
           <AbsoluteFill
@@ -843,6 +850,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
       >
         {/* Top White Headline Banner */}
         <div
+          data-editor-block="headline"
           style={{
             width: "100%",
             background: "linear-gradient(180deg, #FFFFFF 0%, #F5F8FF 100%)",
@@ -852,6 +860,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
             position: "relative",
             overflow: "hidden",
             flexShrink: 0,
+            ...computeBlockStyle(props.layout_overrides, "headline"),
           }}
         >
           <div
@@ -887,6 +896,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
 
         {/* Dynamic Exam Block Cards */}
         <div
+          data-editor-block="media_block"
           style={{
             width: "100%",
             flex: 1,
@@ -895,6 +905,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
             justifyContent: "center",
             gap: metrics.sectionGap,
             minHeight: 0,
+            ...computeBlockStyle(props.layout_overrides, "media_block"),
           }}
         >
           {sections.map((section, secIdx) => (
@@ -1313,6 +1324,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
 
         {/* Bottom Centered Slogan + Dynamic Branch Logo Lockup */}
         <div
+          data-editor-block="footer_logo"
           style={{
             display: "flex",
             flexDirection: "column",
@@ -1320,6 +1332,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
             gap: 12,
             width: "100%",
             flexShrink: 0,
+            ...computeBlockStyle(props.layout_overrides, "footer_logo"),
           }}
         >
           {slogan.accentWord ? (
