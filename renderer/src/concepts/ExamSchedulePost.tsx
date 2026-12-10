@@ -525,40 +525,40 @@ function getDensityMetrics(
   }
   if (sectionCount <= 3 && totalRows <= 6) {
     return {
-      badgeHeight: 58,
-      badgeFontSize: 36,
-      cardPadding: "44px 26px 22px",
-      rowMinHeight: 58,
-      rowGap: 17,
-      sectionGap: 20,
-      labelFontSize: 23.5,
-      dateFontSize: 24.5,
-      logoMaxHeight: 106,
+      badgeHeight: 54,
+      badgeFontSize: 34,
+      cardPadding: "40px 26px 18px",
+      rowMinHeight: 54,
+      rowGap: 14,
+      sectionGap: 16,
+      labelFontSize: 23,
+      dateFontSize: 24,
+      logoMaxHeight: 96,
     };
   }
   if (sectionCount <= 4 && totalRows <= 9) {
     return {
-      badgeHeight: 50,
-      badgeFontSize: 30,
-      cardPadding: "38px 22px 18px",
-      rowMinHeight: 49,
-      rowGap: 14,
-      sectionGap: 16,
-      labelFontSize: 20.5,
-      dateFontSize: 21.5,
-      logoMaxHeight: 92,
+      badgeHeight: 46,
+      badgeFontSize: 29,
+      cardPadding: "34px 22px 16px",
+      rowMinHeight: 46,
+      rowGap: 11,
+      sectionGap: 12,
+      labelFontSize: 20,
+      dateFontSize: 21,
+      logoMaxHeight: 84,
     };
   }
   return {
-    badgeHeight: 44,
-    badgeFontSize: 25,
-    cardPadding: "32px 18px 16px",
-    rowMinHeight: 42,
-    rowGap: 11,
-    sectionGap: 13,
+    badgeHeight: 42,
+    badgeFontSize: 24,
+    cardPadding: "30px 18px 14px",
+    rowMinHeight: 40,
+    rowGap: 9,
+    sectionGap: 10,
     labelFontSize: 18,
     dateFontSize: 18.5,
-    logoMaxHeight: 78,
+    logoMaxHeight: 74,
   };
 }
 
@@ -623,7 +623,8 @@ function renderSectionBadgeTitle(
     <div
       style={{
         fontSize,
-        lineHeight: 1.05,
+        lineHeight: 1.2,
+        padding: "2px 0",
         letterSpacing: -0.5,
         whiteSpace: "nowrap",
         overflow: "hidden",
@@ -838,13 +839,13 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
       <SafeZone
         format="post"
         style={{
-          paddingTop: 28,
-          paddingBottom: 26,
+          paddingTop: 62,
+          paddingBottom: 64,
           paddingLeft: 64,
           paddingRight: 64,
           justifyContent: "space-between",
           alignItems: "center",
-          gap: 14,
+          gap: 10,
           fontFamily: resolveFontFamily(brand_props.font_family),
         }}
       >
@@ -1090,7 +1091,8 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
                                   metrics.dateFontSize,
                                   singleText.length
                                 ),
-                                lineHeight: 1.14,
+                                lineHeight: 1.24,
+                                padding: "2px 0",
                                 letterSpacing: 0.15,
                                 textAlign: "center",
                                 textShadow: "0 1px 3px rgba(0, 0, 0, 0.28)",
@@ -1202,7 +1204,8 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
                                 metrics.labelFontSize,
                                 labelText.length
                               ),
-                              lineHeight: 1.14,
+                              lineHeight: 1.24,
+                              padding: "2px 0",
                               letterSpacing: -0.15,
                               textShadow: "0 1px 2px rgba(0, 0, 0, 0.26)",
                               overflowWrap: "anywhere",
@@ -1299,7 +1302,8 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
                                 metrics.dateFontSize,
                                 dateUpper.length
                               ),
-                              lineHeight: 1.14,
+                              lineHeight: 1.24,
+                              padding: "2px 0",
                               letterSpacing: 0.15,
                               textShadow: "0 1px 3px rgba(0, 0, 0, 0.28)",
                               overflowWrap: "anywhere",

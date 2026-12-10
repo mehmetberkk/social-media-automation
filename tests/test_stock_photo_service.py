@@ -74,7 +74,7 @@ def _make_settings(tmp_path: Path, *, max_bytes: int = 25 * 1024 * 1024, timeout
     )
 
 
-def test_search_merges_round_robin_caps_15_and_maps_orientation(
+def test_search_merges_round_robin_caps_50_and_maps_orientation(
     db_conn: sqlite3.Connection,
     tmp_path: Path,
 ) -> None:
@@ -630,12 +630,12 @@ def test_offline_keyless_partial_quota_timeout_and_empty_pool_fallbacks(
 ) -> None:
     backgrounds_dir = tmp_path / "backgrounds"
     pool_dir = backgrounds_dir / "exam_schedule_post"
-    # 18 images in pool -> local_pool mode MUST NOT truncate to 15
-    _seed_pool_images(pool_dir, 18)
+    # 65 images in pool -> local_pool mode MUST NOT truncate to 50
+    _seed_pool_images(pool_dir, 65)
     # Add 1 corrupt file -> must be ignored safely
     (pool_dir / "broken.jpg").write_bytes(b"not-a-valid-image")
 
-    # 1. No API keys configured -> local_pool with all 18 images
+    # 1. No API keys configured -> local_pool with all 65 images
     keyless_service = StockPhotoService(
         settings=Settings(
             db_path=tmp_path / "studio.db",
@@ -655,8 +655,8 @@ def test_offline_keyless_partial_quota_timeout_and_empty_pool_fallbacks(
     assert keyless_resp.mode == "local_pool"
     assert keyless_resp.available_providers == []
     assert "tanımlı değil" in (keyless_resp.status_message or "").lower()
-    assert len(keyless_resp.candidates) == 18
-    assert [c.local_filename for c in keyless_resp.candidates] == [f"pool_{i:02d}.jpg" for i in range(18)]
+    assert len(keyless_resp.candidates) == 65
+    assert [c.local_filename for c in keyless_resp.candidates] == [f"pool_{i:02d}.jpg" for i in range(65)]
     assert keyless_resp.candidates[0].preview_url.startswith("/api/jobs/7/asset?kind=pool&filename=")
 
     # 2. Partial failure: Unsplash 429 quota, Pixabay succeeds
@@ -698,7 +698,7 @@ def test_offline_keyless_partial_quota_timeout_and_empty_pool_fallbacks(
         orientation="portrait",
     )
     assert timeout_resp.mode == "local_pool"
-    assert len(timeout_resp.candidates) == 18
+    assert len(timeout_resp.candidates) == 65
     assert "10 saniye" in (timeout_resp.status_message or "").lower()
 
     # 4. Empty pool + network failure -> mode == "empty"

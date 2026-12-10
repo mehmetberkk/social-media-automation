@@ -266,6 +266,15 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   const [blockBounds, setBlockBounds] = useState<BlockBoundsInfo[]>([]);
   const [overflowBlocks, setOverflowBlocks] = useState<EditableBlockId[]>([]);
 
+  const [textValues, setTextValues] = useState<Record<string, string>>({});
+  const [captionValue, setCaptionValue] = useState<string>("");
+  const [actionBusy, setActionBusy] = useState<"draft" | "approve" | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionWarnings, setActionWarnings] = useState<string[]>([]);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [overflowConfirm, setOverflowConfirm] = useState<EditableBlockId[] | null>(null);
+  const [downloadFailure, setDownloadFailure] = useState<string | null>(null);
+
   const stageViewportRef = useRef<HTMLDivElement | null>(null);
   const canvasBoxRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
@@ -300,6 +309,8 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
         setContext(data);
         setLayoutOverrides(sanitizeOverrides(data.job.layout_overrides));
         setLayoutErrorNotice(data.job.layout_overrides_error ?? null);
+        setTextValues({ ...(data.job.text_fields || {}) });
+        setCaptionValue(data.job.caption || "");
         const initialQ = data.job.initial_search_query || "";
         setSearchQuery(initialQ);
         const defaultFilter = data.stock_providers?.default_provider_filter || "all";
@@ -644,12 +655,26 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     if (!context) return {};
     return {
       shared_params: context.render_props.shared_params,
-      text_fields: context.render_props.text_fields,
+      text_fields: { ...context.render_props.text_fields, ...textValues },
       brand_props: context.render_props.brand_props,
       background_image: activeBackgroundUrl,
       layout_overrides: layoutOverrides,
     };
-  }, [activeBackgroundUrl, context, layoutOverrides]);
+  }, [activeBackgroundUrl, context, layoutOverrides, textValues]);
+
+  const textErrors = useMemo<Record<string, string>>(() => {
+    const errs: Record<string, string> = {};
+    for (const spec of context?.concept.text_field_specs ?? []) {
+      const v = textValues[spec.name] ?? "";
+      if (v.length > spec.max_chars) {
+        errs[spec.name] = `${spec.label} en fazla ${spec.max_chars} karakter olabilir (${v.length}).`;
+      } else if (spec.required && v.trim().length === 0) {
+        errs[spec.name] = `${spec.label} zorunludur.`;
+      }
+    }
+    return errs;
+  }, [context, textValues]);
+  const hasTextErrors = Object.keys(textErrors).length > 0;
 
   // Low resolution warning check
   const lowResolutionWarning = useMemo(() => {
@@ -880,6 +905,104 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     setIsDirty(true);
   };
 
+  const formatApiDetail = (payload: unknown, fallback: string): string => {
+    const detail = (payload as { detail?: unknown } | null)?.detail;
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      return detail
+        .map((d) => (typeof d === "string" ? d : (d as { msg?: string })?.msg || JSON.stringify(d)))
+        .join("; ");
+    }
+    return fallback;
+  };
+
+  const submitAction = async (kind: "draft" | "approve", confirmOverflow = false) => {
+    if (!context || readOnly || actionBusy) return;
+    if (hasTextErrors) {
+      setActionError(Object.values(textErrors).join(" "));
+      return;
+    }
+    setActionBusy(kind);
+    setActionError(null);
+    setActionWarnings([]);
+    setActionNotice(null);
+    setDownloadFailure(null);
+    const base: Record<string, unknown> = {
+      text_fields: textValues,
+      caption: captionValue,
+      stock_photo_query: searchQuery,
+      layout_overrides: layoutOverrides,
+    };
+    let body: Record<string, unknown>;
+    if (kind === "draft") {
+      body = {
+        ...base,
+        selected_local_filename:
+          selectedCandidate?.provider === "local_pool" ? selectedCandidate.photo_id : null,
+      };
+    } else {
+      body = {
+        ...base,
+        selected_photo: selectedCandidate
+          ? { provider: selectedCandidate.provider, photo_id: selectedCandidate.photo_id }
+          : null,
+        out_of_safe_zone_blocks: outOfSafeZoneBlocks,
+        confirm_safe_zone_overflow: confirmOverflow,
+      };
+    }
+    const url =
+      kind === "draft"
+        ? `/api/jobs/${jobId}/editor-draft`
+        : `/api/jobs/${jobId}/approve-render`;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(body),
+      });
+      let payload: Record<string, unknown> | null = null;
+      try {
+        payload = (await res.json()) as Record<string, unknown>;
+      } catch {
+        payload = null;
+      }
+      if (res.ok) {
+        setIsDirty(false);
+        setOverflowConfirm(null);
+        const warns = Array.isArray(payload?.warnings) ? (payload!.warnings as string[]) : [];
+        setActionWarnings(warns);
+        setActionNotice(
+          (typeof payload?.saved_notice === "string" && payload.saved_notice) ||
+            (kind === "draft" ? "Taslak kaydedildi ✓" : "Onaylandı; render kuyruğuna alındı ✓")
+        );
+        return;
+      }
+      const msg = formatApiDetail(payload, `İşlem başarısız (HTTP ${res.status}).`);
+      if (res.status === 409 && Array.isArray(payload?.out_of_safe_zone_blocks)) {
+        setOverflowConfirm(payload!.out_of_safe_zone_blocks as EditableBlockId[]);
+      } else if (res.status === 502) {
+        setDownloadFailure(msg);
+      } else {
+        setActionError(
+          res.status === 409
+            ? `Benzersizlik/durum çakışması: ${msg}`
+            : res.status === 422
+              ? `Doğrulama hatası: ${msg}`
+              : msg
+        );
+      }
+    } catch {
+      setActionError("Ağ veya sunucu hatası oluştu.");
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleResetDefaults = () => {
+    // Only layout overrides + crop (50, 20, 1.0); text and photo untouched.
+    handleLocalResetOverrides();
+  };
+
   const handleLocalResetOverrides = () => {
     setLayoutOverrides(createDefaultOverrides());
     setLayoutErrorNotice(null);
@@ -974,6 +1097,70 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                 Düzen Ayarlarını Sıfırla
               </button>
             )}
+          </div>
+        )}
+        {actionNotice && <div className="alert alert-success">{actionNotice}</div>}
+        {actionError && (
+          <div className="alert alert-error">
+            <strong>Hata:</strong> {actionError}
+          </div>
+        )}
+        {actionWarnings.map((w, i) => (
+          <div key={`aw-${i}`} className="alert alert-warning">
+            {w}
+          </div>
+        ))}
+        {downloadFailure && (
+          <div className="alert alert-error editor-banner-row">
+            <span>{downloadFailure}</span>
+            <button
+              type="button"
+              className="editor-btn editor-btn-outline"
+              disabled={Boolean(actionBusy)}
+              onClick={() => void submitAction("approve", false)}
+            >
+              Tekrar Dene
+            </button>
+            <button
+              type="button"
+              className="editor-btn editor-btn-outline"
+              onClick={() => {
+                setDownloadFailure(null);
+                setSelectedCandidate(null);
+                setSearchQuery("");
+                void runSearch({
+                  conceptCode: context.concept.code,
+                  query: "",
+                  provider: providerFilter,
+                  forceRefresh: false,
+                });
+              }}
+            >
+              Yerel Havuzdan Seç
+            </button>
+          </div>
+        )}
+        {overflowConfirm && (
+          <div className="alert alert-warning editor-banner-row" role="alertdialog">
+            <span>
+              <strong>Güvenli alan dışında bloklar var; açık onay gerekiyor:</strong>{" "}
+              {overflowConfirm.map((b) => BLOCK_LABELS[b] || b).join(", ")}
+            </span>
+            <button
+              type="button"
+              className="editor-btn editor-btn-primary"
+              disabled={Boolean(actionBusy)}
+              onClick={() => void submitAction("approve", true)}
+            >
+              Yine de Onayla
+            </button>
+            <button
+              type="button"
+              className="editor-btn editor-btn-outline"
+              onClick={() => setOverflowConfirm(null)}
+            >
+              Vazgeç
+            </button>
           </div>
         )}
         {context.job.ignored_blocks.length > 0 && (
@@ -1467,21 +1654,87 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             )}
           </div>
 
-          {/* 4. Read-Only Job Text & Brand Summary (Text editing is Phase 5) */}
+          {/* 4. Text editing + actions */}
           <div className="editor-panel">
-            <h2 className="editor-panel-title">İş Metni ve Marka Özeti (Salt Okunur)</h2>
+            <h2 className="editor-panel-title">Metin Alanları</h2>
+            {context.concept.text_field_specs.map((spec) => {
+              const value = textValues[spec.name] ?? "";
+              const over = value.length > spec.max_chars;
+              const common = {
+                value,
+                disabled: readOnly,
+                placeholder: spec.placeholder,
+                "aria-invalid": Boolean(textErrors[spec.name]),
+                onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+                  const next = e.target.value;
+                  setTextValues((prev) => ({ ...prev, [spec.name]: next }));
+                  setIsDirty(true);
+                },
+              };
+              return (
+                <label key={spec.name} className="editor-range-field">
+                  <span>
+                    {spec.label}
+                    {spec.required ? " *" : ""}{" "}
+                    <span style={{ color: over ? "#c0392b" : undefined }}>
+                      ({value.length}/{spec.max_chars})
+                    </span>
+                  </span>
+                  {spec.type === "textarea" ? (
+                    <textarea rows={spec.max_lines ?? 3} {...common} />
+                  ) : (
+                    <input type="text" {...common} />
+                  )}
+                  {textErrors[spec.name] && (
+                    <small style={{ color: "#c0392b" }}>{textErrors[spec.name]}</small>
+                  )}
+                </label>
+              );
+            })}
+            <label className="editor-range-field">
+              <span>Açıklama (caption) ({captionValue.length})</span>
+              <textarea
+                rows={3}
+                value={captionValue}
+                disabled={readOnly}
+                onChange={(e) => {
+                  setCaptionValue(e.target.value);
+                  setIsDirty(true);
+                }}
+              />
+            </label>
             <dl className="editor-summary-list">
-              {context.concept.text_field_specs.map((spec) => (
-                <div key={spec.name} className="editor-summary-item">
-                  <dt>{spec.label}</dt>
-                  <dd>{context.job.text_fields[spec.name] || "—"}</dd>
-                </div>
-              ))}
               <div className="editor-summary-item">
-                <dt>Şube</dt>
+                <dt>Şube / Marka (salt okunur)</dt>
                 <dd>{context.render_props.brand_props.display_name}</dd>
               </div>
             </dl>
+            <div className="editor-banner-row">
+              <button
+                type="button"
+                className="editor-btn editor-btn-outline"
+                disabled={readOnly}
+                onClick={handleResetDefaults}
+              >
+                Varsayılana Sıfırla
+              </button>
+              <button
+                type="button"
+                className="editor-btn editor-btn-outline"
+                disabled={readOnly || hasTextErrors || Boolean(actionBusy)}
+                onClick={() => void submitAction("draft")}
+              >
+                {actionBusy === "draft" ? "Kaydediliyor…" : "Taslağı Kaydet"}
+              </button>
+              <button
+                type="button"
+                className="editor-btn editor-btn-primary"
+                disabled={readOnly || hasTextErrors || Boolean(actionBusy)}
+                onClick={() => void submitAction("approve")}
+              >
+                {actionBusy === "approve" ? "Onaylanıyor…" : "Onayla ve Render Al"}
+              </button>
+            </div>
           </div>
         </aside>
       </div>

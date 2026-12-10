@@ -501,6 +501,7 @@ class RemotionRenderer(RendererBackend):
                     composition_id,
                     str(tmp_output),
                     "--image-format=jpeg",
+                    "--jpeg-quality=95",
                     f"--props={tmp_props_path}",
                 ]
             else:

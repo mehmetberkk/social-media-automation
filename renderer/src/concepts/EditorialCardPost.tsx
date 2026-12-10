@@ -238,7 +238,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
           alignItems: "center",
           justifyContent: "space-between",
           paddingTop: 68,
-          paddingBottom: 58,
+          paddingBottom: 66,
           paddingLeft: 72,
           paddingRight: 72,
           gap: 14,

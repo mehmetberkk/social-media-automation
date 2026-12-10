@@ -34,7 +34,7 @@ from app.services.background_pool import (
 
 logger = logging.getLogger(__name__)
 
-MAX_STOCK_CANDIDATES = 15
+MAX_STOCK_CANDIDATES = 50
 DEFAULT_SEARCH_TIMEOUT_SEC = 10.0
 DEFAULT_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 CACHE_TTL_HOURS = 24
