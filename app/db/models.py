@@ -289,12 +289,24 @@ class BlockTransformOverride(BaseModel):
         return _reject_bool(value)
 
 
+ThemeVariant = Literal["navy", "yellow", "light"]
+OverlayMode = Literal["themed", "clean"]
+LogoToneOverride = Literal["auto", "light", "dark"]
+FontPreset = Literal["modern", "poster", "editorial"]
+
+
 class LayoutOverrides(BaseModel):
     """Sürüm numaralı (v1) etkileşimli düzen ince ayar şeması."""
 
     model_config = ConfigDict(extra="forbid")
 
     version: Literal[1] = 1
+    themeVariant: ThemeVariant = "navy"
+    overlayMode: OverlayMode = "themed"
+    showTextOverlay: bool = True
+    showContactStrip: bool = True
+    logoTone: LogoToneOverride = "auto"
+    fontPreset: FontPreset = "modern"
     photoCrop: PhotoCropOverride | None = None
     blocks: dict[EditableBlockId, BlockTransformOverride] = Field(default_factory=dict)
 
@@ -305,8 +317,17 @@ class LayoutOverrides(BaseModel):
 
     @property
     def is_empty(self) -> bool:
-        """Hiçbir kadraj veya blok ayarı tanımlı değilse True döndürür."""
-        return self.photoCrop is None and not self.blocks
+        """Hiçbir kadraj, blok, tema veya giydirme ayarı tanımlı değilse True döndürür."""
+        return (
+            self.photoCrop is None
+            and not self.blocks
+            and self.themeVariant == "navy"
+            and self.overlayMode == "themed"
+            and self.showTextOverlay is True
+            and self.showContactStrip is True
+            and self.logoTone == "auto"
+            and self.fontPreset == "modern"
+        )
 
 
 def parse_layout_overrides(

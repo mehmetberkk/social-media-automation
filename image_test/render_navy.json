@@ -1,0 +1,26 @@
+{
+    "text_fields": {
+        "caption_hook": "Doğru sistem seni hedefe taşır.",
+        "headline": "PUSULAN ELİNDE, HEDEFİN NET!",
+        "subheadline": "Planlı çalışma, tam odaklanma ve birebir rehberlikle sınav yolculuğunda fark yarat."
+    },
+    "selected_photo": {
+        "provider": "local_pool",
+        "photo_id": "pusula.jpeg"
+    },
+    "layout_overrides": {
+        "version": 1,
+        "themeVariant": "navy",
+        "overlayMode": "clean",
+        "showTextOverlay": true,
+        "showContactStrip": true,
+        "logoTone": "light",
+        "photoCrop": {
+            "focalX": 50,
+            "focalY": 20,
+            "zoom": 1.0
+        },
+        "blocks": {}
+    },
+    "confirm_safe_zone_overflow": true
+}

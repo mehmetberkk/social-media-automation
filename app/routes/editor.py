@@ -292,21 +292,30 @@ def save_editor_draft(
 
 @router.post("/api/jobs/{job_id}/editor-reset")
 def reset_editor_layout(job_id: int, request: Request) -> JSONResponse:
-    """Yalnızca düzen ayarlarını sıfırlar; metin ve seçili fotoğraf korunur."""
+    """Yalnızca düzen ayarlarını sıfırlar; metin, seçili fotoğraf ve tema korunur."""
     ctx = get_ctx(request)
     with open_db(ctx) as conn:
         job, _batch = _load_job_bundle(conn, job_id)
         _ensure_writable(job)
+        preserved: dict[str, Any] = {}
+        if job.layout_overrides_json:
+            try:
+                existing = json.loads(job.layout_overrides_json)
+                if isinstance(existing, dict) and existing.get("themeVariant"):
+                    preserved["themeVariant"] = existing["themeVariant"]
+            except json.JSONDecodeError:
+                pass
+        reset_json = json.dumps(preserved)
         with conn:
             conn.execute(
-                "UPDATE content_jobs SET layout_overrides_json = '{}', updated_at = ? WHERE id = ?",
-                (datetime.now(timezone.utc).isoformat(), job_id),
+                "UPDATE content_jobs SET layout_overrides_json = ?, updated_at = ? WHERE id = ?",
+                (reset_json, datetime.now(timezone.utc).isoformat(), job_id),
             )
     return JSONResponse(
         content={
             "ok": True,
             "job_id": job_id,
-            "layout_overrides": {},
+            "layout_overrides": preserved,
             "default_photo_crop": {"focalX": 50.0, "focalY": 20.0, "zoom": 1.0},
             "notice": "Konum ve kadraj ayarları varsayılana sıfırlandı.",
         }
@@ -859,7 +868,7 @@ def search_stock_photos(
     concept: str = Query(..., min_length=1),
     job_id: int = Query(..., ge=1),
     query: str = Query(default=""),
-    provider: Literal["all", "unsplash", "pixabay"] = Query(default="all"),
+    provider: Literal["all", "unsplash", "pixabay", "local_pool"] = Query(default="all"),
     force_refresh: bool = Query(default=False),
 ) -> JSONResponse:
     """Çoklu sağlayıcılı stok fotoğraf araması veya yerel havuz fallback sonuçlarını döndürür."""

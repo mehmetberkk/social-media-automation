@@ -41,8 +41,19 @@ export interface BlockTransformOverride {
   scale: number; // default 1.0 (0.80..1.20)
 }
 
+export type ThemeVariant = "navy" | "yellow" | "light";
+export type OverlayMode = "themed" | "clean";
+export type LogoToneOverride = "auto" | "light" | "dark";
+export type FontPreset = "modern" | "poster" | "editorial";
+
 export interface LayoutOverrides {
   version: 1;
+  themeVariant?: ThemeVariant;
+  overlayMode?: OverlayMode;
+  showTextOverlay?: boolean;
+  showContactStrip?: boolean;
+  logoTone?: LogoToneOverride;
+  fontPreset?: FontPreset;
   photoCrop?: Partial<PhotoCropOverride>;
   blocks?: Partial<Record<EditableBlockId, Partial<BlockTransformOverride>>>;
 }
@@ -118,6 +129,26 @@ export function computePhotoCropStyle(
     style.transform = `scale(${zoom})`;
   }
   return style;
+}
+
+export function resolveThemeVariant(
+  overrides?: LayoutOverrides | null,
+): ThemeVariant {
+  const variant = overrides?.themeVariant;
+  if (variant === "navy" || variant === "yellow" || variant === "light") {
+    return variant;
+  }
+  return "navy";
+}
+
+export function resolveFontPreset(
+  overrides?: LayoutOverrides | null,
+): FontPreset {
+  const preset = overrides?.fontPreset;
+  if (preset === "modern" || preset === "poster" || preset === "editorial") {
+    return preset;
+  }
+  return "modern";
 }
 
 export function computeBlockStyle(

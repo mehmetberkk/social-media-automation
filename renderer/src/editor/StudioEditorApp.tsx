@@ -143,6 +143,12 @@ const REFERENCE_WIDTH = 1080;
 const REFERENCE_HEIGHT = 1350;
 const DEFAULT_SAFE_ZONE = { top: 60, bottom: 60, left: 60, right: 60 };
 
+const FONT_PRESET_OPTIONS = [
+  { value: "modern", label: "Modern" },
+  { value: "poster", label: "Afiş (Oswald)" },
+  { value: "editorial", label: "El Yazısı (Caveat)" },
+] as const;
+
 const BLOCK_LABELS: Record<EditableBlockId, string> = {
   headline: "Ana Başlık",
   subheadline: "Alt Başlık / Metin",
@@ -252,7 +258,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   const [isDirty, setIsDirty] = useState<boolean>(false);
 
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [providerFilter, setProviderFilter] = useState<"all" | "unsplash" | "pixabay">("all");
+  const [providerFilter, setProviderFilter] = useState<"all" | "unsplash" | "pixabay" | "local_pool">("all");
   const [searchLoading, setSearchLoading] = useState<boolean>(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searchResponse, setSearchResponse] = useState<StockSearchResponse | null>(null);
@@ -335,7 +341,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     async (opts: {
       conceptCode: string;
       query: string;
-      provider: "all" | "unsplash" | "pixabay";
+      provider: "all" | "unsplash" | "pixabay" | "local_pool";
       forceRefresh?: boolean;
     }) => {
       setSearchLoading(true);
@@ -552,11 +558,17 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
         const right = left + width;
         const bottom = top + height;
 
+        const isFullCanvasMediaBlock =
+          rawId === "media_block" &&
+          (context.concept.composition_id === "BrandOverlayPost" ||
+            context.concept.composition_id === "ExamSchedulePost");
+
         const outOfSafeZone =
-          left < safeZone.left - 0.5 ||
-          top < safeZone.top - 0.5 ||
-          right > REFERENCE_WIDTH - safeZone.right + 0.5 ||
-          bottom > REFERENCE_HEIGHT - safeZone.bottom + 0.5;
+          !isFullCanvasMediaBlock &&
+          (left < safeZone.left - 0.5 ||
+            top < safeZone.top - 0.5 ||
+            right > REFERENCE_WIDTH - safeZone.right + 0.5 ||
+            bottom > REFERENCE_HEIGHT - safeZone.bottom + 0.5);
 
         nextBounds.push({
           blockId: rawId,
@@ -1004,7 +1016,10 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   };
 
   const handleLocalResetOverrides = () => {
-    setLayoutOverrides(createDefaultOverrides());
+    setLayoutOverrides((prev) => ({
+      ...createDefaultOverrides(),
+      ...(prev.themeVariant ? { themeVariant: prev.themeVariant } : {}),
+    }));
     setLayoutErrorNotice(null);
     setSelectedBlock(null);
     setIsDirty(true);
@@ -1325,7 +1340,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
               <select
                 value={providerFilter}
                 onChange={(e) => {
-                  const next = e.target.value as "all" | "unsplash" | "pixabay";
+                  const next = e.target.value as "all" | "unsplash" | "pixabay" | "local_pool";
                   setProviderFilter(next);
                   void runSearch({
                     conceptCode: context.concept.code,
@@ -1339,6 +1354,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                 <option value="all">Tümü</option>
                 <option value="unsplash">Unsplash</option>
                 <option value="pixabay">Pixabay</option>
+                <option value="local_pool">Yerel Havuz</option>
               </select>
               <button type="submit" className="editor-btn editor-btn-primary" disabled={searchLoading}>
                 {searchLoading ? "Aranıyor…" : "Ara"}
@@ -1535,6 +1551,203 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
           </div>
 
           {/* 2. Photo Crop Controls */}
+          <div className="editor-panel">
+            <div className="editor-panel-header">
+              <h2 className="editor-panel-title">Tema Seçimi</h2>
+            </div>
+            <div className="editor-theme-selector" role="group" aria-label="Tema Seçimi">
+              {(
+                [
+                  { value: "navy", label: "Lacivert" },
+                  { value: "yellow", label: "Sarı" },
+                  { value: "light", label: "Açık" },
+                ] as const
+              ).map((option) => {
+                const active = (layoutOverrides.themeVariant ?? "navy") === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
+                    disabled={readOnly}
+                    aria-pressed={active}
+                    onClick={() => {
+                      setLayoutOverrides((prev) => ({
+                        ...prev,
+                        themeVariant: option.value,
+                      }));
+                      setIsDirty(true);
+                    }}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {context.concept.composition_id === "ExamSchedulePost" ? (
+            <div className="editor-panel">
+              <div className="editor-panel-header">
+                <h2 className="editor-panel-title">Font Stili</h2>
+              </div>
+              <div className="editor-theme-selector" role="group" aria-label="Font Stili">
+                {FONT_PRESET_OPTIONS.map((option) => {
+                  const active = (layoutOverrides.fontPreset ?? "modern") === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
+                      disabled={readOnly}
+                      aria-pressed={active}
+                      onClick={() => {
+                        setLayoutOverrides((prev) => ({
+                          ...prev,
+                          fontPreset: option.value,
+                        }));
+                        setIsDirty(true);
+                      }}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          {context.concept.composition_id === "BrandOverlayPost" ? (
+            <div className="editor-panel">
+              <div className="editor-panel-header">
+                <h2 className="editor-panel-title">Giydirme Ayarları</h2>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="editor-theme-selector" role="group" aria-label="Giydirme Modu">
+                  {(
+                    [
+                      { value: "themed", label: "Temalı" },
+                      { value: "clean", label: "Saf Giydirme (Perdesiz)" },
+                    ] as const
+                  ).map((option) => {
+                    const active = (layoutOverrides.overlayMode ?? "themed") === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
+                        disabled={readOnly}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setLayoutOverrides((prev) => ({
+                            ...prev,
+                            overlayMode: option.value,
+                          }));
+                          setIsDirty(true);
+                        }}
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={layoutOverrides.showTextOverlay !== false}
+                    disabled={readOnly}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setLayoutOverrides((prev) => ({
+                        ...prev,
+                        showTextOverlay: checked,
+                      }));
+                      setIsDirty(true);
+                    }}
+                  />
+                  Başlık Katmanını Göster
+                </label>
+
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={layoutOverrides.showContactStrip !== false}
+                    disabled={readOnly}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setLayoutOverrides((prev) => ({
+                        ...prev,
+                        showContactStrip: checked,
+                      }));
+                      setIsDirty(true);
+                    }}
+                  />
+                  İletişim Şeridini Göster
+                </label>
+
+                <div className="editor-theme-selector" role="group" aria-label="Logo Metin Rengi">
+                  {(
+                    [
+                      { value: "auto", label: "Otomatik" },
+                      { value: "light", label: "Beyaz" },
+                      { value: "dark", label: "Koyu" },
+                    ] as const
+                  ).map((option) => {
+                    const active = (layoutOverrides.logoTone ?? "auto") === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
+                        disabled={readOnly}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setLayoutOverrides((prev) => ({
+                            ...prev,
+                            logoTone: option.value,
+                          }));
+                          setIsDirty(true);
+                        }}
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "#475569" }}>
+                    Font Stili
+                  </span>
+                  <div className="editor-theme-selector" role="group" aria-label="Font Stili">
+                    {FONT_PRESET_OPTIONS.map((option) => {
+                      const active = (layoutOverrides.fontPreset ?? "modern") === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
+                          disabled={readOnly}
+                          aria-pressed={active}
+                          onClick={() => {
+                            setLayoutOverrides((prev) => ({
+                              ...prev,
+                              fontPreset: option.value,
+                            }));
+                            setIsDirty(true);
+                          }}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
           <div className="editor-panel">
             <div className="editor-panel-header">
               <h2 className="editor-panel-title">Fotoğraf Kadrajı</h2>

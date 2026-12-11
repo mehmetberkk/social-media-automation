@@ -8,11 +8,16 @@ import "@fontsource/inter/latin-800.css";
 import "@fontsource/inter/latin-ext-800.css";
 import "@fontsource/inter/latin-900.css";
 import "@fontsource/inter/latin-ext-900.css";
+import "./fonts/fonts.css";
 
 export const PRIMARY_FONT_FAMILY = "Inter";
 
 export const LOCAL_FONT_STACK =
   '"Inter", "Segoe UI", "DejaVu Sans", system-ui, -apple-system, sans-serif';
+
+export const OSWALD_FONT_STACK = `"Oswald", ${LOCAL_FONT_STACK}`;
+
+export const CAVEAT_FONT_STACK = `"Caveat", "Segoe Script", cursive, ${LOCAL_FONT_STACK}`;
 
 export const FONT_WEIGHTS = {
   regular: 400,

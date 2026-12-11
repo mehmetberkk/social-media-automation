@@ -19,8 +19,20 @@ export interface BranchLogoLockupProps {
   style?: React.CSSProperties;
 }
 
-const LIGHT_NAVY = "#001258";
-const LIGHT_RED = "#E30613";
+const DARK_BG_LOGO_FILTER =
+  "brightness(1.05) contrast(1.1) saturate(1.2) " +
+  "drop-shadow(1.2px 0 0 #FFFFFF) " +
+  "drop-shadow(-1.2px 0 0 #FFFFFF) " +
+  "drop-shadow(0 1.2px 0 #FFFFFF) " +
+  "drop-shadow(0 -1.2px 0 #FFFFFF) " +
+  "drop-shadow(0.85px 0.85px 0 #FFFFFF) " +
+  "drop-shadow(-0.85px 0.85px 0 #FFFFFF) " +
+  "drop-shadow(0.85px -0.85px 0 #FFFFFF) " +
+  "drop-shadow(-0.85px -0.85px 0 #FFFFFF)";
+const LIGHT_BG_LOGO_FILTER = "contrast(1.06) saturate(1.15)";
+
+const DARK_NAVY = "#071A52";
+const DARK_RED = "#E30613";
 
 function getBranchNameFontSize(len: number, compact: boolean): number {
   if (len > 50) return compact ? 16 : 18.5;
@@ -70,18 +82,18 @@ function tokenizeBranchName(rawName: string): BranchNameToken[] {
 
 export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
   branch,
-  tone = "dark",
+  tone = "light",
   corporateTitle,
-  logoMaxHeight = 108,
+  logoMaxHeight = 100,
   compact = false,
   textCase = "lower",
   style,
 }) => {
-  const isLight = tone === "light";
+  const isDarkText = tone === "dark";
 
-  const chosenLogoPath = isLight
+  const chosenLogoPath = isDarkText
     ? branch.logo_path || branch.logo_dark_path || branch.effective_logo_path
-    : branch.logo_dark_path || branch.logo_path || branch.effective_logo_path;
+    : branch.logo_path || branch.effective_logo_path;
   const logoSrc = useResolvedAssetSrc(chosenLogoPath);
 
   const rawBranchName = (branch.name || branch.display_name || "").trim();
@@ -98,13 +110,13 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
     : "";
 
   const resolvedLogoHeight = compact
-    ? Math.min(logoMaxHeight, 84)
+    ? Math.min(logoMaxHeight, 92)
     : logoMaxHeight;
 
-  const textColor = isLight ? LIGHT_NAVY : "#FFFFFF";
-  const eyebrowColor = isLight ? LIGHT_NAVY : "rgba(255, 255, 255, 0.96)";
-  const vipColor = isLight ? LIGHT_RED : "#FFFFFF";
-  const textShadow = isLight ? "none" : "0 2px 8px rgba(0, 5, 32, 0.45)";
+  const textColor = isDarkText ? DARK_NAVY : "#FFFFFF";
+  const eyebrowColor = isDarkText ? DARK_NAVY : "rgba(255, 255, 255, 0.96)";
+  const vipColor = isDarkText ? DARK_RED : "#FFFFFF";
+  const textShadow = isDarkText ? "none" : "0 2px 8px rgba(0, 5, 32, 0.45)";
 
   const nameFontSize = getBranchNameFontSize(rawBranchName.length, compact);
   const subtitleFontSize = compact
@@ -129,20 +141,29 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
       }}
     >
       {logoSrc ? (
-        <Img
-          src={logoSrc}
+        <div
           style={{
-            height: resolvedLogoHeight,
-            maxHeight: resolvedLogoHeight,
-            width: "auto",
-            maxWidth: compact ? 240 : 320,
-            objectFit: "contain",
-            display: "block",
-            filter: isLight
-              ? "drop-shadow(0 3px 10px rgba(15, 23, 42, 0.14))"
-              : "drop-shadow(0 6px 16px rgba(0, 6, 36, 0.42))",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            overflow: "visible",
+            padding: 4,
           }}
-        />
+        >
+          <Img
+            src={logoSrc}
+            style={{
+              height: resolvedLogoHeight,
+              maxHeight: resolvedLogoHeight,
+              width: "auto",
+              maxWidth: compact ? 240 : 320,
+              objectFit: "contain",
+              display: "block",
+              opacity: 1,
+              filter: isDarkText ? LIGHT_BG_LOGO_FILTER : DARK_BG_LOGO_FILTER,
+            }}
+          />
+        </div>
       ) : null}
 
       <div
@@ -166,6 +187,7 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
               textAlign: "center",
               textShadow,
               maxWidth: 680,
+              paddingInline: 8,
               overflowWrap: "anywhere",
               wordBreak: "break-word",
               display: "-webkit-box",

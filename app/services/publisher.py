@@ -215,7 +215,14 @@ class LocalPanelPublisher(PublisherAdapter):
         if raw_overrides:
             try:
                 decoded = json.loads(raw_overrides)
-                if isinstance(decoded, dict) and (decoded.get("blocks") or decoded.get("photoCrop")):
+                if isinstance(decoded, dict) and (
+                    decoded.get("blocks")
+                    or decoded.get("photoCrop")
+                    or (
+                        decoded.get("themeVariant")
+                        and decoded.get("themeVariant") != "navy"
+                    )
+                ):
                     layout_overrides = decoded
             except json.JSONDecodeError:
                 layout_overrides = {}

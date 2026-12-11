@@ -42,7 +42,7 @@ MAX_REDIRECT_HOPS = 3
 
 ProviderName = Literal["unsplash", "pixabay"]
 CandidateProviderName = Literal["unsplash", "pixabay", "local_pool"]
-ProviderFilter = Literal["all", "unsplash", "pixabay"]
+ProviderFilter = Literal["all", "unsplash", "pixabay", "local_pool"]
 Orientation = Literal["landscape", "portrait"]
 CandidateOrientation = Literal["landscape", "portrait", "square", "unknown"]
 
@@ -1497,6 +1497,18 @@ class StockPhotoService:
         available = self.available_providers()
         cleaned_query = str(query or "").strip()
         normalized_query = normalize_search_query(cleaned_query)
+
+        if provider_filter == "local_pool":
+            return self._build_local_fallback_response(
+                concept_code=concept_code,
+                query=cleaned_query,
+                orientation=orientation,
+                provider_filter="local_pool",
+                available=available,
+                job_id=job_id,
+                status_message="Yerel havuz görselleri listeleniyor.",
+                warnings=retry_warnings,
+            )
 
         if provider_filter == "all":
             target_providers = list(available)

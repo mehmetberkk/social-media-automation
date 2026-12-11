@@ -2,16 +2,19 @@ import React, { useId } from "react";
 import { AbsoluteFill, Img } from "remotion";
 import { BranchLogoLockup } from "../shared/BranchLogoLockup";
 import { SafeZone } from "../shared/SafeZone";
-import { resolveFontFamily } from "../shared/fonts";
+import {
+  CAVEAT_FONT_STACK,
+  OSWALD_FONT_STACK,
+  resolveFontFamily,
+} from "../shared/fonts";
 import {
   computeBlockStyle,
   computePhotoCropStyle,
+  resolveThemeVariant,
 } from "../shared/layoutOverrides";
+import { getThemePalette } from "../shared/themePalette";
 import { useResolvedAssetSrc } from "../shared/resolveAssetSrc";
-import {
-  ConceptRenderProps,
-  getStringParam,
-} from "../types";
+import { ConceptRenderProps, getStringParam } from "../types";
 
 interface ScheduleRow {
   label: string;
@@ -23,26 +26,9 @@ interface ScheduleSection {
   rows: ScheduleRow[];
 }
 
-interface DensityMetrics {
-  badgeHeight: number;
-  badgeFontSize: number;
-  cardPadding: string;
-  rowMinHeight: number;
-  rowGap: number;
-  sectionGap: number;
-  labelFontSize: number;
-  dateFontSize: number;
-  logoMaxHeight: number;
-}
-
-const ROYAL_RED = "#E30613";
-const BADGE_RED = "#D50012";
-const NAVY_TEXT = "#001258";
-const ACCENT_YELLOW = "#FFE600";
-const RED_RIBBON_GRADIENT =
-  "linear-gradient(180deg, #F00A1B 0%, #DC0414 52%, #C50010 100%)";
-const YELLOW_BADGE_GRADIENT =
-  "linear-gradient(180deg, #FFE600 0%, #FFD600 58%, #FFC700 100%)";
+const TICKET_RED = "#D91E2A";
+const TICKET_YELLOW = "#FFD400";
+const NAVY_DARK = "#071A52";
 
 const DEFAULT_FALLBACK_SECTIONS: ScheduleSection[] = [
   {
@@ -491,7 +477,6 @@ function resolveScheduleSections(
     return numbered;
   }
 
-  // Fallback for non-empty raw string/value that didn't match structured shapes
   for (const candidate of candidates) {
     if (typeof candidate === "string" && candidate.trim()) {
       return [
@@ -506,68 +491,26 @@ function resolveScheduleSections(
   return DEFAULT_FALLBACK_SECTIONS;
 }
 
-function getDensityMetrics(
-  sectionCount: number,
-  totalRows: number
-): DensityMetrics {
-  if (sectionCount <= 2 && totalRows <= 5) {
-    return {
-      badgeHeight: 64,
-      badgeFontSize: 39,
-      cardPadding: "50px 28px 26px",
-      rowMinHeight: 70,
-      rowGap: 22,
-      sectionGap: 30,
-      labelFontSize: 26,
-      dateFontSize: 27,
-      logoMaxHeight: 112,
-    };
-  }
-  if (sectionCount <= 3 && totalRows <= 6) {
-    return {
-      badgeHeight: 54,
-      badgeFontSize: 34,
-      cardPadding: "40px 26px 18px",
-      rowMinHeight: 54,
-      rowGap: 14,
-      sectionGap: 16,
-      labelFontSize: 23,
-      dateFontSize: 24,
-      logoMaxHeight: 96,
-    };
-  }
-  if (sectionCount <= 4 && totalRows <= 9) {
-    return {
-      badgeHeight: 46,
-      badgeFontSize: 29,
-      cardPadding: "34px 22px 16px",
-      rowMinHeight: 46,
-      rowGap: 11,
-      sectionGap: 12,
-      labelFontSize: 20,
-      dateFontSize: 21,
-      logoMaxHeight: 84,
-    };
-  }
-  return {
-    badgeHeight: 42,
-    badgeFontSize: 24,
-    cardPadding: "30px 18px 14px",
-    rowMinHeight: 40,
-    rowGap: 9,
-    sectionGap: 10,
-    labelFontSize: 18,
-    dateFontSize: 18.5,
-    logoMaxHeight: 74,
-  };
+function getTicketHeadlineFontSize(len: number, compactMode: boolean): number {
+  const delta = compactMode ? 8 : 0;
+  if (len <= 14) return 82 - delta;
+  if (len <= 22) return 70 - delta;
+  if (len <= 30) return 58 - delta;
+  if (len <= 40) return 48 - delta;
+  return 40 - Math.min(6, delta);
 }
 
-function getHeadlineFontSize(len: number): number {
-  if (len <= 24) return 46;
-  if (len <= 29) return 42.5;
-  if (len <= 35) return 38;
-  if (len <= 42) return 33;
-  return 28;
+function getHeroDateFontSize(len: number): number {
+  if (len <= 16) return 54;
+  if (len <= 24) return 44;
+  if (len <= 34) return 36;
+  return 30;
+}
+
+function getDetailTextFontSize(len: number): number {
+  if (len <= 34) return 30;
+  if (len <= 52) return 26;
+  return 22;
 }
 
 function splitHeadlineTokens(
@@ -583,17 +526,14 @@ function splitHeadlineTokens(
 
   if (numIdx !== -1) {
     highlightIndices.add(numIdx);
-    if (numIdx + 1 < tokens.length - 1) {
-      highlightIndices.add(numIdx + 1);
-    }
   } else if (tokens.length >= 2) {
     const keywordIdx = tokens.findIndex((t) =>
-      /^(SINAV|DENEME|YKS|MSÜ|LGS|KPSS)$/.test(t)
+      /^(BURSLULUK|DENEME|SINAV|SINAVI|YKS|MSÜ|LGS|KPSS)$/.test(t)
     );
     if (keywordIdx !== -1) {
       highlightIndices.add(keywordIdx);
     } else {
-      highlightIndices.add(Math.floor(tokens.length / 2));
+      highlightIndices.add(0);
     }
   }
 
@@ -603,92 +543,8 @@ function splitHeadlineTokens(
   }));
 }
 
-function renderSectionBadgeTitle(
-  title: string,
-  baseFontSize: number
-): React.ReactNode {
-  const upper = title.trim().toLocaleUpperCase("tr-TR") || "TAKVİM";
-  const tokens = upper.split(/\s+/).filter(Boolean);
-  const yearIdx = tokens.findIndex((t) => /^\d{4}$/.test(t));
-
-  const fontSize =
-    upper.length > 14
-      ? Math.max(
-          20,
-          baseFontSize - Math.min(12, Math.round((upper.length - 14) * 1.15))
-        )
-      : baseFontSize;
-
-  return (
-    <div
-      style={{
-        fontSize,
-        lineHeight: 1.2,
-        padding: "2px 0",
-        letterSpacing: -0.5,
-        whiteSpace: "nowrap",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        maxWidth: "100%",
-        textAlign: "center",
-        textShadow: "0 1px 0 rgba(255, 255, 255, 0.35)",
-      }}
-    >
-      {tokens.map((token, idx) => {
-        const isYear = yearIdx !== -1 && idx === yearIdx;
-        const isFirstOfMulti = yearIdx === -1 && tokens.length >= 2 && idx === 0;
-        const isRed = isYear || isFirstOfMulti;
-        const weight = isYear ? 600 : 900;
-
-        return (
-          <React.Fragment key={`${token}-${idx}`}>
-            {idx > 0 ? " " : ""}
-            <span
-              style={{
-                color: isRed ? BADGE_RED : NAVY_TEXT,
-                fontWeight: weight,
-              }}
-            >
-              {token}
-            </span>
-          </React.Fragment>
-        );
-      })}
-    </div>
-  );
-}
-
-function getRowLabelFontSize(base: number, len: number): number {
-  if (len > 26) return Math.max(15, base - 4.5);
-  if (len > 19) return Math.max(16.5, base - 2.5);
-  return base;
-}
-
-function getRowDateFontSize(base: number, len: number): number {
-  if (len > 36) return Math.max(15, base - 4.5);
-  if (len > 28) return Math.max(16.5, base - 2.5);
-  return base;
-}
-
-function parseSlogan(raw: string): { prefix: string; accentWord: string } {
-  const cleaned = raw
-    .replace(/^[\s"“”'‘’«»]+/, "")
-    .replace(/[\s"“”'‘’«»]+$/, "")
-    .trim();
-  if (!cleaned) {
-    return { prefix: "", accentWord: "" };
-  }
-  const normalized = cleaned.replace(
-    /([A-Za-zÇĞİÖŞÜçğıöşü])'([A-Za-zÇĞİÖŞÜçğıöşü])/g,
-    "$1’$2"
-  );
-  const parts = normalized.split(/\s+/).filter(Boolean);
-  if (parts.length === 1) {
-    return { prefix: "", accentWord: parts[0] };
-  }
-  const accentWord = parts[parts.length - 1];
-  const prefix = parts.slice(0, -1).join(" ");
-  return { prefix, accentWord };
+function isDetailRow(label: string): boolean {
+  return /sınıf|hedef|detay|açıklama|kapsam|katılım|not/i.test(label);
 }
 
 export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
@@ -700,8 +556,8 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
     ? props.brand_props
     : {
         display_name: "",
-        primary_color: "#001266",
-        secondary_color: "#FFE600",
+        primary_color: NAVY_DARK,
+        secondary_color: TICKET_YELLOW,
       };
 
   const topLevelBg = (props as unknown as Record<string, unknown>)
@@ -714,14 +570,60 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
     getStringParam(shared_params, "background_asset_path");
   const bgAssetSrc = useResolvedAssetSrc(rawBgPath || undefined);
   const photoCropStyle = computePhotoCropStyle(props.layout_overrides);
-  const grainFilterId = `exam-grain-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const themeVariant = resolveThemeVariant(props.layout_overrides);
+  const palette = getThemePalette(themeVariant);
+  const isNavyTheme = themeVariant === "navy";
+  const isYellowTheme = themeVariant === "yellow";
 
-  const headline = (text_fields.headline || "SINAV TAKVİMİ").trim();
-  const sections = resolveScheduleSections(props, headline);
+  const fontPreset = props.layout_overrides?.fontPreset ?? "poster";
+  const baseFontFamily = resolveFontFamily(brand_props.font_family);
+  const headlineFontFamily =
+    fontPreset === "editorial"
+      ? CAVEAT_FONT_STACK
+      : fontPreset === "modern"
+        ? baseFontFamily
+        : OSWALD_FONT_STACK;
+
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const grainFilterId = `exam-grain-${uid}`;
+  const halftoneId = `exam-halftone-${uid}`;
+
+  const headline = (text_fields.headline || "BURSLULUK SINAVI").trim();
+  const allSections = resolveScheduleSections(props, headline);
+
+  // Extract optional target-class / detail row if single-section poster mode
+  const isSingleSectionPoster =
+    allSections.length === 1 && allSections[0].rows.length <= 3;
+
+  let ticketSections = allSections;
+  let extractedDetailFromRows = "";
+  if (isSingleSectionPoster) {
+    const detailRow = allSections[0].rows.find((r) => isDetailRow(r.label));
+    if (detailRow) {
+      extractedDetailFromRows = detailRow.date || detailRow.label;
+      const remainingRows = allSections[0].rows.filter((r) => r !== detailRow);
+      if (remainingRows.length > 0) {
+        ticketSections = [{ ...allSections[0], rows: remainingRows }];
+      }
+    }
+  }
+
+  const totalRows = ticketSections.reduce(
+    (sum, sec) => sum + sec.rows.length,
+    0
+  );
+  const isDenseMultiSection = ticketSections.length > 1 || totalRows > 3;
 
   const footerTaglineRaw = (text_fields.footer_tagline || "").trim();
+  const explicitDetail =
+    (text_fields.subheadline || "").trim() ||
+    (text_fields.detail || "").trim() ||
+    (text_fields.description || "").trim() ||
+    getStringParam(shared_params, "detail") ||
+    extractedDetailFromRows ||
+    footerTaglineRaw;
+
   const brandTaglineRaw = (brand_props.brand_tagline || "").trim();
-  const sloganRaw = footerTaglineRaw;
   const corporateTitleOverride =
     getStringParam(shared_params, "corporate_title") ||
     (text_fields.corporate_title || "").trim() ||
@@ -731,23 +633,33 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
       ? brandTaglineRaw
       : undefined);
 
-  const totalRows = sections.reduce((sum, sec) => sum + sec.rows.length, 0);
-  const metrics = getDensityMetrics(sections.length, totalRows);
+  const phoneRaw = (brand_props.phone || "").trim();
+  const appUrlRaw = (brand_props.application_url || "").trim();
+  const hasContactBox = Boolean(phoneRaw || appUrlRaw);
+
   const headlineTokens = splitHeadlineTokens(headline);
-  const headlineFontSize = getHeadlineFontSize(headline.length);
-  const slogan = parseSlogan(sloganRaw);
+  const headlineFontSize = getTicketHeadlineFontSize(
+    headline.length,
+    isDenseMultiSection
+  );
+
+  // Corner decoration stroke/dot color matched to theme
+  const decorColor = isNavyTheme
+    ? "rgba(255, 255, 255, 0.14)"
+    : isYellowTheme
+      ? "rgba(7, 26, 82, 0.14)"
+      : "rgba(7, 26, 82, 0.11)";
+  const accentLineColor = isNavyTheme ? TICKET_YELLOW : TICKET_RED;
 
   return (
     <AbsoluteFill
       style={{
-        backgroundColor: "#001266",
-        backgroundImage:
-          "linear-gradient(155deg, #001266 0%, #002099 44%, #0028B5 72%, #000F52 100%)",
-        fontFamily: resolveFontFamily(brand_props.font_family),
+        backgroundColor: palette.background,
+        fontFamily: baseFontFamily,
         overflow: "hidden",
       }}
     >
-      {/* Optional Full-Canvas Background Photo + Royal Blue Atmospheric Blending */}
+      {/* Optional Full-Canvas Background Photo + Atmospheric Blending */}
       {bgAssetSrc ? (
         <>
           <Img
@@ -758,59 +670,107 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
               width: "100%",
               height: "100%",
               objectFit: "cover",
-              opacity: 0.3,
-              filter: "grayscale(100%) contrast(1.22) brightness(1.06)",
+              opacity: isNavyTheme ? 0.22 : 0.12,
+              filter: "grayscale(100%) contrast(1.2) brightness(1.04)",
               ...photoCropStyle,
             }}
           />
           <AbsoluteFill
             style={{
               pointerEvents: "none",
-              background:
-                "linear-gradient(152deg, rgba(0, 18, 102, 0.72) 0%, rgba(0, 40, 181, 0.44) 54%, rgba(0, 18, 102, 0.76) 100%)",
-              mixBlendMode: "multiply",
-            }}
-          />
-          <AbsoluteFill
-            style={{
-              pointerEvents: "none",
-              background:
-                "linear-gradient(160deg, rgba(0, 18, 102, 0.46) 0%, rgba(0, 40, 181, 0.24) 56%, rgba(0, 15, 84, 0.54) 100%)",
+              background: isNavyTheme
+                ? "linear-gradient(160deg, rgba(7, 26, 82, 0.86) 0%, rgba(7, 26, 82, 0.72) 52%, rgba(4, 15, 52, 0.92) 100%)"
+                : isYellowTheme
+                  ? "linear-gradient(160deg, rgba(255, 212, 0, 0.84) 0%, rgba(255, 212, 0, 0.92) 100%)"
+                  : "linear-gradient(160deg, rgba(246, 248, 252, 0.84) 0%, rgba(246, 248, 252, 0.92) 100%)",
             }}
           />
         </>
       ) : null}
 
-      {/* Right/Center Soft Luminous Glow */}
+      {/* Radial Light Depth */}
       <AbsoluteFill
         style={{
           pointerEvents: "none",
-          background:
-            "radial-gradient(ellipse 62% 48% at 66% 52%, rgba(56, 132, 255, 0.36) 0%, rgba(14, 74, 228, 0.16) 54%, rgba(0, 18, 102, 0) 100%)",
-        }}
-      />
-      <AbsoluteFill
-        style={{
-          pointerEvents: "none",
-          background:
-            "radial-gradient(ellipse 72% 34% at 50% 14%, rgba(42, 110, 250, 0.16) 0%, transparent 70%)",
+          background: isNavyTheme
+            ? "radial-gradient(ellipse 68% 52% at 50% 38%, rgba(36, 98, 232, 0.34) 0%, rgba(7, 26, 82, 0) 74%)"
+            : isYellowTheme
+              ? "radial-gradient(ellipse 72% 52% at 50% 38%, rgba(255, 244, 150, 0.52) 0%, rgba(255, 212, 0, 0) 74%)"
+              : "radial-gradient(ellipse 72% 52% at 50% 38%, rgba(219, 234, 254, 0.55) 0%, rgba(246, 248, 252, 0) 74%)",
         }}
       />
 
-      {/* Soft Dark Navy Edge Vignette */}
-      <AbsoluteFill
+      {isNavyTheme ? (
+        <AbsoluteFill
+          style={{
+            pointerEvents: "none",
+            background:
+              "radial-gradient(ellipse 88% 85% at 50% 48%, rgba(7, 26, 82, 0) 48%, rgba(3, 12, 42, 0.65) 100%)",
+          }}
+        />
+      ) : null}
+
+      {/* Minimal Corner Halftone & Geometric SVG Decorations */}
+      <svg
+        width="1080"
+        height="1350"
+        viewBox="0 0 1080 1350"
         style={{
+          position: "absolute",
+          inset: 0,
           pointerEvents: "none",
-          background:
-            "radial-gradient(ellipse 84% 82% at 50% 48%, rgba(0, 12, 64, 0) 46%, rgba(0, 9, 52, 0.45) 78%, rgba(0, 5, 34, 0.80) 100%)",
         }}
-      />
+        aria-hidden="true"
+      >
+        <defs>
+          <pattern
+            id={halftoneId}
+            width="16"
+            height="16"
+            patternUnits="userSpaceOnUse"
+          >
+            <circle cx="4" cy="4" r="2.2" fill={decorColor} />
+          </pattern>
+        </defs>
+        {/* Top-left halftone corner */}
+        <rect x="0" y="0" width="190" height="190" fill={`url(#${halftoneId})`} />
+        {/* Bottom-right halftone corner */}
+        <rect
+          x="890"
+          y="1160"
+          width="190"
+          height="190"
+          fill={`url(#${halftoneId})`}
+        />
+        {/* Top-right geometric corner bracket */}
+        <path
+          d="M 960 32 L 1048 32 L 1048 120"
+          fill="none"
+          stroke={decorColor}
+          strokeWidth="3"
+        />
+        <line
+          x1="990"
+          y1="52"
+          x2="1032"
+          y2="94"
+          stroke={decorColor}
+          strokeWidth="2.5"
+        />
+        {/* Bottom-left geometric corner bracket */}
+        <path
+          d="M 32 1230 L 32 1318 L 120 1318"
+          fill="none"
+          stroke={decorColor}
+          strokeWidth="3"
+        />
+      </svg>
 
       {/* Ultra-Fine SVG Noise / Grain Overlay */}
       <AbsoluteFill
         style={{
           pointerEvents: "none",
-          opacity: 0.042,
+          opacity: 0.035,
           mixBlendMode: "overlay",
         }}
       >
@@ -839,553 +799,423 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
       <SafeZone
         format="post"
         style={{
-          paddingTop: 62,
-          paddingBottom: 64,
-          paddingLeft: 64,
-          paddingRight: 64,
+          paddingTop: 60,
+          paddingBottom: 60,
+          paddingLeft: 60,
+          paddingRight: 60,
           justifyContent: "space-between",
           alignItems: "center",
-          gap: 10,
-          fontFamily: resolveFontFamily(brand_props.font_family),
+          gap: isDenseMultiSection ? 16 : 22,
+          fontFamily: baseFontFamily,
         }}
       >
-        {/* Top White Headline Banner */}
-        <div
-          data-editor-block="headline"
-          style={{
-            width: "100%",
-            background: "linear-gradient(180deg, #FFFFFF 0%, #F5F8FF 100%)",
-            borderRadius: 6,
-            boxShadow:
-              "0 16px 38px rgba(0, 6, 38, 0.46), 0 4px 12px rgba(0, 6, 38, 0.24)",
-            position: "relative",
-            overflow: "hidden",
-            flexShrink: 0,
-            ...computeBlockStyle(props.layout_overrides, "headline"),
-          }}
-        >
-          <div
-            style={{
-              height: 7,
-              width: "100%",
-              background:
-                "linear-gradient(90deg, #C50010 0%, #F00A1B 50%, #C50010 100%)",
-            }}
-          />
-          <div
-            style={{
-              padding: "13px 26px 14px",
-              textAlign: "center",
-              fontSize: headlineFontSize,
-              fontWeight: 900,
-              letterSpacing: -0.6,
-              lineHeight: 1.1,
-              overflowWrap: "anywhere",
-              wordBreak: "break-word",
-            }}
-          >
-            {headlineTokens.map((token, idx) => (
-              <React.Fragment key={`${token.text}-${idx}`}>
-                {idx > 0 ? " " : ""}
-                <span style={{ color: token.highlight ? ROYAL_RED : NAVY_TEXT }}>
-                  {token.text}
-                </span>
-              </React.Fragment>
-            ))}
-          </div>
-        </div>
-
-        {/* Dynamic Exam Block Cards */}
+        {/* Center Red Perforated Ticket Card */}
         <div
           data-editor-block="media_block"
           style={{
             width: "100%",
             flex: 1,
+            minHeight: 0,
             display: "flex",
             flexDirection: "column",
             justifyContent: "center",
-            gap: metrics.sectionGap,
-            minHeight: 0,
             ...computeBlockStyle(props.layout_overrides, "media_block"),
           }}
         >
-          {sections.map((section, secIdx) => (
+          <div
+            style={{
+              width: "100%",
+              background: `linear-gradient(170deg, #E72633 0%, ${TICKET_RED} 55%, #B6131E 100%)`,
+              borderRadius: 28,
+              boxShadow: isNavyTheme
+                ? "0 26px 56px rgba(0, 5, 28, 0.55), inset 0 1.5px 0 rgba(255, 255, 255, 0.28)"
+                : "0 22px 46px rgba(7, 26, 82, 0.24), inset 0 1.5px 0 rgba(255, 255, 255, 0.3)",
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+              position: "relative",
+            }}
+          >
+            {/* Ticket Upper Half: Main Exam Title */}
             <div
-              key={`${section.title}-${secIdx}`}
+              data-editor-block="headline"
               style={{
-                position: "relative",
-                paddingTop: Math.round(metrics.badgeHeight / 2),
+                padding: isDenseMultiSection
+                  ? "28px 44px 20px"
+                  : "40px 44px 28px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 10,
+                textAlign: "center",
+                ...computeBlockStyle(props.layout_overrides, "headline"),
               }}
             >
-              {/* Overlapping Yellow Trapezoid Header Badge */}
               <div
                 style={{
-                  position: "absolute",
-                  top: 0,
-                  left: "50%",
-                  transform: "translateX(-50%)",
-                  zIndex: 4,
-                  filter:
-                    "drop-shadow(0 10px 20px rgba(0, 7, 42, 0.48)) drop-shadow(0 2px 6px rgba(0, 0, 0, 0.22))",
+                  fontFamily: headlineFontFamily,
+                  fontSize: headlineFontSize,
+                  fontWeight: fontPreset === "editorial" ? 700 : 900,
+                  lineHeight: fontPreset === "editorial" ? 1.08 : 1.04,
+                  letterSpacing: fontPreset === "poster" ? 1.2 : -0.5,
+                  textTransform: "uppercase",
+                  textShadow: "0 4px 14px rgba(0, 0, 0, 0.28)",
+                  overflowWrap: "anywhere",
+                  wordBreak: "break-word",
+                  maxWidth: "100%",
                 }}
               >
+                {headlineTokens.map((token, idx) => (
+                  <React.Fragment key={`${token.text}-${idx}`}>
+                    {idx > 0 ? " " : ""}
+                    <span
+                      style={{
+                        color: token.highlight ? TICKET_YELLOW : "#FFFFFF",
+                      }}
+                    >
+                      {token.text}
+                    </span>
+                  </React.Fragment>
+                ))}
+              </div>
+            </div>
+
+            {/* Perforated Ticket Cut (SVG Semicircles + Dashed Line) */}
+            <div
+              style={{
+                width: "100%",
+                height: 36,
+                position: "relative",
+                flexShrink: 0,
+              }}
+            >
+              <svg
+                width="100%"
+                height="36"
+                viewBox="0 0 960 36"
+                preserveAspectRatio="none"
+                style={{ display: "block" }}
+                aria-hidden="true"
+              >
+                <line
+                  x1="28"
+                  y1="18"
+                  x2="932"
+                  y2="18"
+                  stroke="rgba(255, 255, 255, 0.58)"
+                  strokeWidth="3"
+                  strokeDasharray="12 10"
+                  strokeLinecap="round"
+                />
+                <circle cx="0" cy="18" r="18" fill={palette.background} />
+                <circle cx="960" cy="18" r="18" fill={palette.background} />
+              </svg>
+            </div>
+
+            {/* Ticket Lower Half: Date & Time / Schedule */}
+            <div
+              style={{
+                padding: isDenseMultiSection
+                  ? "18px 36px 26px"
+                  : "22px 44px 38px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: isDenseMultiSection ? 12 : 16,
+              }}
+            >
+              {!isDenseMultiSection && ticketSections.length === 1 ? (
                 <div
                   style={{
-                    background: YELLOW_BADGE_GRADIENT,
-                    height: metrics.badgeHeight,
-                    minWidth: 360,
-                    maxWidth: 680,
-                    padding: "0 52px",
-                    clipPath: "polygon(0 0, 100% 0, 91% 100%, 9% 100%)",
                     display: "flex",
                     flexDirection: "column",
                     alignItems: "center",
-                    justifyContent: "center",
-                    position: "relative",
-                    boxSizing: "border-box",
+                    gap: 10,
+                    width: "100%",
                   }}
                 >
-                  <div
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      height: 4.5,
-                      background:
-                        "linear-gradient(90deg, #C50010 0%, #F00A1B 50%, #C50010 100%)",
-                    }}
-                  />
-                  {renderSectionBadgeTitle(
-                    section.title,
-                    metrics.badgeFontSize
-                  )}
-                </div>
-              </div>
-
-              {/* Elevated Dark Glass Card Frame */}
-              <div
-                style={{
-                  border: "1.6px solid rgba(255, 255, 255, 0.48)",
-                  borderRadius: 20,
-                  backgroundColor: "rgba(0, 16, 82, 0.28)",
-                  backgroundImage:
-                    "linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0) 42%)",
-                  boxShadow:
-                    "0 18px 42px rgba(0, 5, 32, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.16)",
-                  backdropFilter: "blur(3px)",
-                  WebkitBackdropFilter: "blur(3px)",
-                  padding: metrics.cardPadding,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: metrics.rowGap,
-                  boxSizing: "border-box",
-                }}
-              >
-                {section.rows.map((row, rowIdx) => {
-                  const dateUpper = row.date.trim().toLocaleUpperCase("tr-TR");
-                  const labelText = row.label.trim();
-                  const hasBoth = Boolean(labelText && dateUpper);
-                  const singleText = dateUpper || labelText.toLocaleUpperCase("tr-TR");
-
-                  if (!hasBoth) {
+                  {ticketSections[0].rows.map((row, idx) => {
+                    const dateUpper = (row.date || row.label)
+                      .trim()
+                      .toLocaleUpperCase("tr-TR");
+                    const labelText = row.date ? row.label.trim() : "";
+                    const isPrimary = idx === 0;
                     return (
                       <div
-                        key={`${singleText}-${rowIdx}`}
+                        key={`${dateUpper}-${idx}`}
                         style={{
                           display: "flex",
-                          alignItems: "stretch",
-                          paddingLeft: 10,
-                          paddingRight: 10,
+                          flexDirection: "column",
+                          alignItems: "center",
+                          gap: 4,
+                          width: "100%",
+                          textAlign: "center",
                         }}
                       >
-                        <div
-                          style={{
-                            position: "relative",
-                            flex: 1,
-                            minWidth: 0,
-                            transform: "skewX(-12deg)",
-                            minHeight: metrics.rowMinHeight,
-                            display: "flex",
-                          }}
-                        >
+                        {labelText ? (
                           <div
                             style={{
-                              position: "absolute",
-                              top: 6,
-                              left: -3.5,
-                              right: 2,
-                              bottom: -3.5,
-                              borderLeft: "1.2px solid rgba(255, 255, 255, 0.88)",
-                              borderBottom:
-                                "1.2px solid rgba(255, 255, 255, 0.88)",
-                              pointerEvents: "none",
-                            }}
-                          />
-                          <div
-                            style={{
-                              position: "absolute",
-                              top: 10,
-                              left: -7,
-                              right: -4.5,
-                              bottom: -7,
-                              borderLeft: `1.5px solid ${ACCENT_YELLOW}`,
-                              borderBottom: `1.5px solid ${ACCENT_YELLOW}`,
-                              pointerEvents: "none",
-                            }}
-                          >
-                            <div
-                              style={{
-                                position: "absolute",
-                                right: -1.5,
-                                bottom: -1.5,
-                                height: 18,
-                                borderRight: `1.5px solid ${ACCENT_YELLOW}`,
-                              }}
-                            />
-                          </div>
-                          <div
-                            style={{
-                              position: "absolute",
-                              top: -3,
-                              left: -4,
-                              width: 8,
-                              height: 8,
-                              backgroundColor: ACCENT_YELLOW,
-                              zIndex: 3,
-                            }}
-                          />
-                          <div
-                            style={{
-                              position: "absolute",
-                              bottom: 8,
-                              right: -8.5,
-                              width: 8,
-                              height: 8,
-                              backgroundColor: ACCENT_YELLOW,
-                              zIndex: 3,
-                            }}
-                          />
-                          <div
-                            style={{
-                              position: "relative",
-                              zIndex: 2,
-                              flex: 1,
-                              background: RED_RIBBON_GRADIENT,
-                              boxShadow:
-                                "inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 10px 20px rgba(0, 5, 32, 0.36), 0 3px 8px rgba(140, 0, 10, 0.26)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              padding: "8px 24px",
-                              boxSizing: "border-box",
-                              minWidth: 0,
-                            }}
-                          >
-                            <span
-                              style={{
-                                transform: "skewX(12deg)",
-                                color: "#FFFFFF",
-                                fontWeight: 900,
-                                fontSize: getRowDateFontSize(
-                                  metrics.dateFontSize,
-                                  singleText.length
-                                ),
-                                lineHeight: 1.24,
-                                padding: "2px 0",
-                                letterSpacing: 0.15,
-                                textAlign: "center",
-                                textShadow: "0 1px 3px rgba(0, 0, 0, 0.28)",
-                                overflowWrap: "anywhere",
-                                wordBreak: "break-word",
-                                display: "-webkit-box",
-                                WebkitLineClamp: 2,
-                                WebkitBoxOrient: "vertical",
-                                overflow: "hidden",
-                              }}
-                            >
-                              {singleText}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div
-                      key={`${row.label}-${rowIdx}`}
-                      style={{
-                        display: "flex",
-                        alignItems: "stretch",
-                        gap: 18,
-                        paddingLeft: 10,
-                        paddingRight: 10,
-                      }}
-                    >
-                      {/* Left Skewed Label Parallelogram */}
-                      <div
-                        style={{
-                          position: "relative",
-                          width: "34%",
-                          flexShrink: 0,
-                          transform: "skewX(-12deg)",
-                          minHeight: metrics.rowMinHeight,
-                          display: "flex",
-                        }}
-                      >
-                        <div
-                          style={{
-                            position: "absolute",
-                            top: 6,
-                            left: -7,
-                            right: 4,
-                            bottom: -7,
-                            borderLeft: `1.5px solid ${ACCENT_YELLOW}`,
-                            borderBottom: `1.5px solid ${ACCENT_YELLOW}`,
-                            pointerEvents: "none",
-                          }}
-                        />
-                        <div
-                          style={{
-                            position: "absolute",
-                            top: 10,
-                            left: -3.5,
-                            right: -3.5,
-                            bottom: -3.5,
-                            borderLeft: "1.2px solid rgba(255, 255, 255, 0.88)",
-                            borderBottom:
-                              "1.2px solid rgba(255, 255, 255, 0.88)",
-                            pointerEvents: "none",
-                          }}
-                        >
-                          <div
-                            style={{
-                              position: "absolute",
-                              right: -1.2,
-                              bottom: -1.2,
-                              height: 14,
-                              borderRight:
-                                "1.2px solid rgba(255, 255, 255, 0.88)",
-                            }}
-                          />
-                        </div>
-                        <div
-                          style={{
-                            position: "absolute",
-                            top: -3,
-                            left: -4,
-                            width: 8,
-                            height: 8,
-                            backgroundColor: ACCENT_YELLOW,
-                            zIndex: 3,
-                          }}
-                        />
-                        <div
-                          style={{
-                            position: "relative",
-                            zIndex: 2,
-                            flex: 1,
-                            background: RED_RIBBON_GRADIENT,
-                            boxShadow:
-                              "inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 10px 20px rgba(0, 5, 32, 0.36), 0 3px 8px rgba(140, 0, 10, 0.26)",
-                            display: "flex",
-                            alignItems: "center",
-                            padding: "8px 18px 8px 24px",
-                            boxSizing: "border-box",
-                          }}
-                        >
-                          <span
-                            style={{
-                              transform: "skewX(12deg)",
-                              color: ACCENT_YELLOW,
+                              color: "rgba(255, 255, 255, 0.92)",
+                              fontSize: isPrimary ? 21 : 18,
                               fontWeight: 800,
-                              fontSize: getRowLabelFontSize(
-                                metrics.labelFontSize,
-                                labelText.length
-                              ),
-                              lineHeight: 1.24,
-                              padding: "2px 0",
-                              letterSpacing: -0.15,
-                              textShadow: "0 1px 2px rgba(0, 0, 0, 0.26)",
-                              overflowWrap: "anywhere",
-                              wordBreak: "break-word",
-                              display: "-webkit-box",
-                              WebkitLineClamp: 2,
-                              WebkitBoxOrient: "vertical",
-                              overflow: "hidden",
+                              letterSpacing: 1.4,
+                              textTransform: "uppercase",
                             }}
                           >
                             {labelText}
-                          </span>
+                          </div>
+                        ) : null}
+                        <div
+                          style={{
+                            fontFamily: OSWALD_FONT_STACK,
+                            color: TICKET_YELLOW,
+                            fontSize: isPrimary
+                              ? getHeroDateFontSize(dateUpper.length)
+                              : Math.max(
+                                  26,
+                                  getHeroDateFontSize(dateUpper.length) - 10
+                                ),
+                            fontWeight: 800,
+                            lineHeight: 1.12,
+                            letterSpacing: 0.8,
+                            textShadow: "0 3px 10px rgba(0, 0, 0, 0.25)",
+                            overflowWrap: "anywhere",
+                            wordBreak: "break-word",
+                          }}
+                        >
+                          {dateUpper}
                         </div>
                       </div>
-
-                      {/* Right Skewed Date Parallelogram */}
+                    );
+                  })}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: totalRows > 6 ? 10 : 14,
+                    width: "100%",
+                  }}
+                >
+                  {ticketSections.map((section, secIdx) => (
+                    <div
+                      key={`${section.title}-${secIdx}`}
+                      style={{
+                        backgroundColor: "rgba(7, 26, 82, 0.24)",
+                        border: "1px solid rgba(255, 255, 255, 0.22)",
+                        borderRadius: 14,
+                        padding: totalRows > 6 ? "10px 18px" : "12px 22px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: totalRows > 6 ? 6 : 8,
+                      }}
+                    >
                       <div
                         style={{
-                          position: "relative",
-                          flex: 1,
-                          minWidth: 0,
-                          transform: "skewX(-12deg)",
-                          minHeight: metrics.rowMinHeight,
-                          display: "flex",
+                          fontFamily: OSWALD_FONT_STACK,
+                          color: TICKET_YELLOW,
+                          fontSize: totalRows > 6 ? 22 : 26,
+                          fontWeight: 800,
+                          letterSpacing: 0.8,
+                          textTransform: "uppercase",
+                          borderBottom: "1px solid rgba(255, 212, 0, 0.35)",
+                          paddingBottom: 4,
                         }}
                       >
-                        <div
-                          style={{
-                            position: "absolute",
-                            top: 6,
-                            left: -3.5,
-                            right: 2,
-                            bottom: -3.5,
-                            borderLeft: "1.2px solid rgba(255, 255, 255, 0.88)",
-                            borderBottom:
-                              "1.2px solid rgba(255, 255, 255, 0.88)",
-                            pointerEvents: "none",
-                          }}
-                        />
-                        <div
-                          style={{
-                            position: "absolute",
-                            top: 10,
-                            left: -7,
-                            right: -4.5,
-                            bottom: -7,
-                            borderLeft: `1.5px solid ${ACCENT_YELLOW}`,
-                            borderBottom: `1.5px solid ${ACCENT_YELLOW}`,
-                            pointerEvents: "none",
-                          }}
-                        >
+                        {section.title}
+                      </div>
+                      {section.rows.map((row, rowIdx) => {
+                        const dateUpper = row.date
+                          .trim()
+                          .toLocaleUpperCase("tr-TR");
+                        const labelText = row.label.trim();
+                        const rowFontSize =
+                          totalRows > 7 ? 18 : totalRows > 5 ? 20 : 22;
+                        return (
                           <div
+                            key={`${labelText}-${rowIdx}`}
                             style={{
-                              position: "absolute",
-                              right: -1.5,
-                              bottom: -1.5,
-                              height: 18,
-                              borderRight: `1.5px solid ${ACCENT_YELLOW}`,
-                            }}
-                          />
-                        </div>
-                        <div
-                          style={{
-                            position: "absolute",
-                            bottom: 8,
-                            right: -8.5,
-                            width: 8,
-                            height: 8,
-                            backgroundColor: ACCENT_YELLOW,
-                            zIndex: 3,
-                          }}
-                        />
-                        <div
-                          style={{
-                            position: "relative",
-                            zIndex: 2,
-                            flex: 1,
-                            background: RED_RIBBON_GRADIENT,
-                            boxShadow:
-                              "inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 10px 20px rgba(0, 5, 32, 0.36), 0 3px 8px rgba(140, 0, 10, 0.26)",
-                            display: "flex",
-                            alignItems: "center",
-                            padding: "8px 22px 8px 26px",
-                            boxSizing: "border-box",
-                            minWidth: 0,
-                          }}
-                        >
-                          <span
-                            style={{
-                              transform: "skewX(12deg)",
-                              color: "#FFFFFF",
-                              fontWeight: 900,
-                              fontSize: getRowDateFontSize(
-                                metrics.dateFontSize,
-                                dateUpper.length
-                              ),
-                              lineHeight: 1.24,
-                              padding: "2px 0",
-                              letterSpacing: 0.15,
-                              textShadow: "0 1px 3px rgba(0, 0, 0, 0.28)",
-                              overflowWrap: "anywhere",
-                              wordBreak: "break-word",
-                              display: "-webkit-box",
-                              WebkitLineClamp: 2,
-                              WebkitBoxOrient: "vertical",
-                              overflow: "hidden",
+                              display: "flex",
+                              alignItems: "baseline",
+                              justifyContent: "space-between",
+                              gap: 14,
                             }}
                           >
-                            {dateUpper}
-                          </span>
-                        </div>
-                      </div>
+                            {labelText ? (
+                              <span
+                                style={{
+                                  color: "rgba(255, 255, 255, 0.94)",
+                                  fontSize: rowFontSize - 1,
+                                  fontWeight: 700,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {labelText}
+                              </span>
+                            ) : null}
+                            <span
+                              style={{
+                                fontFamily: OSWALD_FONT_STACK,
+                                color: TICKET_YELLOW,
+                                fontSize: rowFontSize + 1,
+                                fontWeight: 800,
+                                letterSpacing: 0.4,
+                                textAlign: labelText ? "right" : "center",
+                                flex: 1,
+                                overflowWrap: "anywhere",
+                              }}
+                            >
+                              {dateUpper || labelText.toLocaleUpperCase("tr-TR")}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
-          ))}
+          </div>
         </div>
 
-        {/* Bottom Centered Slogan + Dynamic Branch Logo Lockup */}
-        <div
-          data-editor-block="footer_logo"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: 12,
-            width: "100%",
-            flexShrink: 0,
-            ...computeBlockStyle(props.layout_overrides, "footer_logo"),
-          }}
-        >
-          {slogan.accentWord ? (
+        {/* Below-Card Detail Block */}
+        {explicitDetail ? (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 10,
+              width: "100%",
+              flexShrink: 0,
+              textAlign: "center",
+            }}
+          >
             <div
               style={{
-                fontSize: sloganRaw.length > 48 ? 20 : 23.5,
-                fontStyle: "italic",
-                textAlign: "center",
-                lineHeight: 1.25,
-                letterSpacing: 0.15,
-                color: "#FFFFFF",
-                textShadow: "0 2px 10px rgba(0, 6, 36, 0.45)",
+                color: palette.titleColor,
+                fontSize: getDetailTextFontSize(explicitDetail.length),
+                fontWeight: 800,
+                lineHeight: 1.24,
+                letterSpacing: -0.2,
+                maxWidth: 860,
                 overflowWrap: "anywhere",
                 wordBreak: "break-word",
-                padding: "0 12px",
                 display: "-webkit-box",
                 WebkitLineClamp: 2,
                 WebkitBoxOrient: "vertical",
                 overflow: "hidden",
               }}
             >
-              <span
-                style={{ fontWeight: 400, color: "rgba(255, 255, 255, 0.94)" }}
-              >
-                {"\u201C"}
-                {slogan.prefix ? `${slogan.prefix} ` : ""}
-              </span>
+              {explicitDetail}
+            </div>
+            <div
+              style={{
+                width: 150,
+                height: 4,
+                borderRadius: 2,
+                backgroundColor: accentLineColor,
+              }}
+            />
+          </div>
+        ) : null}
+
+        {/* Application / Framed Phone Box */}
+        {hasContactBox ? (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 8,
+              width: "100%",
+              flexShrink: 0,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 18,
+                padding: "12px 26px",
+                borderRadius: 16,
+                border: isNavyTheme
+                  ? "2px solid rgba(255, 212, 0, 0.72)"
+                  : "2px solid rgba(7, 26, 82, 0.28)",
+                backgroundColor: isNavyTheme
+                  ? "rgba(255, 255, 255, 0.08)"
+                  : "rgba(255, 255, 255, 0.85)",
+                boxShadow: isNavyTheme
+                  ? "0 10px 26px rgba(0, 5, 28, 0.35)"
+                  : "0 8px 20px rgba(7, 26, 82, 0.08)",
+              }}
+            >
               <span
                 style={{
-                  color: ACCENT_YELLOW,
-                  fontWeight: 900,
-                  paddingRight: 2,
+                  fontFamily: CAVEAT_FONT_STACK,
+                  fontSize: 32,
+                  fontWeight: 700,
+                  color: isNavyTheme ? TICKET_YELLOW : TICKET_RED,
+                  lineHeight: 1.1,
                 }}
               >
-                {slogan.accentWord}
+                Başvuru için Hemen Bizi Arayın!
               </span>
-              <span
-                style={{ fontWeight: 400, color: "rgba(255, 255, 255, 0.94)" }}
-              >
-                {"\u201D"}
-              </span>
-            </div>
-          ) : null}
 
+              {phoneRaw ? (
+                <span
+                  style={{
+                    fontFamily: OSWALD_FONT_STACK,
+                    fontSize: phoneRaw.length > 18 ? 30 : 36,
+                    fontWeight: 800,
+                    letterSpacing: 1.2,
+                    color: palette.titleColor,
+                    lineHeight: 1,
+                  }}
+                >
+                  {phoneRaw}
+                </span>
+              ) : null}
+            </div>
+
+            {appUrlRaw ? (
+              <div
+                style={{
+                  color: palette.bodyColor,
+                  fontSize: 18,
+                  fontWeight: 700,
+                  letterSpacing: 0.3,
+                  textAlign: "center",
+                }}
+              >
+                {appUrlRaw}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Bottom Dynamic Branch Logo Lockup */}
+        <div
+          data-editor-block="footer_logo"
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            width: "100%",
+            flexShrink: 0,
+            ...computeBlockStyle(props.layout_overrides, "footer_logo"),
+          }}
+        >
           <BranchLogoLockup
             branch={brand_props}
-            tone="dark"
+            tone={palette.logoTone}
             corporateTitle={corporateTitleOverride}
-            logoMaxHeight={metrics.logoMaxHeight}
+            logoMaxHeight={isDenseMultiSection ? 78 : 94}
           />
         </div>
       </SafeZone>

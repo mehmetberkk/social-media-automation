@@ -253,7 +253,7 @@ def test_brand_isolation_ignores_spoofed_brand_fields_from_llm(
     saved = ContentJob.from_row(
         db_conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
     )
-    assert set(saved.text_fields.keys()) == {"caption_hook"}
+    assert set(saved.text_fields.keys()) == {"caption_hook", "headline", "subheadline"}
     assert "phone_primary" not in saved.text_fields
     assert "SAHTE" not in saved.caption
     assert "0216 111 11 11" in saved.caption

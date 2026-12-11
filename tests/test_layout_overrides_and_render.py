@@ -216,3 +216,13 @@ def test_corrupt_overrides_json_marks_only_that_job_hata(env: _Env) -> None:
     assert env.row(bad_id)["status"] == JobStatus.HATA.value
     assert env.row(bad_id)["render_started_at"] is None
     assert not (env.exports / "revisions").exists()
+
+
+def test_theme_variant_saved_in_metadata_json(env: _Env) -> None:
+    job_id = env.add_job("tema", json.dumps({"version": 1, "themeVariant": "yellow"}))
+    result = env.worker.process_job(job_id)
+
+    assert result.status == JobStatus.RENDER_EDILDI
+    metadata = json.loads((env.export_dir(job_id) / "metadata.json").read_text(encoding="utf-8"))
+    assert metadata["layout_overrides"]["themeVariant"] == "yellow"
+

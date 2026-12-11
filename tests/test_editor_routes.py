@@ -279,7 +279,7 @@ def test_draft_rejects_illegal_block_and_invalid_overrides(studio) -> None:
     illegal_block = client.post(
         f"/api/jobs/{job_id}/editor-draft",
         json=_draft_body(
-            layout_overrides={"version": 1, "blocks": {"headline": {"dx": 1, "dy": 1, "scale": 1}}}
+            layout_overrides={"version": 1, "blocks": {"pill_tags": {"dx": 1, "dy": 1, "scale": 1}}}
         ),
     )
     bad_schema = client.post(
@@ -403,3 +403,143 @@ def test_approve_render_success_returns_download_warnings(studio, tmp_path: Path
     assert body["warnings"] == ["Düşük çözünürlük uyarısı"]
     assert body["status"] == JobStatus.RENDER_KUYRUKTA.value
     assert body["background_image_path"]
+
+
+def test_editor_draft_accepts_yellow_and_light_themes_and_rejects_invalid(studio) -> None:
+    client, db_path = studio
+    job_id, _ = _seed_job(db_path, status=JobStatus.RENDER_EDILDI)
+
+    for variant in ("yellow", "light"):
+        resp = client.post(
+            f"/api/jobs/{job_id}/editor-draft",
+            json=_draft_body(layout_overrides={"version": 1, "themeVariant": variant}),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["layout_overrides"]["themeVariant"] == variant
+
+    bad = client.post(
+        f"/api/jobs/{job_id}/editor-draft",
+        json=_draft_body(layout_overrides={"version": 1, "themeVariant": "purple"}),
+    )
+    assert bad.status_code == 422
+
+
+def test_editor_reset_preserves_theme_variant(studio) -> None:
+    client, db_path = studio
+    job_id, _ = _seed_job(db_path, status=JobStatus.RENDER_EDILDI)
+
+    draft = client.post(
+        f"/api/jobs/{job_id}/editor-draft",
+        json=_draft_body(
+            layout_overrides={
+                "version": 1,
+                "themeVariant": "light",
+                "photoCrop": {"focalX": 10.0, "focalY": 80.0, "zoom": 1.5},
+                "blocks": {"headline": {"dx": 12.0, "dy": -8.0, "scale": 1.1}},
+            }
+        ),
+    )
+    assert draft.status_code == 200
+
+    reset = client.post(f"/api/jobs/{job_id}/editor-reset")
+    assert reset.status_code == 200, reset.text
+    body = reset.json()
+    assert body["layout_overrides"] == {"themeVariant": "light"}
+    saved = json.loads(_row(db_path, job_id)["layout_overrides_json"])
+    assert saved == {"themeVariant": "light"}
+
+
+def test_editor_draft_accepts_clean_overlay_overrides(studio) -> None:
+    client, db_path = studio
+    job_id, _ = _seed_job(db_path, status=JobStatus.RENDER_EDILDI)
+
+    resp = client.post(
+        f"/api/jobs/{job_id}/editor-draft",
+        json=_draft_body(
+            layout_overrides={
+                "version": 1,
+                "overlayMode": "clean",
+                "showTextOverlay": False,
+                "showContactStrip": False,
+                "logoTone": "light",
+            }
+        ),
+    )
+    assert resp.status_code == 200, resp.text
+    lo = resp.json()["layout_overrides"]
+    assert lo["overlayMode"] == "clean"
+    assert lo["showTextOverlay"] is False
+    assert lo["showContactStrip"] is False
+    assert lo["logoTone"] == "light"
+    saved = json.loads(_row(db_path, job_id)["layout_overrides_json"])
+    assert saved["overlayMode"] == "clean"
+    assert saved["showTextOverlay"] is False
+    assert saved["showContactStrip"] is False
+    assert saved["logoTone"] == "light"
+
+
+
+def test_editor_draft_saves_clean_overlay_overrides(studio) -> None:
+    client, db_path = studio
+    job_id, _ = _seed_job(db_path, status=JobStatus.RENDER_EDILDI)
+
+    response = client.post(
+        f"/api/jobs/{job_id}/editor-draft",
+        json=_draft_body(
+            layout_overrides={
+                "version": 1,
+                "overlayMode": "clean",
+                "showTextOverlay": False,
+                "showContactStrip": False,
+                "logoTone": "light",
+            }
+        ),
+    )
+
+    assert response.status_code == 200
+    saved = json.loads(_row(db_path, job_id)["layout_overrides_json"])
+    assert saved["overlayMode"] == "clean"
+    assert saved["showTextOverlay"] is False
+    assert saved["showContactStrip"] is False
+    assert saved["logoTone"] == "light"
+
+
+def test_stock_photo_search_local_pool_provider_filter(studio) -> None:
+    client, db_path = studio
+    job_id, _ = _seed_job(db_path, status=JobStatus.TASLAK)
+
+    response = client.get(
+        "/api/stock-photos/search",
+        params={
+            "concept": "brand_overlay_post",
+            "job_id": job_id,
+            "query": "sınıf",
+            "provider": "local_pool",
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["mode"] in ("local_pool", "empty")
+    assert payload["provider_filter"] == "local_pool"
+
+
+def test_editor_draft_saves_font_preset_poster(studio) -> None:
+    client, db_path = studio
+    job_id, _ = _seed_job(db_path, status=JobStatus.RENDER_EDILDI)
+
+    response = client.post(
+        f"/api/jobs/{job_id}/editor-draft",
+        json=_draft_body(
+            layout_overrides={
+                "version": 1,
+                "fontPreset": "poster",
+            }
+        ),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["layout_overrides"]["fontPreset"] == "poster"
+    saved = json.loads(_row(db_path, job_id)["layout_overrides_json"])
+    assert saved["fontPreset"] == "poster"
+

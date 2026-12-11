@@ -701,10 +701,13 @@ class HttpLLMVariationProvider(VariationProvider):
     ) -> tuple[str, str]:
         system_prompt = (
             "Sen bir eğitim kurumu (dershane) sosyal medya metin yazarısın. "
+            "İçerik her zaman Türkiye'deki bir eğitim kurumu / kurs / sınav hazırlık şubesi "
+            "(YKS, LGS, bursluluk, rehberlik, kayıt) içindir. "
             "Yalnızca geçerli JSON üret. Şube logosu, telefon numarası, adres, renk veya "
             "URL gibi sabit marka alanlarını üretme; bunları sistem veritabanından ekler. "
             "JSON anahtarları: text_fields (nesne), caption_body (metin), hashtags (dizi), "
-            "stock_query_en (opsiyonel 2-5 kelimelik İngilizce stok fotoğraf arama terimi, marka verisi içermez)."
+            "stock_query_en (opsiyonel 2-5 kelimelik İngilizce stok fotoğraf arama terimi, marka verisi içermez; "
+            "her zaman eğitim/öğrenci/çalışma/okul/sınav temalı temiz İngilizce kelimeler üret, moda/kıyafet vb. alakasız konular yasak)."
         )
         fields_desc = [
             {
@@ -903,10 +906,14 @@ class OllamaVariationProvider(VariationProvider):
         )
         system_parts = [
             "Sen Türkiye'deki bir eğitim kurumu (dershane / kurs merkezi) için "
-            "Instagram içerikleri hazırlayan deneyimli bir Türkçe sosyal medya metin yazarısın.",
+            "Instagram içerikleri hazırlayan deneyimli bir Türkçe sosyal medya metin yazarısın. "
+            "İçerik her zaman Türkiye'deki bir eğitim kurumu / kurs / sınav hazırlık şubesi "
+            "(YKS, LGS, bursluluk, rehberlik, kayıt) içindir.",
             "Yalnızca manifestte tanımlanan dinamik metin alanlarını (`text_fields`), "
             "`caption_body`, `hashtags` ve opsiyonel `stock_query_en` (marka/şube bilgisi içermeyen "
-            "2-5 kelimelik İngilizce stok arama terimi, en fazla 80 karakter) alanlarını üret.",
+            "2-5 kelimelik İngilizce stok arama terimi, en fazla 80 karakter; her zaman "
+            "eğitim/öğrenci/çalışma/okul/sınav temalı temiz İngilizce kelimeler üretmelidir, "
+            "moda/kıyafet vb. alakasız konular yasaktır) alanlarını üret.",
             "ASLA marka adı, logo yolu, renk kodu, telefon numarası, adres, font adı, "
             "başvuru URL'i veya sabit marka sloganı üretme/uydurma; bu sabit marka "
             "varlıkları Python tarafında SQLite veritabanından otomatik enjekte edilir.",
@@ -938,6 +945,16 @@ class OllamaVariationProvider(VariationProvider):
             "Yalnızca verilen JSON şemasına birebir uyan geçerli JSON döndür; açıklama "
             "veya markdown kod çiti ekleme.",
         ]
+        if manifest.code == "brand_overlay_post":
+            system_parts.append(
+                "`brand_overlay_post` şablonu için Türkçe reklam yazarlığı kuralları: "
+                "1) `headline` 3–6 vurucu kelimeden (22–48 karakter arası) oluşmalıdır; "
+                "'Online Sınav' gibi 2 kelimelik kuru etiketler yasaktır "
+                "(örn. 'PUSULAN ELİNDE, HEDEFİN NET!' veya 'DOĞRU SİSTEM SENİ HEDEFE TAŞIR'). "
+                "2) `subheadline` 1 tam, doğal ve akıcı Türkçe cümle (45–95 karakter arası) olmalıdır "
+                "(örn. 'Planlı çalışma, tam odaklanma ve birebir rehberlikle sınav yolculuğunda fark yarat.'). "
+                "3) Bozuk çeviri kokan ifadelerden kaçın; doğrudan Türkiye YKS/LGS kurs diliyle yaz."
+            )
         if retry_reason or avoid_texts:
             system_parts.append(
                 "YENİDEN DENEME KURALI: Verilen `retry_reason` sorununu mutlaka düzelt; "

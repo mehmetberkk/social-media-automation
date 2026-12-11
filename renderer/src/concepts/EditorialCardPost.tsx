@@ -6,7 +6,9 @@ import { resolveFontFamily } from "../shared/fonts";
 import {
   computeBlockStyle,
   computePhotoCropStyle,
+  resolveThemeVariant,
 } from "../shared/layoutOverrides";
+import { getThemePalette } from "../shared/themePalette";
 import { useResolvedAssetSrc } from "../shared/resolveAssetSrc";
 import {
   ConceptRenderProps,
@@ -59,7 +61,16 @@ const ScissorsGraphic: React.FC<{
   y: number;
   scale?: number;
   direction?: "up" | "down";
-}> = ({ x, y, scale = 1, direction = "up" }) => {
+  color?: string;
+  pivotColor?: string;
+}> = ({
+  x,
+  y,
+  scale = 1,
+  direction = "up",
+  color = "#FFFFFF",
+  pivotColor = "#001675",
+}) => {
   const rotation = direction === "down" ? 180 : 0;
   const armPath =
     "M -1.8 7 L -2.6 -43 C -2.6 -47 1.4 -44 3.4 -34 L 4.4 7 L 3.8 23 L -1.6 23 Z";
@@ -67,30 +78,30 @@ const ScissorsGraphic: React.FC<{
   return (
     <g transform={`translate(${x}, ${y}) rotate(${rotation}) scale(${scale})`}>
       <g transform="rotate(22)">
-        <path d={armPath} fill="#FFFFFF" />
+        <path d={armPath} fill={color} />
         <ellipse
           cx={3.8}
           cy={35}
           rx={7.6}
           ry={12.8}
           fill="none"
-          stroke="#FFFFFF"
+          stroke={color}
           strokeWidth={5.2}
         />
       </g>
       <g transform="scale(-1, 1) rotate(22)">
-        <path d={armPath} fill="#FFFFFF" />
+        <path d={armPath} fill={color} />
         <ellipse
           cx={3.8}
           cy={35}
           rx={7.6}
           ry={12.8}
           fill="none"
-          stroke="#FFFFFF"
+          stroke={color}
           strokeWidth={5.2}
         />
       </g>
-      <circle cx={0} cy={0} r={2.3} fill="#001675" />
+      <circle cx={0} cy={0} r={2.3} fill={pivotColor} />
     </g>
   );
 };
@@ -124,6 +135,9 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
 
   const bgAssetSrc = useResolvedAssetSrc(rawBgPath || undefined);
   const photoCropStyle = computePhotoCropStyle(props.layout_overrides);
+  const themeVariant = resolveThemeVariant(props.layout_overrides);
+  const palette = getThemePalette(themeVariant);
+  const isNavyTheme = themeVariant === "navy";
 
   const cardMode = getStringParam(shared_params, "card_mode", "motivation");
   const dateBadge = getStringParam(shared_params, "date_badge").trim();
@@ -145,7 +159,15 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
     "tr-TR"
   );
   const headlineFontSize = getHeadlineFontSize(headlineText.length);
-  const headlineColor = cardMode === "special_day" ? NAVY_INK : ACCENT_RED;
+  const headlineColor = isNavyTheme
+    ? cardMode === "special_day"
+      ? NAVY_INK
+      : ACCENT_RED
+    : "#FFFFFF";
+  const headlineBannerBg = isNavyTheme ? ACCENT_YELLOW : "#071A52";
+  const guideStrokeColor = isNavyTheme ? GUIDE_LINE_COLOR : "#071A52";
+  const scissorsColor = isNavyTheme ? "#FFFFFF" : "#071A52";
+  const scissorsPivotColor = isNavyTheme ? "#001675" : palette.background;
 
   const hasBothCopyFields = Boolean(bodyOrQuote && subheadline);
   const topBodyText = bgAssetSrc
@@ -159,19 +181,21 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
   return (
     <AbsoluteFill
       style={{
-        backgroundColor: "#000E52",
-        backgroundImage: ROYAL_BLUE_RADIAL,
+        backgroundColor: isNavyTheme ? "#000E52" : palette.background,
+        backgroundImage: isNavyTheme ? ROYAL_BLUE_RADIAL : "none",
         fontFamily: displayFont,
         overflow: "hidden",
       }}
     >
       {/* Vignette depth layer */}
-      <AbsoluteFill
-        style={{
-          pointerEvents: "none",
-          background: VIGNETTE_OVERLAY,
-        }}
-      />
+      {isNavyTheme ? (
+        <AbsoluteFill
+          style={{
+            pointerEvents: "none",
+            background: VIGNETTE_OVERLAY,
+          }}
+        />
+      ) : null}
 
       {/* Subtle tactile SVG grain texture */}
       <AbsoluteFill
@@ -208,26 +232,40 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
             y1={0}
             x2={58}
             y2={1148}
-            stroke={GUIDE_LINE_COLOR}
+            stroke={guideStrokeColor}
             strokeWidth={2.2}
             strokeDasharray="10 7"
             strokeLinecap="round"
             opacity={0.88}
           />
-          <ScissorsGraphic x={58} y={1208} scale={0.92} direction="up" />
+          <ScissorsGraphic
+            x={58}
+            y={1208}
+            scale={0.92}
+            direction="up"
+            color={scissorsColor}
+            pivotColor={scissorsPivotColor}
+          />
 
           <line
             x1={1022}
             y1={496}
             x2={1022}
             y2={1350}
-            stroke={GUIDE_LINE_COLOR}
+            stroke={guideStrokeColor}
             strokeWidth={2.2}
             strokeDasharray="10 7"
             strokeLinecap="round"
             opacity={0.88}
           />
-          <ScissorsGraphic x={1022} y={444} scale={0.8} direction="down" />
+          <ScissorsGraphic
+            x={1022}
+            y={444}
+            scale={0.8}
+            direction="down"
+            color={scissorsColor}
+            pivotColor={scissorsPivotColor}
+          />
         </svg>
       </AbsoluteFill>
 
@@ -276,11 +314,13 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
           <div
             data-editor-block="headline"
             style={{
-              backgroundColor: ACCENT_YELLOW,
+              backgroundColor: headlineBannerBg,
               width: 886,
               maxWidth: "100%",
               padding: "18px 36px",
-              boxShadow: `8px 8px 0px ${ACCENT_RED}, 0 14px 28px rgba(0, 5, 32, 0.34)`,
+              boxShadow: isNavyTheme
+                ? `8px 8px 0px ${ACCENT_RED}, 0 14px 28px rgba(0, 5, 32, 0.34)`
+                : `8px 8px 0px ${ACCENT_RED}, 0 14px 28px rgba(7, 26, 82, 0.18)`,
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
@@ -315,9 +355,9 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                 fontStyle: "italic",
                 fontSize: isLongBody ? 23 : 26,
                 lineHeight: 1.38,
-                color: "#FFFFFF",
+                color: isNavyTheme ? "#FFFFFF" : palette.bodyColor,
                 textAlign: "center",
-                textShadow: "0 2px 10px rgba(0, 6, 36, 0.42)",
+                textShadow: isNavyTheme ? "0 2px 10px rgba(0, 6, 36, 0.42)" : "none",
                 overflowWrap: "anywhere",
                 wordBreak: "break-word",
                 ...computeBlockStyle(props.layout_overrides, "subheadline"),
@@ -390,7 +430,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                   rx={20}
                   ry={20}
                   fill="none"
-                  stroke="rgba(255, 255, 255, 0.86)"
+                  stroke={isNavyTheme ? "rgba(255, 255, 255, 0.86)" : "rgba(7, 26, 82, 0.65)"}
                   strokeWidth={2.4}
                   strokeDasharray="14 9"
                   strokeLinecap="round"
@@ -492,11 +532,16 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                 transform: "rotate(-0.8deg)",
                 padding: "42px 50px",
                 borderRadius: 12,
-                background:
-                  "linear-gradient(145deg, rgba(0, 22, 108, 0.74) 0%, rgba(0, 10, 54, 0.86) 100%)",
-                backdropFilter: "blur(14px)",
-                border: "1.8px solid rgba(255, 255, 255, 0.26)",
-                boxShadow: `10px 10px 0px ${ACCENT_RED}, 0 22px 44px rgba(0, 4, 24, 0.56)`,
+                background: isNavyTheme
+                  ? "linear-gradient(145deg, rgba(0, 22, 108, 0.74) 0%, rgba(0, 10, 54, 0.86) 100%)"
+                  : "#FFFFFF",
+                backdropFilter: isNavyTheme ? "blur(14px)" : "none",
+                border: isNavyTheme
+                  ? "1.8px solid rgba(255, 255, 255, 0.26)"
+                  : "2px solid #071A52",
+                boxShadow: isNavyTheme
+                  ? `10px 10px 0px ${ACCENT_RED}, 0 22px 44px rgba(0, 4, 24, 0.56)`
+                  : `10px 10px 0px ${ACCENT_RED}, 0 18px 36px rgba(7, 26, 82, 0.16)`,
                 boxSizing: "border-box",
                 display: "flex",
                 flexDirection: "column",
@@ -509,7 +554,9 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                   position: "absolute",
                   inset: -12,
                   borderRadius: 20,
-                  border: "2.2px dashed rgba(255, 255, 255, 0.78)",
+                  border: isNavyTheme
+                    ? "2.2px dashed rgba(255, 255, 255, 0.78)"
+                    : "2.2px dashed rgba(7, 26, 82, 0.55)",
                   pointerEvents: "none",
                 }}
               />
@@ -518,7 +565,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                   width: 64,
                   height: 5,
                   borderRadius: 3,
-                  backgroundColor: ACCENT_YELLOW,
+                  backgroundColor: isNavyTheme ? ACCENT_YELLOW : ACCENT_RED,
                 }}
               />
               <div
@@ -528,7 +575,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                   fontStyle: "italic",
                   fontSize: fallbackQuoteText.length > 120 ? 27 : 31,
                   lineHeight: 1.42,
-                  color: "#FFFFFF",
+                  color: isNavyTheme ? "#FFFFFF" : "#071A52",
                   textAlign: "center",
                   overflowWrap: "anywhere",
                   wordBreak: "break-word",
@@ -540,7 +587,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
               {quoteAuthor ? (
                 <div
                   style={{
-                    color: ACCENT_YELLOW,
+                    color: isNavyTheme ? ACCENT_YELLOW : ACCENT_RED,
                     fontSize: 22,
                     fontWeight: 800,
                     letterSpacing: 0.4,
@@ -582,11 +629,15 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                 <div
                   key={`${tag}-${idx}`}
                   style={{
-                    backgroundColor: ACCENT_RED,
-                    border: `2.4px solid ${ACCENT_YELLOW}`,
+                    backgroundColor: isNavyTheme ? ACCENT_RED : "#071A52",
+                    border: isNavyTheme
+                      ? `2.4px solid ${ACCENT_YELLOW}`
+                      : `2.4px solid ${ACCENT_RED}`,
                     padding: pillTags.length > 3 ? "8px 18px" : "9px 24px",
                     minWidth: pillTags.length > 3 ? 136 : 168,
-                    boxShadow: "0 6px 16px rgba(0, 4, 26, 0.4)",
+                    boxShadow: isNavyTheme
+                      ? "0 6px 16px rgba(0, 4, 26, 0.4)"
+                      : "0 6px 16px rgba(7, 26, 82, 0.2)",
                     boxSizing: "border-box",
                     display: "flex",
                     alignItems: "center",
@@ -595,7 +646,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                 >
                   <span
                     style={{
-                      color: "#FFFFFF",
+                      color: isNavyTheme ? "#FFFFFF" : "#071A52",
                       fontSize: pillTags.length > 3 ? 21 : 25,
                       fontWeight: 900,
                       letterSpacing: 0.8,
@@ -623,7 +674,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                 name: brand_props.display_name,
                 corporate_title: corporateTitle,
               }}
-              tone="dark"
+              tone={isNavyTheme ? "dark" : palette.logoTone}
               corporateTitle={corporateTitle}
               logoMaxHeight={106}
             />

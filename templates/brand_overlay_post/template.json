@@ -1,8 +1,8 @@
 {
   "code": "brand_overlay_post",
-  "name": "Hazır Tasarım Şube Giydirme (Post)",
+  "name": "Kurumsal Duyuru Afişi (Post)",
   "version": "1.0.0",
-  "description": "Logosuz ana tasarım görselinin üzerine şube logosu, opsiyonel telefon kutuları ve başvuru adresini basan 1080x1350 post şablonu.",
+  "description": "Eğitim kurumu ve dershane duyuruları için arka plan fotoğrafı üzerine başlık, şube logosu, opsiyonel telefon kutuları ve başvuru adresini basan 1080x1350 post şablonu.",
   "media_type": "post_image",
   "renderer_composition_id": "BrandOverlayPost",
   "width": 1080,
@@ -12,9 +12,9 @@
   "shared_fields": [
     {
       "name": "base_image_path",
-      "label": "Ana Tasarım Görseli",
+      "label": "Hazır Tasarım Görseli (Opsiyonel — boşsa editörden seçilir)",
       "type": "asset_path",
-      "required": true,
+      "required": false,
       "placeholder": "data/assets/base_poster.jpg"
     },
     {
@@ -56,6 +56,22 @@
       "max_chars": 120,
       "required": true,
       "placeholder": "Yeni dönem kayıt fırsatları için şubemizle hemen iletişime geçin."
+    },
+    {
+      "name": "headline",
+      "label": "Ana Başlık",
+      "type": "text",
+      "max_chars": 80,
+      "required": false,
+      "placeholder": "Başarıya giden yolda yerinizi alın."
+    },
+    {
+      "name": "subheadline",
+      "label": "Alt Başlık",
+      "type": "textarea",
+      "max_chars": 140,
+      "required": false,
+      "placeholder": "Erken kayıt avantajları için şubemizle iletişime geçin."
     }
   ],
   "branch_bindings": [
@@ -76,7 +92,7 @@
   },
   "editor": {
     "enabled": true,
-    "editable_blocks": ["media_block", "footer_logo"],
+    "editable_blocks": ["headline", "subheadline", "media_block", "footer_logo"],
     "photo_orientation": "portrait",
     "default_stock_queries": [
       "modern classroom students portrait",
