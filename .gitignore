@@ -13,3 +13,5 @@ screenshots/
 specs/
 plans/
 renderer/.verify_tmp/
+
+image_test/

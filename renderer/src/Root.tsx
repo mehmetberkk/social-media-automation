@@ -4,6 +4,7 @@ import { BrandOverlayPost } from "./concepts/BrandOverlayPost";
 import { BrandedReelVideo } from "./concepts/BrandedReelVideo";
 import { EditorialCardPost } from "./concepts/EditorialCardPost";
 import { ExamSchedulePost } from "./concepts/ExamSchedulePost";
+import { ScholarshipExamPost } from "./concepts/ScholarshipExamPost";
 import { BrandProps, ConceptRenderProps } from "./types";
 
 const DEFAULT_BRAND_PROPS: BrandProps = {
@@ -69,6 +70,22 @@ const scheduleDefaultProps: ConceptRenderProps = {
   brand_props: DEFAULT_BRAND_PROPS,
 };
 
+const scholarshipDefaultProps: ConceptRenderProps = {
+  shared_params: {
+    base_image_path: "",
+  },
+  text_fields: {
+    caption_hook: "Bursluluk sınavımızda yerinizi şimdiden ayırtın!",
+    headline: "BURSLULUK SINAVI",
+    exam_date: "16 - 17 OCAK",
+    exam_days: "Cumartesi - Pazar",
+    target_grades: "4, 5, 6, 7, 9, 10 ve 11. Sınıflar",
+    badge_text: "1.YE SÜRPRİZ TABLET HEDİYE!",
+    cta_text: "Başvuru için Hemen Bizi Arayın!",
+  },
+  brand_props: DEFAULT_BRAND_PROPS,
+};
+
 const reelDefaultProps: ConceptRenderProps = {
   shared_params: {
     intro_media_paths: [],
@@ -126,6 +143,16 @@ export const CONCEPT_COMPONENT_REGISTRY: Readonly<
     width: 1080,
     height: 1350,
     defaultProps: scheduleDefaultProps,
+  },
+  ScholarshipExamPost: {
+    id: "ScholarshipExamPost",
+    conceptCode: "scholarship_exam_post",
+    component: ScholarshipExamPost as unknown as React.FC<Record<string, unknown>>,
+    durationInFrames: 1,
+    fps: 30,
+    width: 1080,
+    height: 1350,
+    defaultProps: scholarshipDefaultProps,
   },
   BrandedReelVideo: {
     id: "BrandedReelVideo",

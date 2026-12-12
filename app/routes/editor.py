@@ -630,6 +630,18 @@ def get_editor_context(job_id: int, request: Request) -> JSONResponse:
             "photoCrop": photo_crop.model_dump(mode="json"),
             "blocks": filtered_blocks,
         }
+        if parsed_overrides is not None:
+            layout_overrides_payload.update(
+                {
+                    "themeVariant": parsed_overrides.themeVariant,
+                    "overlayMode": parsed_overrides.overlayMode,
+                    "showTextOverlay": parsed_overrides.showTextOverlay,
+                    "showContactStrip": parsed_overrides.showContactStrip,
+                    "logoTone": parsed_overrides.logoTone,
+                    "fontPreset": parsed_overrides.fontPreset,
+                    "designVariant": parsed_overrides.designVariant,
+                }
+            )
         has_saved_overrides = bool(
             parsed_overrides is not None and not parsed_overrides.is_empty
         )

@@ -15,6 +15,7 @@ from app.services import background_pool
 from app.services.background_pool import (
     assign_background_for_job,
     ensure_background_dirs,
+    parse_background_preset,
     pick_next_background,
 )
 from app.services.render_worker import MockRenderer, RemotionRenderer, RenderWorker
@@ -500,3 +501,140 @@ def test_remotion_renderer_stages_background_image_safely(tmp_path: Path) -> Non
     assert copied_path.is_file()
     assert copied_path.read_bytes() == b"png-bytes"
     assert stage_dir.is_dir()
+
+
+def test_parse_background_preset() -> None:
+    assert parse_background_preset("split_yellow_01.jpeg") == {
+        "designVariant": "split_left",
+        "themeVariant": "yellow",
+        "logoTone": "dark",
+    }
+    assert parse_background_preset("top_navy_02.png") == {
+        "designVariant": "top_hero",
+        "themeVariant": "navy",
+        "logoTone": "light",
+    }
+    assert parse_background_preset("center_light_01.webp") == {
+        "designVariant": "center_stage",
+        "themeVariant": "light",
+        "logoTone": "dark",
+    }
+    assert parse_background_preset("bottom_navy_01.jpeg") == {
+        "designVariant": "bottom_band",
+        "themeVariant": "navy",
+        "logoTone": "light",
+    }
+    assert parse_background_preset("pusula.jpeg") is None
+
+
+def test_create_batch_diversifies_pool_backgrounds(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.services.template_registry import approve_and_activate_template
+    from app.web_app import create_app
+
+    db_path = tmp_path / "test_pool_batch.db"
+    backgrounds_dir = tmp_path / "backgrounds"
+    pool_dir = backgrounds_dir / "scholarship_exam_post"
+    _create_sample_backgrounds(
+        pool_dir,
+        [
+            "top_navy_01.jpeg",
+            "top_navy_02.jpeg",
+            "split_yellow_01.jpeg",
+            "center_light_01.jpeg",
+        ],
+    )
+
+    app = create_app(
+        db_path=db_path,
+        base_dir=tmp_path,
+        backgrounds_dir=backgrounds_dir,
+        exports_dir=tmp_path / "exports",
+        campaign_assets_dir=tmp_path / "campaign_assets",
+        logos_dir=tmp_path / "logos",
+        templates_dir=app_config.TEMPLATES_DIR,
+    )
+
+    with TestClient(app) as client:
+        conn = get_connection(db_path)
+        try:
+            approve_and_activate_template(conn, "scholarship_exam_post")
+            for idx, (slug, name) in enumerate(
+                [
+                    ("sube-a", "Şube A"),
+                    ("sube-b", "Şube B"),
+                    ("sube-c", "Şube C"),
+                ],
+                start=1,
+            ):
+                logo_file = tmp_path / "logos" / f"{slug}.png"
+                logo_file.parent.mkdir(parents=True, exist_ok=True)
+                logo_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+                conn.execute(
+                    """
+                    INSERT INTO branch_accounts (
+                        slug, display_name, handle, phone, phone_primary, city, district,
+                        address, application_url, logo_path, primary_color, secondary_color,
+                        is_active, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (
+                        slug,
+                        name,
+                        slug.replace("-", "_"),
+                        "0212 000 00 00",
+                        "0212 000 00 00",
+                        "İstanbul",
+                        "Kadıköy",
+                        "Adres",
+                        "https://example.com",
+                        str(logo_file),
+                        "#0B1F3A",
+                        "#F5B800",
+                        _now_iso(),
+                        _now_iso(),
+                    ),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        resp = client.post(
+            "/batches",
+            data={
+                "concept_code": "scholarship_exam_post",
+                "target_date": "2026-12-20",
+                "branch_ids": ["1", "2", "3"],
+            },
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+
+        conn = get_connection(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT id, background_image_path, layout_overrides_json FROM content_jobs ORDER BY id ASC"
+            ).fetchall()
+        finally:
+            conn.close()
+
+        assert len(rows) == 3
+        filenames = [Path(r["background_image_path"]).name for r in rows]
+        assert len(set(filenames)) == 3
+
+        variants = [json.loads(r["layout_overrides_json"])["designVariant"] for r in rows]
+        assert variants[0] != variants[1] and variants[1] != variants[2]
+
+        for r, expected_name in zip(rows, filenames):
+            ctx_resp = client.get(f"/api/jobs/{r['id']}/editor-context")
+            assert ctx_resp.status_code == 200
+            job_payload = ctx_resp.json()["job"]
+            assert job_payload["background_source"]["provider"] == "local_pool"
+            assert job_payload["background_source"]["photo_id"] == expected_name
+            expected_preset = parse_background_preset(expected_name)
+            assert expected_preset is not None
+            assert job_payload["layout_overrides"]["designVariant"] == expected_preset["designVariant"]
+            assert job_payload["layout_overrides"]["themeVariant"] == expected_preset["themeVariant"]
+            assert job_payload["layout_overrides"]["logoTone"] == expected_preset["logoTone"]
+            assert job_payload["layout_overrides"]["overlayMode"] == "clean"

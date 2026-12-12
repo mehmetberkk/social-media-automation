@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import random
+import re
 import sqlite3
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from app import config as app_config
+from app.db.models import DesignVariant, LogoToneOverride, ThemeVariant
 
 SelectionSource = Literal["auto", "manual_pool", "stock"]
 VALID_SELECTION_SOURCES: frozenset[str] = frozenset({"auto", "manual_pool", "stock"})
@@ -17,6 +19,77 @@ VALID_SELECTION_SOURCES: frozenset[str] = frozenset({"auto", "manual_pool", "sto
 VALID_BACKGROUND_EXTENSIONS: frozenset[str] = frozenset(
     {".jpg", ".jpeg", ".png", ".webp"}
 )
+
+_PRESET_FILENAME_RE = re.compile(
+    r"^(top|split|center|bottom)_(navy|light|yellow)_[^.\\/]+\.[^.\\/]+$",
+    re.IGNORECASE,
+)
+_PREFIX_TO_DESIGN: dict[str, DesignVariant] = {
+    "top": "top_hero",
+    "split": "split_left",
+    "center": "center_stage",
+    "bottom": "bottom_band",
+}
+_THEME_TO_PRESET: dict[str, tuple[ThemeVariant, LogoToneOverride]] = {
+    "navy": ("navy", "light"),
+    "light": ("light", "dark"),
+    "yellow": ("yellow", "dark"),
+}
+
+
+class BackgroundPreset(TypedDict):
+    """Dosya adından otomatik çıkarılan tasarım önayarları."""
+
+    designVariant: DesignVariant
+    themeVariant: ThemeVariant
+    logoTone: LogoToneOverride
+
+
+def parse_background_preset(filename: str | Path | None) -> BackgroundPreset | None:
+    """`{prefix}_{theme}_{index}.ext` kalıbındaki dosya adından tasarım önayarı çıkarır."""
+    if filename is None:
+        return None
+    raw_name = Path(str(filename).strip()).name
+    if not raw_name:
+        return None
+    match = _PRESET_FILENAME_RE.match(raw_name)
+    if match is None:
+        return None
+    prefix_key = match.group(1).lower()
+    theme_key = match.group(2).lower()
+    design_variant = _PREFIX_TO_DESIGN[prefix_key]
+    theme_variant, logo_tone = _THEME_TO_PRESET[theme_key]
+    return {
+        "designVariant": design_variant,
+        "themeVariant": theme_variant,
+        "logoTone": logo_tone,
+    }
+
+
+def order_pool_for_batch(paths: list[Path]) -> list[Path]:
+    """Havuz görsellerini ardışık aynı designVariant gelmeyecek şekilde sıralar."""
+    if len(paths) <= 1:
+        return list(paths)
+
+    groups: dict[str | None, list[Path]] = {}
+    for p in paths:
+        preset = parse_background_preset(p.name)
+        key = preset["designVariant"] if preset is not None else None
+        groups.setdefault(key, []).append(p)
+
+    ordered: list[Path] = []
+    last_key: str | None = "__init__"
+    total = len(paths)
+    for _ in range(total):
+        candidates = [
+            (k, items) for k, items in groups.items() if items and k != last_key
+        ]
+        if not candidates:
+            candidates = [(k, items) for k, items in groups.items() if items]
+        chosen_key, chosen_items = max(candidates, key=lambda pair: len(pair[1]))
+        ordered.append(chosen_items.pop(0))
+        last_key = chosen_key
+    return ordered
 _MANUAL_BACKGROUND_KEYS: tuple[str, ...] = (
     "background_image",
     "background_image_path",

@@ -209,6 +209,9 @@ BLOCK_SCALE_MAX = 1.20
 EditableBlockId = Literal[
     "headline",
     "subheadline",
+    "exam_date",
+    "target_grades",
+    "badge_text",
     "media_block",
     "pill_tags",
     "footer_logo",
@@ -217,6 +220,9 @@ EditableBlockId = Literal[
 EDITABLE_BLOCK_IDS: tuple[EditableBlockId, ...] = (
     "headline",
     "subheadline",
+    "exam_date",
+    "target_grades",
+    "badge_text",
     "media_block",
     "pill_tags",
     "footer_logo",
@@ -293,6 +299,7 @@ ThemeVariant = Literal["navy", "yellow", "light"]
 OverlayMode = Literal["themed", "clean"]
 LogoToneOverride = Literal["auto", "light", "dark"]
 FontPreset = Literal["modern", "poster", "editorial"]
+DesignVariant = Literal["top_hero", "split_left", "center_stage", "bottom_band"]
 
 
 class LayoutOverrides(BaseModel):
@@ -307,6 +314,7 @@ class LayoutOverrides(BaseModel):
     showContactStrip: bool = True
     logoTone: LogoToneOverride = "auto"
     fontPreset: FontPreset = "modern"
+    designVariant: DesignVariant = "top_hero"
     photoCrop: PhotoCropOverride | None = None
     blocks: dict[EditableBlockId, BlockTransformOverride] = Field(default_factory=dict)
 
@@ -327,6 +335,7 @@ class LayoutOverrides(BaseModel):
             and self.showContactStrip is True
             and self.logoTone == "auto"
             and self.fontPreset == "modern"
+            and self.designVariant == "top_hero"
         )
 
 

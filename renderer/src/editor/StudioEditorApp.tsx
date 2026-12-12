@@ -23,6 +23,7 @@ import {
   ZOOM_MAX,
   ZOOM_MIN,
   clampNumber,
+  parseBackgroundPreset,
 } from "../shared/layoutOverrides";
 import { AssetSrcContext } from "../shared/resolveAssetSrc";
 import type { BrandProps, ConceptRenderProps } from "../types";
@@ -149,9 +150,19 @@ const FONT_PRESET_OPTIONS = [
   { value: "editorial", label: "El Yazısı (Caveat)" },
 ] as const;
 
+const DESIGN_VARIANT_OPTIONS = [
+  { value: "top_hero", label: "Üst Başlık" },
+  { value: "split_left", label: "Sol-Sağ Bölünmüş" },
+  { value: "center_stage", label: "Merkez Sahne" },
+  { value: "bottom_band", label: "Alt Bant" },
+] as const;
+
 const BLOCK_LABELS: Record<EditableBlockId, string> = {
   headline: "Ana Başlık",
   subheadline: "Alt Başlık / Metin",
+  exam_date: "Sınav Tarihi",
+  target_grades: "Hedef Sınıflar",
+  badge_text: "Ödül / Vurgu Rozeti",
   media_block: "Orta Medya Bloğu",
   pill_tags: "Etiketler",
   footer_logo: "Alt Logo / İmza",
@@ -195,6 +206,17 @@ function sanitizeOverrides(raw?: LayoutOverrides | null): LayoutOverrides {
   }
   return {
     version: 1,
+    ...(raw.themeVariant ? { themeVariant: raw.themeVariant } : {}),
+    ...(raw.overlayMode ? { overlayMode: raw.overlayMode } : {}),
+    ...(typeof raw.showTextOverlay === "boolean"
+      ? { showTextOverlay: raw.showTextOverlay }
+      : {}),
+    ...(typeof raw.showContactStrip === "boolean"
+      ? { showContactStrip: raw.showContactStrip }
+      : {}),
+    ...(raw.logoTone ? { logoTone: raw.logoTone } : {}),
+    ...(raw.fontPreset ? { fontPreset: raw.fontPreset } : {}),
+    ...(raw.designVariant ? { designVariant: raw.designVariant } : {}),
     photoCrop: normalizedCrop,
     blocks,
   };
@@ -459,7 +481,22 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
       if (index < 0 || index >= candidates.length) return;
       setActiveCandidateIdx(index);
       if (!readOnly) {
-        setSelectedCandidate(candidates[index]);
+        const chosen = candidates[index];
+        setSelectedCandidate(chosen);
+        if (chosen.provider === "local_pool") {
+          const preset = parseBackgroundPreset(
+            chosen.local_filename || chosen.photo_id
+          );
+          if (preset) {
+            setLayoutOverrides((prev) => ({
+              ...prev,
+              designVariant: preset.designVariant,
+              themeVariant: preset.themeVariant,
+              logoTone: preset.logoTone,
+              overlayMode: "clean",
+            }));
+          }
+        }
         setIsDirty(true);
       }
     },
@@ -561,7 +598,8 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
         const isFullCanvasMediaBlock =
           rawId === "media_block" &&
           (context.concept.composition_id === "BrandOverlayPost" ||
-            context.concept.composition_id === "ExamSchedulePost");
+            context.concept.composition_id === "ExamSchedulePost" ||
+            context.concept.composition_id === "ScholarshipExamPost");
 
         const outOfSafeZone =
           !isFullCanvasMediaBlock &&
@@ -1551,6 +1589,37 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
           </div>
 
           {/* 2. Photo Crop Controls */}
+          {context.concept.composition_id === "ScholarshipExamPost" ? (
+            <div className="editor-panel">
+              <div className="editor-panel-header">
+                <h2 className="editor-panel-title">Tasarım İskeleti</h2>
+              </div>
+              <div className="editor-theme-selector" role="group" aria-label="Tasarım İskeleti">
+                {DESIGN_VARIANT_OPTIONS.map((option) => {
+                  const active = (layoutOverrides.designVariant ?? "top_hero") === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
+                      disabled={readOnly}
+                      aria-pressed={active}
+                      onClick={() => {
+                        setLayoutOverrides((prev) => ({
+                          ...prev,
+                          designVariant: option.value,
+                        }));
+                        setIsDirty(true);
+                      }}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
           <div className="editor-panel">
             <div className="editor-panel-header">
               <h2 className="editor-panel-title">Tema Seçimi</h2>
@@ -1617,7 +1686,8 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             </div>
           ) : null}
 
-          {context.concept.composition_id === "BrandOverlayPost" ? (
+          {context.concept.composition_id === "BrandOverlayPost" ||
+          context.concept.composition_id === "ScholarshipExamPost" ? (
             <div className="editor-panel">
               <div className="editor-panel-header">
                 <h2 className="editor-panel-title">Giydirme Ayarları</h2>
@@ -1630,7 +1700,12 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                       { value: "clean", label: "Saf Giydirme (Perdesiz)" },
                     ] as const
                   ).map((option) => {
-                    const active = (layoutOverrides.overlayMode ?? "themed") === option.value;
+                    const defaultOverlayMode =
+                      context.concept.composition_id === "ScholarshipExamPost"
+                        ? "clean"
+                        : "themed";
+                    const active =
+                      (layoutOverrides.overlayMode ?? defaultOverlayMode) === option.value;
                     return (
                       <button
                         key={option.value}

@@ -5,6 +5,9 @@ export const LAYOUT_OVERRIDES_VERSION = 1 as const;
 export type EditableBlockId =
   | "headline"
   | "subheadline"
+  | "exam_date"
+  | "target_grades"
+  | "badge_text"
   | "media_block"
   | "pill_tags"
   | "footer_logo";
@@ -12,6 +15,9 @@ export type EditableBlockId =
 export const EDITABLE_BLOCK_IDS: readonly EditableBlockId[] = [
   "headline",
   "subheadline",
+  "exam_date",
+  "target_grades",
+  "badge_text",
   "media_block",
   "pill_tags",
   "footer_logo",
@@ -45,6 +51,7 @@ export type ThemeVariant = "navy" | "yellow" | "light";
 export type OverlayMode = "themed" | "clean";
 export type LogoToneOverride = "auto" | "light" | "dark";
 export type FontPreset = "modern" | "poster" | "editorial";
+export type DesignVariant = "top_hero" | "split_left" | "center_stage" | "bottom_band";
 
 export interface LayoutOverrides {
   version: 1;
@@ -54,6 +61,7 @@ export interface LayoutOverrides {
   showContactStrip?: boolean;
   logoTone?: LogoToneOverride;
   fontPreset?: FontPreset;
+  designVariant?: DesignVariant;
   photoCrop?: Partial<PhotoCropOverride>;
   blocks?: Partial<Record<EditableBlockId, Partial<BlockTransformOverride>>>;
 }
@@ -151,6 +159,21 @@ export function resolveFontPreset(
   return "modern";
 }
 
+export function resolveDesignVariant(
+  overrides?: LayoutOverrides | null,
+): DesignVariant {
+  const variant = overrides?.designVariant;
+  if (
+    variant === "top_hero" ||
+    variant === "split_left" ||
+    variant === "center_stage" ||
+    variant === "bottom_band"
+  ) {
+    return variant;
+  }
+  return "top_hero";
+}
+
 export function computeBlockStyle(
   overrides: LayoutOverrides | null | undefined,
   blockId: EditableBlockId,
@@ -166,5 +189,63 @@ export function computeBlockStyle(
   return {
     transform: `translate(${dx}px, ${dy}px) scale(${scale})`,
     transformOrigin: "center center",
+  };
+}
+
+export interface BackgroundPreset {
+  designVariant: DesignVariant;
+  themeVariant: ThemeVariant;
+  logoTone: Exclude<LogoToneOverride, "auto">;
+}
+
+const PRESET_FILENAME_RE =
+  /^(top|split|center|bottom)_(navy|light|yellow)_[^.\\/]+\.[^.\\/]+$/i;
+
+const PREFIX_TO_DESIGN: Record<string, DesignVariant> = {
+  top: "top_hero",
+  split: "split_left",
+  center: "center_stage",
+  bottom: "bottom_band",
+};
+
+const THEME_TO_PRESET: Record<
+  string,
+  { themeVariant: ThemeVariant; logoTone: Exclude<LogoToneOverride, "auto"> }
+> = {
+  navy: { themeVariant: "navy", logoTone: "light" },
+  light: { themeVariant: "light", logoTone: "dark" },
+  yellow: { themeVariant: "yellow", logoTone: "dark" },
+};
+
+/**
+ * `{prefix}_{theme}_{index}.ext` kalıbındaki havuz dosya adından tasarım önayarı çıkarır.
+ * Kalıba uymayan dosya adları için `null` döndürür.
+ */
+export function parseBackgroundPreset(
+  filename: string | null | undefined,
+): BackgroundPreset | null {
+  if (!filename) {
+    return null;
+  }
+  const trimmed = filename.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const baseName = trimmed.split(/[\\/]/).pop() ?? "";
+  const match = PRESET_FILENAME_RE.exec(baseName);
+  if (!match) {
+    return null;
+  }
+  const prefixKey = match[1].toLowerCase();
+  const themeKey = match[2].toLowerCase();
+  const designVariant = PREFIX_TO_DESIGN[prefixKey];
+  const themePreset = THEME_TO_PRESET[themeKey];
+  if (!designVariant || !themePreset) {
+    return null;
+  }
+  return {
+    designVariant,
+    themeVariant: themePreset.themeVariant,
+    logoTone: themePreset.logoTone,
   };
 }

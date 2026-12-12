@@ -581,11 +581,12 @@ def test_sync_four_pilot_manifests_from_templates_dir_is_idempotent(
         "editorial_card_post",
         "exam_schedule_post",
         "branded_reel_video",
+        "scholarship_exam_post",
     }
 
     second_sync = sync_templates(db_conn, TEMPLATES_DIR)
     assert second_sync.errors == []
-    assert len(list_templates(db_conn)) == 4
+    assert len(list_templates(db_conn)) == 5
 
     overlay = get_template(db_conn, "brand_overlay_post")
     assert overlay.media_type == MediaType.POST

@@ -1,0 +1,117 @@
+{
+  "code": "scholarship_exam_post",
+  "name": "Bursluluk & Sınav Başvurusu (Havuzlu)",
+  "version": "1.0.0",
+  "description": "Havuz görseli üzerine 4 farklı tasarım iskeletiyle bursluluk veya deneme sınavı duyurusu basan 1080x1350 dikey post şablonu.",
+  "media_type": "post_image",
+  "renderer_composition_id": "ScholarshipExamPost",
+  "width": 1080,
+  "height": 1350,
+  "fps": 30,
+  "duration_frames": 1,
+  "shared_fields": [
+    {
+      "name": "base_image_path",
+      "label": "Hazır Tasarım Görseli (Opsiyonel — boşsa editörden seçilir)",
+      "type": "asset_path",
+      "required": false,
+      "placeholder": "data/assets/backgrounds/scholarship_exam_post/ornek.jpg"
+    }
+  ],
+  "text_fields": [
+    {
+      "name": "caption_hook",
+      "label": "Açıklama Kanca Cümlesi",
+      "type": "textarea",
+      "max_chars": 120,
+      "required": true,
+      "placeholder": "Bursluluk sınavımızda yerinizi şimdiden ayırtın, avantajlı kayıt fırsatlarını kaçırmayın!"
+    },
+    {
+      "name": "headline",
+      "label": "Ana Başlık",
+      "type": "text",
+      "max_chars": 42,
+      "required": true,
+      "placeholder": "BURSLULUK SINAVI"
+    },
+    {
+      "name": "exam_date",
+      "label": "Sınav Tarihi",
+      "type": "text",
+      "max_chars": 32,
+      "required": true,
+      "placeholder": "16 - 17 OCAK"
+    },
+    {
+      "name": "exam_days",
+      "label": "Sınav Günleri",
+      "type": "text",
+      "max_chars": 32,
+      "required": false,
+      "placeholder": "Cumartesi - Pazar"
+    },
+    {
+      "name": "target_grades",
+      "label": "Hedef Sınıflar",
+      "type": "text",
+      "max_chars": 50,
+      "required": false,
+      "placeholder": "4, 5, 6, 7, 9, 10 ve 11. Sınıflar"
+    },
+    {
+      "name": "badge_text",
+      "label": "Ödül / Vurgu Rozeti",
+      "type": "text",
+      "max_chars": 36,
+      "required": false,
+      "placeholder": "1.YE SÜRPRİZ TABLET HEDİYE!"
+    },
+    {
+      "name": "cta_text",
+      "label": "Başvuru Çağrı Metni",
+      "type": "text",
+      "max_chars": 40,
+      "required": false,
+      "placeholder": "Başvuru için Hemen Bizi Arayın!"
+    }
+  ],
+  "branch_bindings": [
+    "logo_path",
+    "logo_dark_path",
+    "display_name",
+    "brand_tagline",
+    "phone_primary",
+    "phone_secondary",
+    "application_url",
+    "address"
+  ],
+  "caption_rules": {
+    "include_contact_block": true,
+    "include_address": true,
+    "include_brand_tagline": true,
+    "max_hashtags": 6
+  },
+  "editor": {
+    "enabled": true,
+    "editable_blocks": [
+      "headline",
+      "exam_date",
+      "target_grades",
+      "badge_text",
+      "media_block",
+      "footer_logo"
+    ],
+    "photo_orientation": "portrait",
+    "default_stock_queries": [
+      "happy high school student studying portrait",
+      "students exam classroom vertical",
+      "university campus library portrait"
+    ],
+    "target_frame_width": 1080,
+    "target_frame_height": 1350
+  },
+  "reference_screenshots": [],
+  "overflow_validated": false,
+  "is_active": false
+}

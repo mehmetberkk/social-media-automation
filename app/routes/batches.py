@@ -21,7 +21,14 @@ from app.routes._uploads import (
     has_uploaded_file,
     save_upload_file,
 )
-from app.services.background_pool import assign_background_for_job
+from app.services.background_pool import (
+    assign_background_for_job,
+    bind_manual_background_for_job,
+    has_manual_background_image,
+    list_concept_backgrounds,
+    order_pool_for_batch,
+    parse_background_preset,
+)
 from app.services.branch_service import (
     BranchAccount,
     BranchServiceError,
@@ -656,13 +663,46 @@ async def create_batch_submit(
             )
             batch_id = int(cursor.lastrowid)
 
-            for branch_id in selected_ids:
+            pool_files = (
+                order_pool_for_batch(
+                    list_concept_backgrounds(
+                        manifest.code,
+                        backgrounds_dir=ctx.backgrounds_dir,
+                    )
+                )
+                if not has_manual_background_image(shared_params)
+                else []
+            )
+
+            for idx, branch_id in enumerate(selected_ids):
+                chosen_path = (
+                    pool_files[idx % len(pool_files)] if pool_files else None
+                )
+                preset = (
+                    parse_background_preset(chosen_path.name)
+                    if chosen_path is not None
+                    else None
+                )
+                initial_layout_overrides_json = (
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "designVariant": preset["designVariant"],
+                            "themeVariant": preset["themeVariant"],
+                            "logoTone": preset["logoTone"],
+                            "overlayMode": "clean",
+                        },
+                        ensure_ascii=False,
+                    )
+                    if preset is not None
+                    else "{}"
+                )
                 job_cursor = conn.execute(
                     """
                     INSERT INTO content_jobs (
                         batch_id, branch_id, status, text_fields, caption, hashtags,
-                        generated_props_json, revision, status_history, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        generated_props_json, layout_overrides_json, revision, status_history, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         batch_id,
@@ -672,6 +712,7 @@ async def create_batch_submit(
                         "",
                         "[]",
                         "{}",
+                        initial_layout_overrides_json,
                         0,
                         "[]",
                         now_iso,
@@ -679,12 +720,23 @@ async def create_batch_submit(
                     ),
                 )
                 job_id = int(job_cursor.lastrowid)
-                assign_background_for_job(
-                    conn,
-                    job_id=job_id,
-                    concept_code=manifest.code,
-                    shared_params=shared_params,
-                )
+                if chosen_path is not None:
+                    bind_manual_background_for_job(
+                        conn,
+                        job_id=job_id,
+                        concept_code=manifest.code,
+                        image_path=chosen_path,
+                        selection_source="manual_pool",
+                        backgrounds_dir=ctx.backgrounds_dir,
+                    )
+                else:
+                    assign_background_for_job(
+                        conn,
+                        job_id=job_id,
+                        concept_code=manifest.code,
+                        shared_params=shared_params,
+                        backgrounds_dir=ctx.backgrounds_dir,
+                    )
 
         try:
             ctx.variation_service.generate_for_batch(conn, batch_id)

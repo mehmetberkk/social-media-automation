@@ -543,3 +543,23 @@ def test_editor_draft_saves_font_preset_poster(studio) -> None:
     saved = json.loads(_row(db_path, job_id)["layout_overrides_json"])
     assert saved["fontPreset"] == "poster"
 
+
+def test_editor_draft_saves_design_variant_split_left(studio) -> None:
+    client, db_path = studio
+    job_id, _ = _seed_job(db_path, status=JobStatus.RENDER_EDILDI)
+
+    response = client.post(
+        f"/api/jobs/{job_id}/editor-draft",
+        json=_draft_body(
+            layout_overrides={
+                "version": 1,
+                "designVariant": "split_left",
+            }
+        ),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["layout_overrides"]["designVariant"] == "split_left"
+    saved = json.loads(_row(db_path, job_id)["layout_overrides_json"])
+    assert saved["designVariant"] == "split_left"
+
