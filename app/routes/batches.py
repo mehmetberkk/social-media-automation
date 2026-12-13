@@ -165,6 +165,14 @@ def validate_editor_text_edit(
     return cleaned, caption_text, None
 
 
+class BatchFormValidationError(ValueError):
+    """Parti formu alan doğrulama hatası (field_errors haritası ile)."""
+
+    def __init__(self, message: str, *, field_errors: dict[str, str] | None = None) -> None:
+        super().__init__(message)
+        self.field_errors: dict[str, str] = field_errors or {}
+
+
 def _default_shared_params(manifest: ConceptManifest) -> dict[str, Any]:
     defaults: dict[str, Any] = {}
     for field in manifest.shared_fields:
@@ -455,6 +463,262 @@ def get_template_fields_partial(
     )
 
 
+async def parse_batch_shared_params(
+    manifest: ConceptManifest,
+    form: Any,
+    ctx: AppContext,
+    shared_params: dict[str, Any],
+) -> dict[str, Any]:
+    """FormData içindeki ortak şablon alanlarını ve yüklenen dosyaları doğrular."""
+    for field in manifest.shared_fields:
+        text_key = f"shared__{field.name}"
+        file_key = f"shared_file__{field.name}"
+        multi_file_key = f"shared_files__{field.name}"
+
+        try:
+            if field.type == "bool":
+                raw_bool = form.get(text_key)
+                if raw_bool is None:
+                    shared_params[field.name] = False
+                elif isinstance(raw_bool, str):
+                    shared_params[field.name] = raw_bool.strip().lower() not in (
+                        "false",
+                        "0",
+                        "no",
+                        "off",
+                        "",
+                    )
+                else:
+                    shared_params[field.name] = True
+            elif field.type == "integer":
+                raw_val = str(form.get(text_key) or "").strip()
+                if raw_val:
+                    try:
+                        shared_params[field.name] = int(raw_val)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"'{field.label}' alanı geçerli bir tam sayı olmalıdır."
+                        ) from exc
+                elif field.required:
+                    raise ValueError(f"'{field.label}' alanı zorunludur.")
+                else:
+                    shared_params[field.name] = None
+            elif field.type == "json":
+                raw_val = str(form.get(text_key) or "").strip()
+                if not raw_val:
+                    if field.required:
+                        raise ValueError(f"'{field.label}' (JSON) alanı zorunludur.")
+                    shared_params[field.name] = []
+                else:
+                    try:
+                        shared_params[field.name] = json.loads(raw_val)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(
+                            f"'{field.label}' geçerli bir JSON formatında olmalıdır: {exc}"
+                        ) from exc
+            elif field.type == "asset_path":
+                upload_candidate = form.get(file_key)
+                if not isinstance(upload_candidate, StarletteUploadFile):
+                    direct_candidate = form.get(text_key)
+                    upload_candidate = (
+                        direct_candidate
+                        if isinstance(direct_candidate, StarletteUploadFile)
+                        else None
+                    )
+                if isinstance(upload_candidate, StarletteUploadFile) and has_uploaded_file(
+                    upload_candidate
+                ):
+                    saved_path = await save_upload_file(
+                        upload_candidate,
+                        ctx.campaign_assets_dir,
+                        prefix=f"{manifest.code}_{field.name}",
+                        allowed_extensions=CAMPAIGN_ASSET_EXTENSIONS,
+                        base_dir=ctx.base_dir,
+                    )
+                    shared_params[field.name] = saved_path
+                else:
+                    raw_path = form.get(text_key)
+                    val_str = raw_path.strip() if isinstance(raw_path, str) else ""
+                    if field.required and not val_str:
+                        raise ValueError(
+                            f"'{field.label}' dosyası yüklenmeli veya yolu belirtilmelidir."
+                        )
+                    shared_params[field.name] = val_str
+            elif field.type == "asset_list":
+                saved_paths: list[str] = []
+                for candidate in (
+                    *form.getlist(multi_file_key),
+                    *form.getlist(text_key),
+                ):
+                    if isinstance(candidate, StarletteUploadFile) and has_uploaded_file(
+                        candidate
+                    ):
+                        saved = await save_upload_file(
+                            candidate,
+                            ctx.campaign_assets_dir,
+                            prefix=f"{manifest.code}_{field.name}",
+                            allowed_extensions=CAMPAIGN_ASSET_EXTENSIONS,
+                            base_dir=ctx.base_dir,
+                        )
+                        saved_paths.append(saved)
+                    elif isinstance(candidate, str) and candidate.strip():
+                        for line in candidate.splitlines():
+                            cleaned = line.strip()
+                            if cleaned:
+                                saved_paths.append(cleaned)
+                if field.required and not saved_paths:
+                    raise ValueError(
+                        f"'{field.label}' için en az bir dosya eklenmelidir."
+                    )
+                shared_params[field.name] = saved_paths
+            else:
+                raw_val = form.get(text_key)
+                val_str = raw_val.strip() if isinstance(raw_val, str) else ""
+                if field.required and not val_str:
+                    raise ValueError(f"'{field.label}' alanı zorunludur.")
+                if field.max_chars and len(val_str) > field.max_chars:
+                    raise ValueError(
+                        f"'{field.label}' en fazla {field.max_chars} karakter olabilir."
+                    )
+                if field.type == "select" and val_str and val_str not in field.options:
+                    raise ValueError(
+                        f"'{field.label}' için geçersiz seçim: '{val_str}'."
+                    )
+                shared_params[field.name] = val_str
+        except (UploadValidationError, ValueError) as exc:
+            raise BatchFormValidationError(
+                str(exc),
+                field_errors={text_key: str(exc)},
+            ) from exc
+
+    return shared_params
+
+
+def create_batch_and_generate(
+    conn: sqlite3.Connection,
+    ctx: AppContext,
+    *,
+    manifest: ConceptManifest,
+    target_date: date,
+    shared_params: dict[str, Any],
+    selected_ids: list[int],
+) -> int:
+    """Kampanya partisini, iş satırlarını, havuz atamalarını ve metin varyasyonlarını üretir."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO campaign_batches (
+                concept_code, concept_version, target_date, shared_params, created_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                manifest.code,
+                manifest.version,
+                target_date.isoformat(),
+                json.dumps(shared_params, ensure_ascii=False),
+                now_iso,
+            ),
+        )
+        batch_id = int(cursor.lastrowid)
+
+        pool_files = (
+            order_pool_for_batch(
+                list_concept_backgrounds(
+                    manifest.code,
+                    backgrounds_dir=ctx.backgrounds_dir,
+                )
+            )
+            if not has_manual_background_image(shared_params)
+            else []
+        )
+
+        for idx, branch_id in enumerate(selected_ids):
+            chosen_path = (
+                pool_files[idx % len(pool_files)] if pool_files else None
+            )
+            preset = (
+                parse_background_preset(chosen_path.name)
+                if chosen_path is not None
+                else None
+            )
+            initial_layout_overrides_json = (
+                json.dumps(
+                    {
+                        "version": 1,
+                        "designVariant": preset["designVariant"],
+                        "themeVariant": preset["themeVariant"],
+                        "logoTone": preset["logoTone"],
+                        "overlayMode": "clean",
+                    },
+                    ensure_ascii=False,
+                )
+                if preset is not None
+                else "{}"
+            )
+            job_cursor = conn.execute(
+                """
+                INSERT INTO content_jobs (
+                    batch_id, branch_id, status, text_fields, caption, hashtags,
+                    generated_props_json, layout_overrides_json, revision, status_history, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    batch_id,
+                    branch_id,
+                    JobStatus.TASLAK.value,
+                    "{}",
+                    "",
+                    "[]",
+                    "{}",
+                    initial_layout_overrides_json,
+                    0,
+                    "[]",
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            job_id = int(job_cursor.lastrowid)
+            if chosen_path is not None:
+                bind_manual_background_for_job(
+                    conn,
+                    job_id=job_id,
+                    concept_code=manifest.code,
+                    image_path=chosen_path,
+                    selection_source="manual_pool",
+                    backgrounds_dir=ctx.backgrounds_dir,
+                )
+            else:
+                assign_background_for_job(
+                    conn,
+                    job_id=job_id,
+                    concept_code=manifest.code,
+                    shared_params=shared_params,
+                    backgrounds_dir=ctx.backgrounds_dir,
+                )
+
+    try:
+        ctx.variation_service.generate_for_batch(conn, batch_id)
+    except Exception as exc:
+        err_msg = (
+            f"LLM servisine erişilemedi veya metin üretimi başarısız oldu: {exc}. "
+            "Dinamik metin alanlarını aşağıdan elle doldurup kaydedebilirsiniz."
+        )
+        err_ts = datetime.now(timezone.utc).isoformat()
+        with conn:
+            conn.execute(
+                """
+                UPDATE content_jobs
+                SET error_message = ?,
+                    error_log = ?,
+                    updated_at = ?
+                WHERE batch_id = ? AND status = ?
+                """,
+                (err_msg, err_msg, err_ts, batch_id, JobStatus.TASLAK.value),
+            )
+    return batch_id
+
+
 @router.post("", response_model=None)
 async def create_batch_submit(
     request: Request,
@@ -503,109 +767,7 @@ async def create_batch_submit(
 
     if manifest is not None and error_message is None:
         try:
-            for field in manifest.shared_fields:
-                text_key = f"shared__{field.name}"
-                file_key = f"shared_file__{field.name}"
-                multi_file_key = f"shared_files__{field.name}"
-
-                if field.type == "bool":
-                    shared_params[field.name] = form.get(text_key) is not None
-                elif field.type == "integer":
-                    raw_val = str(form.get(text_key) or "").strip()
-                    if raw_val:
-                        try:
-                            shared_params[field.name] = int(raw_val)
-                        except ValueError as exc:
-                            raise ValueError(
-                                f"'{field.label}' alanı geçerli bir tam sayı olmalıdır."
-                            ) from exc
-                    elif field.required:
-                        raise ValueError(f"'{field.label}' alanı zorunludur.")
-                    else:
-                        shared_params[field.name] = None
-                elif field.type == "json":
-                    raw_val = str(form.get(text_key) or "").strip()
-                    if not raw_val:
-                        if field.required:
-                            raise ValueError(f"'{field.label}' (JSON) alanı zorunludur.")
-                        shared_params[field.name] = []
-                    else:
-                        try:
-                            shared_params[field.name] = json.loads(raw_val)
-                        except json.JSONDecodeError as exc:
-                            raise ValueError(
-                                f"'{field.label}' geçerli bir JSON formatında olmalıdır: {exc}"
-                            ) from exc
-                elif field.type == "asset_path":
-                    upload_candidate = form.get(file_key)
-                    if not isinstance(upload_candidate, StarletteUploadFile):
-                        direct_candidate = form.get(text_key)
-                        upload_candidate = (
-                            direct_candidate
-                            if isinstance(direct_candidate, StarletteUploadFile)
-                            else None
-                        )
-                    if isinstance(upload_candidate, StarletteUploadFile) and has_uploaded_file(
-                        upload_candidate
-                    ):
-                        saved_path = await save_upload_file(
-                            upload_candidate,
-                            ctx.campaign_assets_dir,
-                            prefix=f"{manifest.code}_{field.name}",
-                            allowed_extensions=CAMPAIGN_ASSET_EXTENSIONS,
-                            base_dir=ctx.base_dir,
-                        )
-                        shared_params[field.name] = saved_path
-                    else:
-                        raw_path = form.get(text_key)
-                        val_str = raw_path.strip() if isinstance(raw_path, str) else ""
-                        if field.required and not val_str:
-                            raise ValueError(
-                                f"'{field.label}' dosyası yüklenmeli veya yolu belirtilmelidir."
-                            )
-                        shared_params[field.name] = val_str
-                elif field.type == "asset_list":
-                    saved_paths: list[str] = []
-                    for candidate in (
-                        *form.getlist(multi_file_key),
-                        *form.getlist(text_key),
-                    ):
-                        if isinstance(candidate, StarletteUploadFile) and has_uploaded_file(
-                            candidate
-                        ):
-                            saved = await save_upload_file(
-                                candidate,
-                                ctx.campaign_assets_dir,
-                                prefix=f"{manifest.code}_{field.name}",
-                                allowed_extensions=CAMPAIGN_ASSET_EXTENSIONS,
-                                base_dir=ctx.base_dir,
-                            )
-                            saved_paths.append(saved)
-                        elif isinstance(candidate, str) and candidate.strip():
-                            for line in candidate.splitlines():
-                                cleaned = line.strip()
-                                if cleaned:
-                                    saved_paths.append(cleaned)
-                    if field.required and not saved_paths:
-                        raise ValueError(
-                            f"'{field.label}' için en az bir dosya eklenmelidir."
-                        )
-                    shared_params[field.name] = saved_paths
-                else:
-                    raw_val = form.get(text_key)
-                    val_str = raw_val.strip() if isinstance(raw_val, str) else ""
-                    if field.required and not val_str:
-                        raise ValueError(f"'{field.label}' alanı zorunludur.")
-                    if field.max_chars and len(val_str) > field.max_chars:
-                        raise ValueError(
-                            f"'{field.label}' en fazla {field.max_chars} karakter olabilir."
-                        )
-                    if field.type == "select" and val_str and val_str not in field.options:
-                        raise ValueError(
-                            f"'{field.label}' için geçersiz seçim: '{val_str}'."
-                        )
-                    shared_params[field.name] = val_str
-
+            await parse_batch_shared_params(manifest, form, ctx, shared_params)
             with open_db(ctx) as conn:
                 validate_branches_for_batch(
                     conn,
@@ -644,119 +806,15 @@ async def create_batch_submit(
             status_code=400,
         )
 
-    now_iso = datetime.now(timezone.utc).isoformat()
     with open_db(ctx) as conn:
-        with conn:
-            cursor = conn.execute(
-                """
-                INSERT INTO campaign_batches (
-                    concept_code, concept_version, target_date, shared_params, created_at
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    manifest.code,
-                    manifest.version,
-                    target_date.isoformat(),
-                    json.dumps(shared_params, ensure_ascii=False),
-                    now_iso,
-                ),
-            )
-            batch_id = int(cursor.lastrowid)
-
-            pool_files = (
-                order_pool_for_batch(
-                    list_concept_backgrounds(
-                        manifest.code,
-                        backgrounds_dir=ctx.backgrounds_dir,
-                    )
-                )
-                if not has_manual_background_image(shared_params)
-                else []
-            )
-
-            for idx, branch_id in enumerate(selected_ids):
-                chosen_path = (
-                    pool_files[idx % len(pool_files)] if pool_files else None
-                )
-                preset = (
-                    parse_background_preset(chosen_path.name)
-                    if chosen_path is not None
-                    else None
-                )
-                initial_layout_overrides_json = (
-                    json.dumps(
-                        {
-                            "version": 1,
-                            "designVariant": preset["designVariant"],
-                            "themeVariant": preset["themeVariant"],
-                            "logoTone": preset["logoTone"],
-                            "overlayMode": "clean",
-                        },
-                        ensure_ascii=False,
-                    )
-                    if preset is not None
-                    else "{}"
-                )
-                job_cursor = conn.execute(
-                    """
-                    INSERT INTO content_jobs (
-                        batch_id, branch_id, status, text_fields, caption, hashtags,
-                        generated_props_json, layout_overrides_json, revision, status_history, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        batch_id,
-                        branch_id,
-                        JobStatus.TASLAK.value,
-                        "{}",
-                        "",
-                        "[]",
-                        "{}",
-                        initial_layout_overrides_json,
-                        0,
-                        "[]",
-                        now_iso,
-                        now_iso,
-                    ),
-                )
-                job_id = int(job_cursor.lastrowid)
-                if chosen_path is not None:
-                    bind_manual_background_for_job(
-                        conn,
-                        job_id=job_id,
-                        concept_code=manifest.code,
-                        image_path=chosen_path,
-                        selection_source="manual_pool",
-                        backgrounds_dir=ctx.backgrounds_dir,
-                    )
-                else:
-                    assign_background_for_job(
-                        conn,
-                        job_id=job_id,
-                        concept_code=manifest.code,
-                        shared_params=shared_params,
-                        backgrounds_dir=ctx.backgrounds_dir,
-                    )
-
-        try:
-            ctx.variation_service.generate_for_batch(conn, batch_id)
-        except Exception as exc:
-            err_msg = (
-                f"LLM servisine erişilemedi veya metin üretimi başarısız oldu: {exc}. "
-                "Dinamik metin alanlarını aşağıdan elle doldurup kaydedebilirsiniz."
-            )
-            err_ts = datetime.now(timezone.utc).isoformat()
-            with conn:
-                conn.execute(
-                    """
-                    UPDATE content_jobs
-                    SET error_message = ?,
-                        error_log = ?,
-                        updated_at = ?
-                    WHERE batch_id = ? AND status = ?
-                    """,
-                    (err_msg, err_msg, err_ts, batch_id, JobStatus.TASLAK.value),
-                )
+        batch_id = create_batch_and_generate(
+            conn,
+            ctx,
+            manifest=manifest,
+            target_date=target_date,
+            shared_params=shared_params,
+            selected_ids=selected_ids,
+        )
     return RedirectResponse(url=f"/batches/{batch_id}", status_code=303)
 
 
@@ -844,6 +902,248 @@ def batch_queue_status_partial(
             "summary": summary,
         },
     )
+
+
+def apply_batch_job_save(
+    conn: sqlite3.Connection,
+    *,
+    batch: CampaignBatch,
+    manifest: ConceptManifest,
+    job: ContentJob,
+    branch: BranchAccount,
+    cleaned_fields: dict[str, str],
+    caption_text: str,
+) -> ContentJob:
+    """Doğrulanmış metin alanlarını ve durum geçişini kalıcılaştırır."""
+    timestamp = datetime.now(timezone.utc)
+    recorded_transitions: list[tuple[JobStatus, JobStatus, str]] = []
+    if job.status in (JobStatus.TASLAK, JobStatus.REVIZE_GEREKLI, JobStatus.HATA):
+        working_job = job.transition_to(
+            JobStatus.METIN_HAZIR,
+            note="Operatör tarafından elle düzenlendi.",
+            now=timestamp,
+        )
+        recorded_transitions.append(
+            (job.status, JobStatus.METIN_HAZIR, "Operatör tarafından elle düzenlendi.")
+        )
+    elif job.status in (
+        JobStatus.RENDER_EDILDI,
+        JobStatus.ONAYLANDI,
+        JobStatus.PAYLASILDI,
+    ):
+        working_job = job.transition_to(
+            JobStatus.REVIZE_GEREKLI,
+            by_operator=True,
+            note="Operatör metni yeniden düzenledi.",
+            now=timestamp,
+        ).transition_to(
+            JobStatus.METIN_HAZIR,
+            note="Operatör tarafından elle düzenlendi.",
+            now=timestamp,
+        )
+        recorded_transitions.append(
+            (job.status, JobStatus.REVIZE_GEREKLI, "Operatör metni yeniden düzenledi.")
+        )
+        recorded_transitions.append(
+            (
+                JobStatus.REVIZE_GEREKLI,
+                JobStatus.METIN_HAZIR,
+                "Operatör tarafından elle düzenlendi.",
+            )
+        )
+    else:
+        working_job = job.model_copy(update={"updated_at": timestamp})
+
+    validated_output = VariationOutput(
+        text_fields=cleaned_fields,
+        caption_body=caption_text,
+        hashtags=working_job.hashtags,
+    )
+    generated_props = build_generated_props(
+        branch,
+        manifest,
+        batch.shared_params,
+        validated_output,
+        caption_text,
+    )
+
+    updated_job = working_job.model_copy(
+        update={
+            "text_fields": cleaned_fields,
+            "caption": caption_text,
+            "generated_props": generated_props,
+            "error_message": None,
+            "error_log": None,
+        }
+    )
+    _persist_edited_job(
+        conn,
+        updated_job,
+        transitions=recorded_transitions,
+        actor="operator",
+    )
+    return updated_job
+
+
+def perform_regenerate_job(
+    conn: sqlite3.Connection,
+    ctx: AppContext,
+    batch_id: int,
+    job_id: int,
+) -> tuple[CampaignBatch, ConceptManifest, BranchAccount, ContentJob, str | None, str | None]:
+    """Tek bir iş için metin varyasyonunu yeniden üretir."""
+    batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
+    row = conn.execute(
+        "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
+        (job_id, batch_id),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"İş bulunamadı (job_id={job_id}).")
+
+    card_error: str | None = None
+    saved_notice: str | None = None
+    try:
+        result = ctx.variation_service.generate_for_job(conn, job_id)
+        job_out = result.job
+        branch = get_branch(conn, result.branch_id)
+        card_error = result.error if not result.succeeded else None
+        saved_notice = "Yeni varyasyon üretildi ✓" if result.succeeded else None
+    except InvalidTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        err_msg = (
+            f"LLM servisine erişilemedi veya metin üretilemedi: {exc}. "
+            "Alanları elle doldurup Metni Kaydet ile devam edebilirsiniz."
+        )
+        err_ts = datetime.now(timezone.utc).isoformat()
+        with conn:
+            conn.execute(
+                """
+                UPDATE content_jobs
+                SET error_message = ?,
+                    error_log = ?,
+                    updated_at = ?
+                WHERE id = ? AND batch_id = ?
+                """,
+                (err_msg, err_msg, err_ts, job_id, batch_id),
+            )
+        updated_row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
+            (job_id, batch_id),
+        ).fetchone()
+        job_out = ContentJob.from_row(updated_row)
+        branch = get_branch(conn, job_out.branch_id)
+        card_error = err_msg
+    return batch, manifest, branch, job_out, card_error, saved_notice
+
+
+def perform_approve_all_batch_jobs(conn: sqlite3.Connection, batch_id: int) -> int:
+    """Partideki tüm RENDER_EDILDI işleri ONAYLANDI durumuna geçirir ve onaylanan sayıyı döndürür."""
+    _load_batch_and_manifest(conn, batch_id)
+    rows = conn.execute(
+        "SELECT * FROM content_jobs WHERE batch_id = ? AND status = ? ORDER BY id ASC",
+        (batch_id, JobStatus.RENDER_EDILDI.value),
+    ).fetchall()
+    timestamp = datetime.now(timezone.utc)
+    approved_count = 0
+    for row in rows:
+        job = ContentJob.from_row(row)
+        try:
+            updated = job.transition_to(
+                JobStatus.ONAYLANDI,
+                by_operator=True,
+                note="Parti görünümünden toplu onaylandı.",
+                now=timestamp,
+            )
+        except InvalidTransitionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        _persist_edited_job(
+            conn,
+            updated,
+            transitions=[
+                (
+                    JobStatus.RENDER_EDILDI,
+                    JobStatus.ONAYLANDI,
+                    "Parti görünümünden toplu onaylandı.",
+                )
+            ],
+            actor="operator",
+        )
+        approved_count += 1
+    return approved_count
+
+
+def perform_retry_batch_job(
+    conn: sqlite3.Connection,
+    ctx: AppContext,
+    batch_id: int,
+    job_id: int,
+) -> tuple[CampaignBatch, ConceptManifest, BranchAccount, ContentJob]:
+    """HATA durumundaki tek işi render kuyruğuna yeniden alır."""
+    batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
+    row = conn.execute(
+        "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
+        (job_id, batch_id),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"İş bulunamadı (job_id={job_id}).")
+
+    job = ContentJob.from_row(row)
+    if job.status != JobStatus.HATA:
+        raise HTTPException(
+            status_code=409,
+            detail="Yalnızca HATA durumundaki işler tekrar denenebilir.",
+        )
+
+    try:
+        ctx.render_worker.enqueue_job(conn, job_id, by_operator=True)
+    except InvalidTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RenderError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    updated_row = conn.execute(
+        "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
+        (job_id, batch_id),
+    ).fetchone()
+    updated_job = ContentJob.from_row(updated_row)
+    branch = get_branch(conn, updated_job.branch_id)
+    return batch, manifest, branch, updated_job
+
+
+def perform_enqueue_batch_jobs(
+    conn: sqlite3.Connection,
+    ctx: AppContext,
+    batch_id: int,
+    selected_job_ids: list[int] | None = None,
+) -> list[int]:
+    """Partideki hazır/seçili işleri render kuyruğuna alır ve kuyruğa eklenen ID listesini döndürür."""
+    _load_batch_and_manifest(conn, batch_id)
+    target_ids = list(selected_job_ids or [])
+    if not target_ids:
+        rows = conn.execute(
+            "SELECT id FROM content_jobs WHERE batch_id = ? AND status = ? ORDER BY id ASC",
+            (batch_id, JobStatus.METIN_HAZIR.value),
+        ).fetchall()
+        target_ids = [int(row["id"]) for row in rows]
+
+    enqueued_ids: list[int] = []
+    for jid in target_ids:
+        row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
+            (jid, batch_id),
+        ).fetchone()
+        if row is None:
+            continue
+        job = ContentJob.from_row(row)
+        if job.status not in (JobStatus.METIN_HAZIR, JobStatus.HATA):
+            continue
+        try:
+            ctx.render_worker.enqueue_job(conn, jid, by_operator=True)
+            enqueued_ids.append(jid)
+        except (InvalidTransitionError, RenderError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return enqueued_ids
 
 
 @router.post("/{batch_id}/jobs/{job_id}/save", response_model=None)
@@ -956,72 +1256,14 @@ async def save_job_text_fields(
                 )
             raise HTTPException(status_code=400, detail=validation_error)
 
-        timestamp = datetime.now(timezone.utc)
-        recorded_transitions: list[tuple[JobStatus, JobStatus, str]] = []
-        if job.status in (JobStatus.TASLAK, JobStatus.REVIZE_GEREKLI, JobStatus.HATA):
-            working_job = job.transition_to(
-                JobStatus.METIN_HAZIR,
-                note="Operatör tarafından elle düzenlendi.",
-                now=timestamp,
-            )
-            recorded_transitions.append(
-                (job.status, JobStatus.METIN_HAZIR, "Operatör tarafından elle düzenlendi.")
-            )
-        elif job.status in (
-            JobStatus.RENDER_EDILDI,
-            JobStatus.ONAYLANDI,
-            JobStatus.PAYLASILDI,
-        ):
-            working_job = job.transition_to(
-                JobStatus.REVIZE_GEREKLI,
-                by_operator=True,
-                note="Operatör metni yeniden düzenledi.",
-                now=timestamp,
-            ).transition_to(
-                JobStatus.METIN_HAZIR,
-                note="Operatör tarafından elle düzenlendi.",
-                now=timestamp,
-            )
-            recorded_transitions.append(
-                (job.status, JobStatus.REVIZE_GEREKLI, "Operatör metni yeniden düzenledi.")
-            )
-            recorded_transitions.append(
-                (
-                    JobStatus.REVIZE_GEREKLI,
-                    JobStatus.METIN_HAZIR,
-                    "Operatör tarafından elle düzenlendi.",
-                )
-            )
-        else:
-            working_job = job.model_copy(update={"updated_at": timestamp})
-
-        validated_output = VariationOutput(
-            text_fields=cleaned_fields,
-            caption_body=caption_text,
-            hashtags=working_job.hashtags,
-        )
-        generated_props = build_generated_props(
-            branch,
-            manifest,
-            batch.shared_params,
-            validated_output,
-            caption_text,
-        )
-
-        updated_job = working_job.model_copy(
-            update={
-                "text_fields": cleaned_fields,
-                "caption": caption_text,
-                "generated_props": generated_props,
-                "error_message": None,
-                "error_log": None,
-            }
-        )
-        _persist_edited_job(
+        updated_job = apply_batch_job_save(
             conn,
-            updated_job,
-            transitions=recorded_transitions,
-            actor="operator",
+            batch=batch,
+            manifest=manifest,
+            job=job,
+            branch=branch,
+            cleaned_fields=cleaned_fields,
+            caption_text=caption_text,
         )
 
     if request.headers.get("HX-Request") == "true":
@@ -1049,48 +1291,9 @@ def regenerate_single_job(
 ) -> Response:
     """Tek bir şube için kopya-korumalı ajan metin yeniden üretimi yapar."""
     with open_db(ctx) as conn:
-        batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
-        row = conn.execute(
-            "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
-            (job_id, batch_id),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail=f"İş bulunamadı (job_id={job_id}).")
-
-        card_error: str | None = None
-        saved_notice: str | None = None
-        try:
-            result = ctx.variation_service.generate_for_job(conn, job_id)
-            job_out = result.job
-            branch = get_branch(conn, result.branch_id)
-            card_error = result.error if not result.succeeded else None
-            saved_notice = "Yeni varyasyon üretildi ✓" if result.succeeded else None
-        except InvalidTransitionError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except Exception as exc:
-            err_msg = (
-                f"LLM servisine erişilemedi veya metin üretilemedi: {exc}. "
-                "Alanları elle doldurup Metni Kaydet ile devam edebilirsiniz."
-            )
-            err_ts = datetime.now(timezone.utc).isoformat()
-            with conn:
-                conn.execute(
-                    """
-                    UPDATE content_jobs
-                    SET error_message = ?,
-                        error_log = ?,
-                        updated_at = ?
-                    WHERE id = ? AND batch_id = ?
-                    """,
-                    (err_msg, err_msg, err_ts, job_id, batch_id),
-                )
-            updated_row = conn.execute(
-                "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
-                (job_id, batch_id),
-            ).fetchone()
-            job_out = ContentJob.from_row(updated_row)
-            branch = get_branch(conn, job_out.branch_id)
-            card_error = err_msg
+        batch, manifest, branch, job_out, card_error, saved_notice = perform_regenerate_job(
+            conn, ctx, batch_id, job_id
+        )
 
     if request.headers.get("HX-Request") == "true":
         return ctx.jinja.TemplateResponse(
@@ -1115,35 +1318,7 @@ def approve_all_batch_jobs(
 ) -> Response:
     """Partideki tüm RENDER_EDILDI işleri operatör onayıyla ONAYLANDI durumuna geçirir."""
     with open_db(ctx) as conn:
-        _load_batch_and_manifest(conn, batch_id)
-        rows = conn.execute(
-            "SELECT * FROM content_jobs WHERE batch_id = ? AND status = ? ORDER BY id ASC",
-            (batch_id, JobStatus.RENDER_EDILDI.value),
-        ).fetchall()
-        timestamp = datetime.now(timezone.utc)
-        for row in rows:
-            job = ContentJob.from_row(row)
-            try:
-                updated = job.transition_to(
-                    JobStatus.ONAYLANDI,
-                    by_operator=True,
-                    note="Parti görünümünden toplu onaylandı.",
-                    now=timestamp,
-                )
-            except InvalidTransitionError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            _persist_edited_job(
-                conn,
-                updated,
-                transitions=[
-                    (
-                        JobStatus.RENDER_EDILDI,
-                        JobStatus.ONAYLANDI,
-                        "Parti görünümünden toplu onaylandı.",
-                    )
-                ],
-                actor="operator",
-            )
+        perform_approve_all_batch_jobs(conn, batch_id)
     return RedirectResponse(url=f"/batches/{batch_id}", status_code=303)
 
 
@@ -1156,35 +1331,11 @@ def retry_single_job(
 ) -> Response:
     """HATA durumundaki tek bir işi diğer işleri etkilemeden yeniden render kuyruğuna ekler."""
     with open_db(ctx) as conn:
-        batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
-        row = conn.execute(
-            "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
-            (job_id, batch_id),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail=f"İş bulunamadı (job_id={job_id}).")
-
-        job = ContentJob.from_row(row)
-        if job.status != JobStatus.HATA:
-            raise HTTPException(
-                status_code=409,
-                detail="Yalnızca HATA durumundaki işler tekrar denenebilir.",
-            )
-
-        try:
-            ctx.render_worker.enqueue_job(conn, job_id, by_operator=True)
-        except InvalidTransitionError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except RenderError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        batch, manifest, branch, updated_job = perform_retry_batch_job(
+            conn, ctx, batch_id, job_id
+        )
 
         if request.headers.get("HX-Request") == "true":
-            updated_row = conn.execute(
-                "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
-                (job_id, batch_id),
-            ).fetchone()
-            updated_job = ContentJob.from_row(updated_row)
-            branch = get_branch(conn, updated_job.branch_id)
             return ctx.jinja.TemplateResponse(
                 request=request,
                 name="batches/_job_card.html",
@@ -1218,27 +1369,6 @@ async def enqueue_batch_render(
             pass
 
     with open_db(ctx) as conn:
-        _load_batch_and_manifest(conn, batch_id)
-        if not selected_job_ids:
-            rows = conn.execute(
-                "SELECT id FROM content_jobs WHERE batch_id = ? AND status = ? ORDER BY id ASC",
-                (batch_id, JobStatus.METIN_HAZIR.value),
-            ).fetchall()
-            selected_job_ids = [int(row["id"]) for row in rows]
-
-        for jid in selected_job_ids:
-            row = conn.execute(
-                "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
-                (jid, batch_id),
-            ).fetchone()
-            if row is None:
-                continue
-            job = ContentJob.from_row(row)
-            if job.status not in (JobStatus.METIN_HAZIR, JobStatus.HATA):
-                continue
-            try:
-                ctx.render_worker.enqueue_job(conn, jid, by_operator=True)
-            except (InvalidTransitionError, RenderError) as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        perform_enqueue_batch_jobs(conn, ctx, batch_id, selected_job_ids)
 
     return RedirectResponse(url=f"/batches/{batch_id}", status_code=303)

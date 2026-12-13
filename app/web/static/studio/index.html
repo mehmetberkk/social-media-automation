@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="tr" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>İçerik Stüdyosu</title>
+    <script>
+      (function () {
+        try {
+          var stored = window.localStorage.getItem('studio-theme');
+          var root = document.documentElement;
+          if (stored === 'light') {
+            root.classList.remove('dark');
+          } else {
+            root.classList.add('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/static/studio/assets/index-TRrYaJct.js"></script>
+    <link rel="stylesheet" crossorigin href="/static/studio/assets/index-BD3_Da4l.css">
+  </head>
+  <body class="bg-background text-foreground antialiased">
+    <div id="root"></div>
+  </body>
+</html>

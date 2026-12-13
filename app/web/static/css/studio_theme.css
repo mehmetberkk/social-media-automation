@@ -1443,10 +1443,52 @@ body:not(.editor-page) article:not(.concept-card):not(.job-card):not(.poster-car
 }
 
 /* ==========================================================================
-   Studio Editor (/jobs/{id}/editor) — Console Graphite Stage & Inspector
+   Studio Editor (/jobs/{id}/editor) — Zinc / Geist Monochrome Stage & Inspector
    ========================================================================== */
 
 body.editor-page {
+  --color-paper: #09090B;
+  --color-paper-2: #0F0F12;
+  --color-paper-3: #18181B;
+  --color-paper-hover: #27272A;
+
+  --color-ink: #FAFAFA;
+  --color-ink-2: #E4E4E7;
+  --color-muted: #A1A1AA;
+  --color-subtle: #71717A;
+  --color-rule: rgba(255, 255, 255, 0.08);
+  --color-rule-2: rgba(255, 255, 255, 0.14);
+
+  --color-accent: #FAFAFA;
+  --color-accent-hover: #E4E4E7;
+  --color-accent-ink: #09090B;
+  --color-accent-soft: rgba(255, 255, 255, 0.08);
+  --color-focus: rgba(250, 250, 250, 0.45);
+
+  --color-cool: #E4E4E7;
+  --color-cool-ink: #09090B;
+  --color-cool-soft: #27272A;
+
+  --color-ok: #34D399;
+  --color-ok-ink: #09090B;
+  --color-ok-soft: rgba(16, 185, 129, 0.12);
+
+  --color-warn: #FBBF24;
+  --color-warn-soft: rgba(245, 158, 11, 0.12);
+
+  --color-bad: #FB7185;
+  --color-bad-ink: #09090B;
+  --color-bad-soft: rgba(244, 63, 94, 0.12);
+
+  --color-stage-dot: rgba(255, 255, 255, 0.08);
+  --color-safe-zone: rgba(250, 250, 250, 0.45);
+  --color-block-fill: rgba(250, 250, 250, 0.08);
+  --color-bad-fill: rgba(244, 63, 94, 0.16);
+
+  --font-display: "Geist Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-body: var(--font-display);
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
   margin: 0;
   min-height: 100vh;
   font-family: var(--font-body);
@@ -1455,6 +1497,46 @@ body.editor-page {
   line-height: 1.45;
   overflow-x: clip;
   transition: background-color var(--dur-short) var(--ease-out), color var(--dur-short) var(--ease-out);
+}
+
+[data-theme="light"] body.editor-page {
+  --color-paper: #FAFAFA;
+  --color-paper-2: #FFFFFF;
+  --color-paper-3: #F4F4F5;
+  --color-paper-hover: #E4E4E7;
+
+  --color-ink: #09090B;
+  --color-ink-2: #27272A;
+  --color-muted: #71717A;
+  --color-subtle: #A1A1AA;
+  --color-rule: #E4E4E7;
+  --color-rule-2: #D4D4D8;
+
+  --color-accent: #09090B;
+  --color-accent-hover: #27272A;
+  --color-accent-ink: #FAFAFA;
+  --color-accent-soft: rgba(9, 9, 11, 0.06);
+  --color-focus: rgba(9, 9, 11, 0.35);
+
+  --color-cool: #09090B;
+  --color-cool-ink: #FAFAFA;
+  --color-cool-soft: #E4E4E7;
+
+  --color-ok: #059669;
+  --color-ok-ink: #FAFAFA;
+  --color-ok-soft: rgba(16, 185, 129, 0.1);
+
+  --color-warn: #D97706;
+  --color-warn-soft: rgba(245, 158, 11, 0.1);
+
+  --color-bad: #E11D48;
+  --color-bad-ink: #FAFAFA;
+  --color-bad-soft: rgba(244, 63, 94, 0.1);
+
+  --color-stage-dot: rgba(9, 9, 11, 0.11);
+  --color-safe-zone: rgba(9, 9, 11, 0.42);
+  --color-block-fill: rgba(9, 9, 11, 0.07);
+  --color-bad-fill: rgba(244, 63, 94, 0.14);
 }
 
 .editor-loading-screen,
@@ -1553,9 +1635,9 @@ body.editor-page {
   border-radius: var(--radius-xs);
   font-size: 0.75rem;
   font-weight: 500;
-  color: var(--color-accent);
-  background: var(--color-accent-soft);
-  border: var(--rule-hair) solid var(--color-accent);
+  color: var(--color-warn);
+  background: var(--color-warn-soft);
+  border: var(--rule-hair) solid var(--color-warn);
 }
 
 /* Editor Buttons */
@@ -1606,7 +1688,13 @@ body.editor-page {
 }
 
 .editor-btn-outline {
-  background: var(--color-paper-2);
+  background: transparent;
+  border-color: var(--color-rule-2);
+  color: var(--color-ink);
+}
+
+.editor-btn-active {
+  background: var(--color-cool-soft);
   border-color: var(--color-rule-2);
   color: var(--color-ink);
 }
@@ -1868,7 +1956,7 @@ body.editor-page {
   width: 6px;
   height: 6px;
   border-radius: var(--radius-xs);
-  background: var(--color-accent);
+  background: var(--color-warn);
 }
 
 .editor-sidebar-scroll {
@@ -1946,9 +2034,9 @@ body.editor-page {
 }
 
 .editor-seg-btn.is-active {
-  color: var(--color-cool);
-  background: var(--color-cool-soft);
-  border-color: var(--color-cool);
+  color: var(--color-ink);
+  background: var(--color-paper-2);
+  border-color: var(--color-rule-2);
 }
 
 .editor-seg-btn:disabled {
@@ -2068,7 +2156,7 @@ body.editor-page {
 }
 
 .editor-thumb-card.is-active {
-  border-color: var(--color-accent);
+  border-color: var(--color-ink);
   background: var(--color-accent-soft);
 }
 

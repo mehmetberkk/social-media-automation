@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -42,6 +42,7 @@ _APP_DIR = Path(__file__).resolve().parent
 _WEB_DIR = _APP_DIR / "web"
 _TEMPLATES_HTML_DIR = _WEB_DIR / "templates"
 _STATIC_DIR = _WEB_DIR / "static"
+_STUDIO_INDEX_HTML = _STATIC_DIR / "studio" / "index.html"
 _EDITOR_STATIC_DIR = _APP_DIR / "static" / "editor"
 
 _MEDIA_MIME_TYPES: dict[str, str] = {
@@ -329,10 +330,28 @@ def create_app(
         """Yerel sunucu hazırlık kontrolü uç noktası."""
         return {"status": "ok"}
 
+    @app.get("/studio")
+    @app.get("/studio/{path:path}")
+    def serve_studio_spa(path: str = "") -> Response:
+        """React Stüdyo SPA kabuğunu (/studio ve alt rotaları) sunar."""
+        _ = path
+        if not _STUDIO_INDEX_HTML.is_file():
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": (
+                        "React Stüdyo derlemesi bulunamadı. "
+                        "Lütfen 'frontend' klasöründe 'npm run build' komutunu çalıştırın."
+                    )
+                },
+            )
+        return FileResponse(path=_STUDIO_INDEX_HTML, media_type="text/html")
+
     @app.get("/jobs/{job_id}/media")
     def serve_job_media(
         job_id: int,
         request: Request,
+        download: bool = False,
     ) -> FileResponse:
         """Render edilmiş görsel veya videoyu path traversal korumasıyla sunar."""
         active_ctx = get_ctx(request)
@@ -354,6 +373,13 @@ def create_app(
         if not candidate.is_file():
             raise HTTPException(status_code=404, detail="Medya dosyası diskte bulunamadı.")
 
+        if download:
+            return FileResponse(
+                path=candidate,
+                media_type=_guess_media_type(candidate),
+                filename=candidate.name,
+                content_disposition_type="attachment",
+            )
         return FileResponse(
             path=candidate,
             media_type=_guess_media_type(candidate),
@@ -394,11 +420,12 @@ def create_app(
             filename=candidate.name,
         )
 
-    from app.routes import batches, branches, dashboard, editor
+    from app.routes import api_v1, batches, branches, dashboard, editor
 
     app.include_router(dashboard.router)
     app.include_router(batches.router)
     app.include_router(branches.router)
     app.include_router(editor.router)
+    app.include_router(api_v1.router)
 
     return app

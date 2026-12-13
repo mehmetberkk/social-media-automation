@@ -1,0 +1,112 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --background: #FAFAFA;
+  --surface: #FFFFFF;
+  --elevated: #F4F4F5;
+  --border: #E4E4E7;
+  --border-strong: #D4D4D8;
+  --foreground: #09090B;
+  --muted-foreground: #71717A;
+  --subtle-foreground: #71717A;
+  --primary: #09090B;
+  --primary-foreground: #FAFAFA;
+  --primary-hover: #27272A;
+
+  --status-emerald: #059669;
+  --status-emerald-bg: rgba(16, 185, 129, 0.1);
+  --status-amber: #D97706;
+  --status-amber-bg: rgba(245, 158, 11, 0.1);
+  --status-rose: #E11D48;
+  --status-rose-bg: rgba(244, 63, 94, 0.1);
+
+  color-scheme: light;
+}
+
+.dark {
+  --background: #09090B;
+  --surface: #0F0F12;
+  --elevated: #18181B;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --foreground: #FAFAFA;
+  --muted-foreground: #A1A1AA;
+  --subtle-foreground: #A1A1AA;
+  --primary: #FAFAFA;
+  --primary-foreground: #09090B;
+  --primary-hover: #E4E4E7;
+
+  --status-emerald: #34D399;
+  --status-emerald-bg: rgba(16, 185, 129, 0.12);
+  --status-amber: #FBBF24;
+  --status-amber-bg: rgba(245, 158, 11, 0.12);
+  --status-rose: #FB7185;
+  --status-rose-bg: rgba(244, 63, 94, 0.12);
+
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-elevated: var(--elevated);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-foreground: var(--foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-subtle-foreground: var(--subtle-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-hover: var(--primary-hover);
+  --color-status-emerald: var(--status-emerald);
+  --color-status-emerald-bg: var(--status-emerald-bg);
+  --color-status-amber: var(--status-amber);
+  --color-status-amber-bg: var(--status-amber-bg);
+  --color-status-rose: var(--status-rose);
+  --color-status-rose-bg: var(--status-rose-bg);
+
+  --font-sans: "Geist Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html,
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button,
+  a,
+  select,
+  input,
+  textarea {
+    transition-property: color, background-color, border-color, opacity, transform;
+    transition-duration: 150ms;
+    transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+
+/* Subtle scrollbar aligned with studio surfaces */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}

@@ -1,0 +1,827 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import {
+  CheckCircle2,
+  ChevronDown,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Trash2,
+  Upload,
+} from 'lucide-react'
+import {
+  api,
+  ApiError,
+  type BackgroundPoolItem,
+  type BackgroundPreset,
+  type StudioTemplate,
+} from '@/lib/api'
+import {
+  cn,
+  formatAspectRatio,
+  formatMediaTypeLabel,
+  formatTemplateCardTitle,
+  humanizeWarning,
+} from '@/lib/utils'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { EmptyState } from '@/components/ui/empty-state'
+import { Sheet } from '@/components/ui/sheet'
+import { Skeleton } from '@/components/ui/skeleton'
+
+type TemplateFilter = 'all' | 'active' | 'pending'
+
+const DESIGN_VARIANT_LABELS: Record<string, string> = {
+  top_hero: 'Üst Başlık',
+  split_left: 'Sol-Sağ',
+  center_stage: 'Merkez Sahne',
+  bottom_band: 'Alt Bant',
+}
+
+const THEME_VARIANT_LABELS: Record<string, string> = {
+  navy: 'Lacivert',
+  yellow: 'Sarı',
+  light: 'Açık',
+}
+
+const ALLOWED_BG_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp'])
+
+function formatPresetLabel(preset: BackgroundPreset | null | undefined): string {
+  if (!preset) return 'Özel Tasarım'
+  const parts: string[] = []
+  if (preset.designVariant) {
+    parts.push(DESIGN_VARIANT_LABELS[preset.designVariant] ?? preset.designVariant)
+  }
+  if (preset.themeVariant) {
+    parts.push(THEME_VARIANT_LABELS[preset.themeVariant] ?? preset.themeVariant)
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Özel Tasarım'
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB'
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function isSupportedBackgroundFile(file: File): boolean {
+  const lower = file.name.toLowerCase()
+  const dotIdx = lower.lastIndexOf('.')
+  const ext = dotIdx >= 0 ? lower.slice(dotIdx) : ''
+  return ALLOWED_BG_EXTENSIONS.has(ext)
+}
+
+export function TemplatesPage() {
+  const [templates, setTemplates] = useState<StudioTemplate[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [filter, setFilter] = useState<TemplateFilter>('all')
+
+  const [selectedCode, setSelectedCode] = useState<string | null>(null)
+  const [approvingCode, setApprovingCode] = useState<string | null>(null)
+
+  const [backgrounds, setBackgrounds] = useState<BackgroundPoolItem[]>([])
+  const [poolLoading, setPoolLoading] = useState(false)
+  const [poolError, setPoolError] = useState<string | null>(null)
+  const [uploading, setUploading] = useState(false)
+  const [uploadError, setUploadError] = useState<string | null>(null)
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null)
+  const [dragActive, setDragActive] = useState(false)
+  const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null)
+  const [deletingName, setDeletingName] = useState<string | null>(null)
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const loadTemplates = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true)
+      setError(null)
+    }
+    try {
+      const res = await api.listTemplates()
+      setTemplates(res.templates)
+    } catch (err) {
+      if (!silent) {
+        setError(err instanceof ApiError ? err.message : 'Şablonlar yüklenemedi.')
+      }
+    } finally {
+      if (!silent) {
+        setLoading(false)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadTemplates()
+  }, [loadTemplates])
+
+  const selectedTemplate = useMemo(
+    () => templates.find((t) => t.code === selectedCode) ?? null,
+    [templates, selectedCode],
+  )
+
+  const loadBackgrounds = useCallback(async (conceptCode: string) => {
+    setPoolLoading(true)
+    setPoolError(null)
+    try {
+      const res = await api.listTemplateBackgrounds(conceptCode)
+      setBackgrounds(res.backgrounds)
+    } catch (err) {
+      setPoolError(
+        err instanceof ApiError ? err.message : 'Arka plan havuzu yüklenemedi.',
+      )
+    } finally {
+      setPoolLoading(false)
+    }
+  }, [])
+
+  const openTemplateSheet = (tpl: StudioTemplate) => {
+    setSelectedCode(tpl.code)
+    setBackgrounds([])
+    setPoolError(null)
+    setUploadError(null)
+    setUploadNotice(null)
+    setConfirmDeleteName(null)
+    setDragActive(false)
+    void loadBackgrounds(tpl.code)
+  }
+
+  const closeTemplateSheet = () => {
+    setSelectedCode(null)
+    setConfirmDeleteName(null)
+    setUploadError(null)
+    setUploadNotice(null)
+    setDragActive(false)
+  }
+
+  const handleApprove = async (tpl: StudioTemplate) => {
+    setApprovingCode(tpl.code)
+    setNotice(null)
+    setError(null)
+    setUploadError(null)
+    try {
+      const res = await api.approveTemplate(tpl.code)
+      setTemplates((prev) =>
+        prev.map((item) => (item.code === tpl.code ? res.template : item)),
+      )
+      setNotice(`"${res.template.name}" onaylandı ve kampanya seçiminde aktif hale getirildi.`)
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? humanizeWarning(err.message)
+          : 'Şablon onaylanırken hata oluştu.'
+      setError(msg)
+      setPoolError(msg)
+    } finally {
+      setApprovingCode(null)
+    }
+  }
+
+  const handleUploadFiles = async (rawFiles: FileList | File[]) => {
+    if (!selectedTemplate) return
+    const fileArray = Array.from(rawFiles)
+    if (fileArray.length === 0) return
+
+    const invalid = fileArray.filter((f) => !isSupportedBackgroundFile(f))
+    if (invalid.length > 0) {
+      setUploadError(
+        `Desteklenmeyen dosya formatı (${invalid.map((f) => f.name).join(', ')}). Yalnızca .jpg, .jpeg, .png, .webp yüklenebilir.`,
+      )
+      return
+    }
+
+    setUploading(true)
+    setUploadError(null)
+    setUploadNotice(null)
+    setConfirmDeleteName(null)
+    try {
+      const res = await api.uploadTemplateBackgrounds(selectedTemplate.code, fileArray)
+      setBackgrounds(res.backgrounds)
+      setTemplates((prev) =>
+        prev.map((item) =>
+          item.code === selectedTemplate.code
+            ? {
+                ...item,
+                pool_count: res.count,
+                preview_url: res.backgrounds[0]?.url ?? item.preview_url,
+              }
+            : item,
+        ),
+      )
+      setUploadNotice(`${res.uploaded.length} görsel havuza eklendi.`)
+      void loadTemplates(true)
+    } catch (err) {
+      setUploadError(
+        err instanceof ApiError
+          ? err.message
+          : 'Görseller yüklenirken hata oluştu.',
+      )
+    } finally {
+      setUploading(false)
+      if (fileInputRef.current) {
+        fileInputRef.current.value = ''
+      }
+    }
+  }
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    event.stopPropagation()
+    setDragActive(false)
+    if (uploading) return
+    if (event.dataTransfer.files && event.dataTransfer.files.length > 0) {
+      void handleUploadFiles(event.dataTransfer.files)
+    }
+  }
+
+  const handleDeleteBackground = async (filename: string) => {
+    if (!selectedTemplate) return
+    setDeletingName(filename)
+    setPoolError(null)
+    setUploadNotice(null)
+    try {
+      const res = await api.deleteTemplateBackground(selectedTemplate.code, filename)
+      setBackgrounds(res.backgrounds)
+      setConfirmDeleteName(null)
+      setTemplates((prev) =>
+        prev.map((item) =>
+          item.code === selectedTemplate.code
+            ? {
+                ...item,
+                pool_count: res.count,
+                preview_url: res.backgrounds[0]?.url ?? null,
+              }
+            : item,
+        ),
+      )
+      void loadTemplates(true)
+    } catch (err) {
+      setPoolError(
+        err instanceof ApiError ? err.message : 'Görsel silinirken hata oluştu.',
+      )
+    } finally {
+      setDeletingName(null)
+    }
+  }
+
+  const activeTemplates = useMemo(
+    () => templates.filter((t) => t.is_active && t.visual_approved),
+    [templates],
+  )
+  const pendingTemplates = useMemo(
+    () => templates.filter((t) => !(t.is_active && t.visual_approved)),
+    [templates],
+  )
+
+  const renderTemplateGrid = (items: StudioTemplate[]) => (
+    <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-4">
+      {items.map((tpl) => {
+        const isApproved = tpl.is_active && tpl.visual_approved
+        const ratio = formatAspectRatio(tpl.width, tpl.height)
+        const mediaLabel = formatMediaTypeLabel(tpl.media_type)
+        const displayTitle = formatTemplateCardTitle(tpl.name)
+
+        return (
+          <button
+            key={tpl.code}
+            type="button"
+            title={tpl.name}
+            onClick={() => openTemplateSheet(tpl)}
+            className="group flex cursor-pointer flex-col overflow-hidden rounded-lg border border-border bg-surface text-left transition-colors duration-150 hover:border-border-strong focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-foreground/30"
+          >
+            <div className="aspect-[4/5] w-full overflow-hidden border-b border-border bg-elevated">
+              {tpl.preview_url ? (
+                <img
+                  src={tpl.preview_url}
+                  alt={tpl.name}
+                  loading="lazy"
+                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                />
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-muted-foreground">
+                  <ImageIcon className="h-5 w-5" />
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {tpl.width}×{tpl.height}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-1 flex-col p-3">
+              <div className="flex items-start justify-between gap-2">
+                <h3 className="line-clamp-2 text-sm font-medium leading-snug tracking-tight text-foreground">
+                  {displayTitle}
+                </h3>
+                <Badge tone={isApproved ? 'emerald' : 'amber'} dot>
+                  {isApproved ? 'Aktif' : 'Onay Bekliyor'}
+                </Badge>
+              </div>
+
+              {tpl.description && (
+                <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                  {tpl.description}
+                </p>
+              )}
+
+              <div className="mt-auto pt-2.5">
+                <div className="flex items-center justify-between border-t border-border pt-2 text-[11px] tabular-nums text-muted-foreground">
+                  <span>
+                    <span className="font-mono tabular-nums">{ratio}</span> {mediaLabel}
+                  </span>
+                  <span>{tpl.pool_count} görsel</span>
+                </div>
+              </div>
+            </div>
+          </button>
+        )
+      })}
+    </div>
+  )
+
+  return (
+    <div className="max-w-[1380px] space-y-6">
+      {/* Page Header & Filter Tabs */}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            Şablonlar &amp; Havuz
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {loading ? (
+              'Kayıtlı tasarım şablonları yükleniyor...'
+            ) : (
+              <span className="text-xs tabular-nums">
+                {templates.length} kayıtlı şablon · {activeTemplates.length} aktif ·{' '}
+                {pendingTemplates.length} onay bekliyor
+              </span>
+            )}
+          </p>
+        </div>
+
+        {!loading && templates.length > 0 && (
+          <div
+            role="tablist"
+            aria-label="Şablon durum filtresi"
+            className="inline-flex rounded-lg border border-border bg-surface p-1"
+          >
+            {(
+              [
+                { id: 'all', label: `Tümü (${templates.length})` },
+                { id: 'active', label: `Aktif Şablonlar (${activeTemplates.length})` },
+                { id: 'pending', label: `Onay Bekleyenler (${pendingTemplates.length})` },
+              ] as const
+            ).map((tab) => {
+              const active = filter === tab.id
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setFilter(tab.id)}
+                  className={cn(
+                    'cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium transition-colors duration-150',
+                    active
+                      ? 'bg-elevated text-foreground'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {tab.label}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {notice && (
+        <div
+          role="status"
+          className="rounded-md border border-status-emerald/30 bg-status-emerald-bg px-3.5 py-2 text-xs text-status-emerald"
+        >
+          {notice}
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2 text-xs text-status-rose">
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-4">
+          {Array.from({ length: 4 }).map((_, idx) => (
+            <div key={idx} className="overflow-hidden rounded-lg border border-border bg-surface">
+              <Skeleton className="aspect-[4/5] w-full rounded-none" />
+              <div className="space-y-2 p-3">
+                <Skeleton className="h-4 w-3/4" />
+                <Skeleton className="h-3 w-1/2" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : templates.length === 0 ? (
+        <EmptyState
+          icon={<Layers className="h-4 w-4" />}
+          title="Kayıtlı şablon bulunamadı"
+          description="Şablon dizininde tanımlı tasarım şablonları burada listelenir."
+        />
+      ) : filter === 'all' ? (
+        <div className="space-y-6">
+          <section className="space-y-3">
+            <div className="flex items-center gap-2 border-b border-border pb-2">
+              <h2 className="text-sm font-medium tracking-tight text-foreground">
+                Aktif Şablonlar
+              </h2>
+              <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-elevated px-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                {activeTemplates.length}
+              </span>
+            </div>
+            {activeTemplates.length === 0 ? (
+              <p className="rounded-lg border border-border bg-surface px-4 py-6 text-center text-xs text-muted-foreground">
+                Henüz görsel onayı verilmiş aktif şablon bulunmuyor.
+              </p>
+            ) : (
+              renderTemplateGrid(activeTemplates)
+            )}
+          </section>
+
+          {pendingTemplates.length > 0 && (
+            <section className="space-y-3">
+              <div className="flex items-center gap-2 border-b border-border pb-2">
+                <h2 className="text-sm font-medium tracking-tight text-foreground">
+                  Onay Bekleyenler
+                </h2>
+                <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-elevated px-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {pendingTemplates.length}
+                </span>
+              </div>
+              {renderTemplateGrid(pendingTemplates)}
+            </section>
+          )}
+        </div>
+      ) : filter === 'active' ? (
+        activeTemplates.length === 0 ? (
+          <EmptyState
+            icon={<Layers className="h-4 w-4" />}
+            title="Aktif şablon yok"
+            description="Onay Bekleyenler sekmesinden bir şablona görsel onay verebilirsiniz."
+          />
+        ) : (
+          renderTemplateGrid(activeTemplates)
+        )
+      ) : pendingTemplates.length === 0 ? (
+        <EmptyState
+          icon={<CheckCircle2 className="h-4 w-4" />}
+          title="Onay bekleyen şablon yok"
+          description="Tüm kayıtlı şablonlar onaylı ve kullanıma hazır durumda."
+        />
+      ) : (
+        renderTemplateGrid(pendingTemplates)
+      )}
+
+      {/* Template Detail & Background Pool Slide-over Sheet */}
+      <Sheet
+        open={Boolean(selectedTemplate)}
+        onClose={closeTemplateSheet}
+        title={selectedTemplate?.name ?? ''}
+        description={selectedTemplate?.description ?? undefined}
+        size="xl"
+        headerExtra={
+          selectedTemplate ? (
+            <Badge
+              tone={
+                selectedTemplate.is_active && selectedTemplate.visual_approved
+                  ? 'emerald'
+                  : 'amber'
+              }
+              dot
+            >
+              {selectedTemplate.is_active && selectedTemplate.visual_approved
+                ? 'Aktif'
+                : 'Onay Bekliyor'}
+            </Badge>
+          ) : null
+        }
+      >
+        {selectedTemplate && (
+          <div className="space-y-6">
+            {/* Approval Gate Banner */}
+            {!(selectedTemplate.is_active && selectedTemplate.visual_approved) && (
+              <div className="flex flex-col gap-3 rounded-lg border border-status-amber/30 bg-status-amber-bg p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="space-y-1">
+                  <p className="text-xs font-semibold text-foreground">
+                    Görsel İnceleme Onayı Bekliyor
+                  </p>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    Bu şablon Yeni Kampanya ekranında seçilebilmesi için görsel onay
+                    gerektirir.
+                  </p>
+                </div>
+                <Button
+                  variant="primary"
+                  size="md"
+                  disabled={approvingCode === selectedTemplate.code}
+                  onClick={() => void handleApprove(selectedTemplate)}
+                  className="shrink-0"
+                >
+                  {approvingCode === selectedTemplate.code ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4" />
+                  )}
+                  Görsel Onay Ver ve Aktifleştir
+                </Button>
+              </div>
+            )}
+
+            {/* Drag-and-Drop Background Pool */}
+            <section className="space-y-3.5">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-medium tracking-tight text-foreground">
+                  Arka Plan Havuzu
+                </h3>
+                <span className="inline-flex h-5 items-center rounded-full bg-elevated px-2 text-[11px] tabular-nums text-muted-foreground">
+                  {backgrounds.length} görsel
+                </span>
+              </div>
+
+              {/* Dropzone */}
+              <div
+                onDragEnter={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setDragActive(true)
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  if (!dragActive) setDragActive(true)
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setDragActive(false)
+                }}
+                onDrop={handleDrop}
+                onClick={() => {
+                  if (!uploading) fileInputRef.current?.click()
+                }}
+                onKeyDown={(e) => {
+                  if ((e.key === 'Enter' || e.key === ' ') && !uploading) {
+                    e.preventDefault()
+                    fileInputRef.current?.click()
+                  }
+                }}
+                role="button"
+                tabIndex={0}
+                aria-label="Arka plan görselleri yükle"
+                className={cn(
+                  'flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed px-4 py-7 text-center transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-foreground/30',
+                  dragActive
+                    ? 'border-foreground bg-elevated'
+                    : 'border-border-strong bg-elevated/50 hover:border-foreground/50 hover:bg-elevated',
+                  uploading && 'pointer-events-none opacity-65',
+                )}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                  className="sr-only"
+                  onChange={(e) => {
+                    if (e.target.files) {
+                      void handleUploadFiles(e.target.files)
+                    }
+                  }}
+                />
+                <div className="flex h-9 w-9 items-center justify-center rounded-md border border-border bg-surface text-foreground">
+                  {uploading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Upload className="h-4 w-4" />
+                  )}
+                </div>
+                <div className="space-y-1">
+                  <p className="text-xs font-medium text-foreground">
+                    {uploading
+                      ? 'Görseller havuza yükleniyor...'
+                      : 'Görselleri buraya sürükleyip bırakın veya seçmek için tıklayın'}
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Çoklu seçim desteklenir · .jpg, .jpeg, .png, .webp (maks. 15 MB)
+                  </p>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-muted-foreground">
+                İpucu: <code className="font-mono text-foreground">top_navy_01.jpg</code>,{' '}
+                <code className="font-mono text-foreground">split_yellow_01.jpg</code> gibi
+                önekler otomatik iskelet ve tema seçer.
+              </p>
+
+              {uploadNotice && (
+                <div
+                  role="status"
+                  className="rounded-md border border-status-emerald/30 bg-status-emerald-bg px-3 py-2 text-xs text-status-emerald"
+                >
+                  {uploadNotice}
+                </div>
+              )}
+
+              {uploadError && (
+                <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3 py-2 text-xs text-status-rose">
+                  {uploadError}
+                </div>
+              )}
+
+              {poolError && (
+                <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3 py-2 text-xs text-status-rose">
+                  {poolError}
+                </div>
+              )}
+
+              {/* Pool Thumbnail Grid */}
+              {poolLoading ? (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+                  {Array.from({ length: 4 }).map((_, idx) => (
+                    <Skeleton key={idx} className="aspect-[4/5] w-full" />
+                  ))}
+                </div>
+              ) : backgrounds.length === 0 ? (
+                <div className="rounded-lg border border-border bg-elevated/40 px-4 py-8 text-center">
+                  <ImageIcon className="mx-auto h-5 w-5 text-subtle-foreground" />
+                  <p className="mt-2 text-xs font-medium text-foreground">
+                    Havuzda henüz görsel yok
+                  </p>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    Yukarıdaki alandan sürükleyip bırakarak hazır tasarım arka planları
+                    ekleyebilirsiniz.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
+                  {backgrounds.map((bg) => {
+                    const isConfirming = confirmDeleteName === bg.filename
+                    const isDeleting = deletingName === bg.filename
+
+                    return (
+                      <div
+                        key={bg.filename}
+                        className="group relative flex flex-col overflow-hidden rounded-lg border border-border bg-elevated/40"
+                      >
+                        <div className="relative aspect-[4/5] w-full overflow-hidden bg-elevated">
+                          <img
+                            src={bg.url}
+                            alt={bg.filename}
+                            loading="lazy"
+                            className="h-full w-full object-cover"
+                          />
+
+                          {/* Hover / Confirm Delete Controls */}
+                          {isConfirming ? (
+                            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/75 p-2 text-center">
+                              <p className="text-[11px] font-medium text-white">
+                                Havuzdan silinsin mi?
+                              </p>
+                              <div className="flex items-center gap-1.5">
+                                <Button
+                                  variant="destructive"
+                                  size="sm"
+                                  disabled={isDeleting}
+                                  onClick={() => void handleDeleteBackground(bg.filename)}
+                                  className="h-7 px-2.5 text-[11px]"
+                                >
+                                  {isDeleting ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    'Onayla'
+                                  )}
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={isDeleting}
+                                  onClick={() => setConfirmDeleteName(null)}
+                                  className="h-7 border-white/25 bg-zinc-900/90 px-2.5 text-[11px] text-white hover:bg-zinc-800"
+                                >
+                                  İptal
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteName(bg.filename)}
+                              title={`${bg.filename} görselini sil`}
+                              aria-label={`${bg.filename} görselini sil`}
+                              className="absolute right-2 top-2 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-white/15 bg-black/70 text-white opacity-0 transition-opacity duration-150 hover:bg-rose-600 focus-visible:opacity-100 group-hover:opacity-100"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="space-y-1 p-2.5">
+                          <p className="truncate text-[11px] font-medium text-foreground">
+                            {formatPresetLabel(bg.preset)}
+                          </p>
+                          <div className="flex items-center justify-between gap-1 font-mono text-[10px] text-muted-foreground">
+                            <span className="truncate" title={bg.filename}>
+                              {bg.filename}
+                            </span>
+                            <span className="shrink-0 tabular-nums">
+                              {formatFileSize(bg.size_bytes)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Technical Specs Accordion (closed by default) */}
+            <details className="group rounded-lg border border-border bg-elevated/35">
+              <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-xs font-medium text-foreground select-none">
+                <span>Teknik Özellikler</span>
+                <ChevronDown className="h-4 w-4 text-muted-foreground transition-transform duration-150 group-open:rotate-180" />
+              </summary>
+              <div className="space-y-4 border-t border-border px-4 py-3.5 text-xs">
+                <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">Çözünürlük</dt>
+                    <dd className="mt-0.5 font-mono tabular-nums text-foreground">
+                      {selectedTemplate.width}×{selectedTemplate.height} px (
+                      {formatAspectRatio(selectedTemplate.width, selectedTemplate.height)})
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">Format / Sürüm</dt>
+                    <dd className="mt-0.5 tabular-nums text-foreground">
+                      {formatMediaTypeLabel(selectedTemplate.media_type)} ·{' '}
+                      <span className="font-mono">v{selectedTemplate.version}</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">Şablon Kodu</dt>
+                    <dd className="mt-0.5 font-mono text-foreground">
+                      {selectedTemplate.code}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[11px] text-muted-foreground">Güvenli Alan (SafeZone)</dt>
+                    <dd className="mt-0.5 font-mono tabular-nums text-foreground">
+                      Ü:{selectedTemplate.safe_zone.top} A:{selectedTemplate.safe_zone.bottom}{' '}
+                      S:{selectedTemplate.safe_zone.left} Sağ:{selectedTemplate.safe_zone.right}{' '}
+                      px
+                    </dd>
+                  </div>
+                  {selectedTemplate.duration_seconds && (
+                    <div>
+                      <dt className="text-[11px] text-muted-foreground">Süre / FPS</dt>
+                      <dd className="mt-0.5 font-mono tabular-nums text-foreground">
+                        {selectedTemplate.duration_seconds} sn
+                        {selectedTemplate.fps ? ` · ${selectedTemplate.fps} fps` : ''}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+
+                {selectedTemplate.text_field_specs.length > 0 && (
+                  <div className="space-y-1.5 border-t border-border pt-3">
+                    <p className="text-[11px] font-medium text-muted-foreground">
+                      Metin Alan Limitleri
+                    </p>
+                    <ul className="space-y-1">
+                      {selectedTemplate.text_field_specs.map((spec) => (
+                        <li
+                          key={spec.name}
+                          className="flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <span className="text-foreground">
+                            {spec.label}
+                            {spec.required ? ' *' : ''}
+                          </span>
+                          <span className="tabular-nums text-muted-foreground">
+                            {spec.max_chars ? `maks. ${spec.max_chars} krk` : '—'}
+                            {spec.max_lines ? ` · ${spec.max_lines} satır` : ''}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            </details>
+          </div>
+        )}
+      </Sheet>
+    </div>
+  )
+}

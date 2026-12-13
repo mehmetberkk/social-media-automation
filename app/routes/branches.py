@@ -253,6 +253,158 @@ def new_branch_page(
     )
 
 
+def _parse_is_active_flag(form: Any, *, default: bool) -> bool:
+    raw = form.get("is_active")
+    if raw is None:
+        if "is_active_present" in form:
+            return False
+        return default
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("false", "0", "no", "off", "")
+    return bool(raw)
+
+
+async def create_branch_from_form(ctx: AppContext, form: Any, values: dict[str, Any]) -> Any:
+    """Form verilerinden ve yüklenen logolardan yeni şube oluşturur."""
+    city, district = parse_city_district(
+        values["city_district"],
+        city=_form_str(form, "city"),
+        district=_form_str(form, "district"),
+    )
+    raw_slug_hint = values["slug"] or values["display_name"]
+    try:
+        slug_prefix = slugify_tr(raw_slug_hint) if raw_slug_hint else "branch"
+    except ValueError:
+        slug_prefix = "branch"
+
+    logo_upload = _form_upload(form, "logo_file", "logo_path")
+    logo_dark_upload = _form_upload(form, "logo_dark_file", "logo_dark_path")
+
+    logo_path: str | None = None
+    logo_dark_path: str | None = None
+    if logo_upload is not None:
+        logo_path = await save_upload_file(
+            logo_upload,
+            ctx.logos_dir,
+            prefix=f"{slug_prefix}_light",
+            allowed_extensions=LOGO_EXTENSIONS,
+            base_dir=ctx.base_dir,
+        )
+    if logo_dark_upload is not None:
+        logo_dark_path = await save_upload_file(
+            logo_dark_upload,
+            ctx.logos_dir,
+            prefix=f"{slug_prefix}_dark",
+            allowed_extensions=LOGO_EXTENSIONS,
+            base_dir=ctx.base_dir,
+        )
+
+    payload = BranchCreateInput(
+        slug=values["slug"] or None,
+        ig_handle=values["ig_handle"],
+        display_name=values["display_name"],
+        city=city,
+        district=district,
+        phone=values["phone_primary"],
+        phone_primary=values["phone_primary"],
+        phone_secondary=values["phone_secondary"],
+        address=values["address"],
+        application_url=values["application_url"],
+        brand_tagline=values["brand_tagline"],
+        logo_path=logo_path,
+        logo_dark_path=logo_dark_path,
+        primary_color=values["primary_color"],
+        secondary_color=values["secondary_color"],
+        tone_notes=values["tone_notes"],
+        default_hashtags=parse_hashtags(values["local_hashtags"]),
+        is_active=_parse_is_active_flag(form, default=True),
+    )
+    with open_db(ctx) as conn:
+        return create_branch(conn, payload)
+
+
+async def update_branch_from_form(
+    ctx: AppContext,
+    branch_id: int,
+    existing: Any,
+    form: Any,
+    values: dict[str, Any],
+) -> Any:
+    """Form verilerinden ve opsiyonel logolardan mevcut şubeyi günceller."""
+    city, district = parse_city_district(
+        values["city_district"],
+        city=_form_str(form, "city"),
+        district=_form_str(form, "district"),
+    )
+    raw_slug_hint = values["slug"] or existing.slug
+    try:
+        slug_prefix = slugify_tr(raw_slug_hint)
+    except ValueError:
+        slug_prefix = existing.slug
+
+    logo_upload = _form_upload(form, "logo_file", "logo_path")
+    logo_dark_upload = _form_upload(form, "logo_dark_file", "logo_dark_path")
+
+    logo_path = existing.logo_path
+    logo_dark_path = existing.logo_dark_path
+    if logo_upload is not None:
+        logo_path = await save_upload_file(
+            logo_upload,
+            ctx.logos_dir,
+            prefix=f"{slug_prefix}_light",
+            allowed_extensions=LOGO_EXTENSIONS,
+            base_dir=ctx.base_dir,
+        )
+    if logo_dark_upload is not None:
+        logo_dark_path = await save_upload_file(
+            logo_dark_upload,
+            ctx.logos_dir,
+            prefix=f"{slug_prefix}_dark",
+            allowed_extensions=LOGO_EXTENSIONS,
+            base_dir=ctx.base_dir,
+        )
+
+    patch = BranchUpdateInput(
+        slug=values["slug"] or existing.slug,
+        ig_handle=values["ig_handle"],
+        display_name=values["display_name"],
+        city=city,
+        district=district,
+        phone=values["phone_primary"],
+        phone_primary=values["phone_primary"],
+        phone_secondary=values["phone_secondary"],
+        address=values["address"],
+        application_url=values["application_url"],
+        brand_tagline=values["brand_tagline"],
+        logo_path=logo_path,
+        logo_dark_path=logo_dark_path,
+        primary_color=values["primary_color"],
+        secondary_color=values["secondary_color"],
+        tone_notes=values["tone_notes"],
+        default_hashtags=parse_hashtags(values["local_hashtags"]),
+        is_active=_parse_is_active_flag(form, default=existing.is_active),
+    )
+    with open_db(ctx) as conn:
+        return update_branch(conn, branch_id, patch)
+
+
+def perform_toggle_branch_active(ctx: AppContext, branch_id: int) -> tuple[Any, Any]:
+    """Şubenin aktiflik durumunu değiştirir ve (şube, validation) ikilisini döndürür."""
+    with open_db(ctx) as conn:
+        try:
+            current = get_branch(conn, branch_id)
+        except BranchNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        updated = (
+            deactivate_branch(conn, branch_id)
+            if current.is_active
+            else activate_branch(conn, branch_id)
+        )
+    validation = validate_branch_profile(updated, base_dir=ctx.base_dir)
+    return updated, validation
+
+
 @router.post("", response_model=None)
 async def create_branch_submit(
     request: Request,
@@ -263,61 +415,7 @@ async def create_branch_submit(
     values = _extract_submitted_values(form)
 
     try:
-        city, district = parse_city_district(
-            values["city_district"],
-            city=_form_str(form, "city"),
-            district=_form_str(form, "district"),
-        )
-        raw_slug_hint = values["slug"] or values["display_name"]
-        try:
-            slug_prefix = slugify_tr(raw_slug_hint) if raw_slug_hint else "branch"
-        except ValueError:
-            slug_prefix = "branch"
-
-        logo_upload = _form_upload(form, "logo_file", "logo_path")
-        logo_dark_upload = _form_upload(form, "logo_dark_file", "logo_dark_path")
-
-        logo_path: str | None = None
-        logo_dark_path: str | None = None
-        if logo_upload is not None:
-            logo_path = await save_upload_file(
-                logo_upload,
-                ctx.logos_dir,
-                prefix=f"{slug_prefix}_light",
-                allowed_extensions=LOGO_EXTENSIONS,
-                base_dir=ctx.base_dir,
-            )
-        if logo_dark_upload is not None:
-            logo_dark_path = await save_upload_file(
-                logo_dark_upload,
-                ctx.logos_dir,
-                prefix=f"{slug_prefix}_dark",
-                allowed_extensions=LOGO_EXTENSIONS,
-                base_dir=ctx.base_dir,
-            )
-
-        payload = BranchCreateInput(
-            slug=values["slug"] or None,
-            ig_handle=values["ig_handle"],
-            display_name=values["display_name"],
-            city=city,
-            district=district,
-            phone=values["phone_primary"],
-            phone_primary=values["phone_primary"],
-            phone_secondary=values["phone_secondary"],
-            address=values["address"],
-            application_url=values["application_url"],
-            brand_tagline=values["brand_tagline"],
-            logo_path=logo_path,
-            logo_dark_path=logo_dark_path,
-            primary_color=values["primary_color"],
-            secondary_color=values["secondary_color"],
-            tone_notes=values["tone_notes"],
-            default_hashtags=parse_hashtags(values["local_hashtags"]),
-            is_active=True if form.get("is_active") is None and "is_active_present" not in form else values["is_active"],
-        )
-        with open_db(ctx) as conn:
-            create_branch(conn, payload)
+        await create_branch_from_form(ctx, form, values)
     except (BranchServiceError, ValidationError, UploadValidationError, ValueError) as exc:
         return ctx.jinja.TemplateResponse(
             request=request,
@@ -378,67 +476,7 @@ async def update_branch_submit(
     values = _extract_submitted_values(form)
 
     try:
-        city, district = parse_city_district(
-            values["city_district"],
-            city=_form_str(form, "city"),
-            district=_form_str(form, "district"),
-        )
-        raw_slug_hint = values["slug"] or existing.slug
-        try:
-            slug_prefix = slugify_tr(raw_slug_hint)
-        except ValueError:
-            slug_prefix = existing.slug
-
-        logo_upload = _form_upload(form, "logo_file", "logo_path")
-        logo_dark_upload = _form_upload(form, "logo_dark_file", "logo_dark_path")
-
-        logo_path = existing.logo_path
-        logo_dark_path = existing.logo_dark_path
-        if logo_upload is not None:
-            logo_path = await save_upload_file(
-                logo_upload,
-                ctx.logos_dir,
-                prefix=f"{slug_prefix}_light",
-                allowed_extensions=LOGO_EXTENSIONS,
-                base_dir=ctx.base_dir,
-            )
-        if logo_dark_upload is not None:
-            logo_dark_path = await save_upload_file(
-                logo_dark_upload,
-                ctx.logos_dir,
-                prefix=f"{slug_prefix}_dark",
-                allowed_extensions=LOGO_EXTENSIONS,
-                base_dir=ctx.base_dir,
-            )
-
-        is_active = (
-            values["is_active"]
-            if "is_active_present" in form
-            else existing.is_active
-        )
-
-        patch = BranchUpdateInput(
-            slug=values["slug"] or existing.slug,
-            ig_handle=values["ig_handle"],
-            display_name=values["display_name"],
-            city=city,
-            district=district,
-            phone=values["phone_primary"],
-            phone_primary=values["phone_primary"],
-            phone_secondary=values["phone_secondary"],
-            address=values["address"],
-            application_url=values["application_url"],
-            brand_tagline=values["brand_tagline"],
-            logo_path=logo_path,
-            logo_dark_path=logo_dark_path,
-            primary_color=values["primary_color"],
-            secondary_color=values["secondary_color"],
-            tone_notes=values["tone_notes"],
-            default_hashtags=parse_hashtags(values["local_hashtags"]),
-            is_active=is_active,
-        )
-        with open_db(ctx) as conn:
-            update_branch(conn, branch_id, patch)
+        await update_branch_from_form(ctx, branch_id, existing, form, values)
     except (BranchServiceError, ValidationError, UploadValidationError, ValueError) as exc:
         return ctx.jinja.TemplateResponse(
             request=request,
@@ -463,18 +501,7 @@ def toggle_branch_active(
     ctx: AppContext = Depends(get_ctx),
 ) -> Response:
     """Şubeyi pasife alır veya yeniden aktif eder."""
-    with open_db(ctx) as conn:
-        try:
-            current = get_branch(conn, branch_id)
-        except BranchNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-        updated = (
-            deactivate_branch(conn, branch_id)
-            if current.is_active
-            else activate_branch(conn, branch_id)
-        )
-    validation = validate_branch_profile(updated, base_dir=ctx.base_dir)
+    updated, validation = perform_toggle_branch_active(ctx, branch_id)
 
     if request.headers.get("HX-Request") == "true":
         return ctx.jinja.TemplateResponse(

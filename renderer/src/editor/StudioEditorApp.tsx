@@ -338,6 +338,17 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   const canvasBoxRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
 
+  const navOrigin = useMemo(() => {
+    if (typeof window === "undefined") {
+      return { fromStudio: false, queryBatchId: null as string | null };
+    }
+    const params = new URLSearchParams(window.location.search);
+    return {
+      fromStudio: params.get("from") === "studio",
+      queryBatchId: params.get("batch"),
+    };
+  }, []);
+
   const readOnly = Boolean(context?.job.read_only);
   const editableBlocks = context?.concept.editor.editable_blocks ?? [];
   const safeZone = context?.concept.safe_zone ?? DEFAULT_SAFE_ZONE;
@@ -1158,12 +1169,22 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
           <strong>Editör Açılamadı:</strong>{" "}
           {contextError || "İş bağlamı alınamadı."}
         </div>
-        <a href="/" className="editor-btn editor-btn-outline">
+        <a
+          href={navOrigin.fromStudio ? "/studio" : "/"}
+          className="editor-btn editor-btn-outline"
+        >
           Panoya Dön
         </a>
       </div>
     );
   }
+
+  const returnBatchId = navOrigin.queryBatchId || String(context.job.batch_id || "");
+  const backToBatchHref = navOrigin.fromStudio
+    ? returnBatchId
+      ? `/studio/batches/${returnBatchId}`
+      : "/studio"
+    : `/batches/${context.job.batch_id}`;
 
   const statusBadgeClass = STATUS_BADGE_CLASS[context.job.status] || "badge-taslak";
   const isRendering =
@@ -1180,7 +1201,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
       <header className="editor-topbar">
         <div className="editor-topbar-left">
           <a
-            href={`/batches/${context.job.batch_id}`}
+            href={backToBatchHref}
             className="editor-btn editor-btn-outline editor-btn-sm"
           >
             <svg
@@ -1474,7 +1495,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
               <button
                 type="button"
                 className={`editor-btn editor-btn-sm ${
-                  photoPanMode ? "editor-btn-primary" : "editor-btn-outline"
+                  photoPanMode ? "editor-btn-active" : "editor-btn-outline"
                 }`}
                 disabled={readOnly}
                 onClick={() => {
@@ -1891,7 +1912,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                         type="button"
                         className={`editor-btn editor-btn-sm ${
                           selectedBlock === blockId
-                            ? "editor-btn-primary"
+                            ? "editor-btn-active"
                             : "editor-btn-outline"
                         }`}
                         onClick={() => {
@@ -1969,7 +1990,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                     />
                     <button
                       type="submit"
-                      className="editor-btn editor-btn-primary editor-btn-sm"
+                      className="editor-btn editor-btn-outline editor-btn-sm"
                       disabled={searchLoading}
                     >
                       {searchLoading ? "Aranıyor…" : "Ara"}
