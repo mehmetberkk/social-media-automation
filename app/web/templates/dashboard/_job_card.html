@@ -1,12 +1,15 @@
 {% set job = item.job %}
 <article
   id="dashboard-card-{{ job.id }}"
-  class="studio-card {% if job.status.value == 'REVIZE_GEREKLI' %}revise-highlight{% elif job.status.value == 'HATA' %}error-highlight{% endif %}"
+  class="studio-card job-card {% if job.status.value == 'REVIZE_GEREKLI' %}revise-highlight{% elif job.status.value == 'HATA' %}error-highlight{% endif %}{% if job.status.value in ['RENDER_KUYRUKTA', 'RENDER_EDILIYOR'] %} is-queued{% endif %}"
 >
   <div class="card-top">
     <div>
       <strong>{{ item.branch_display_name }}</strong>
-      <div class="muted-meta">@{{ item.branch_handle }} &middot; {{ item.target_date }}</div>
+      <div class="meta-row">
+        <span>@{{ item.branch_handle }}</span>
+        <span class="mono-reading">{{ item.target_date }}</span>
+      </div>
       <div class="muted-meta">{{ item.concept_name }}</div>
     </div>
     <div class="card-badges">
@@ -18,9 +21,9 @@
   {% if job.status.value in ['RENDER_EDILDI', 'ONAYLANDI', 'PAYLASILDI'] and job.output_media_path %}
   <div class="media-preview">
     {% if (job.output_media_path | is_video_path) or item.media_type.value in ['REELS', 'VIDEO_STORY'] %}
-    <video controls preload="metadata" src="/jobs/{{ job.id }}/media?v={{ job.revision }}"></video>
+    <video controls preload="metadata" poster="/static/img/video-poster.svg" src="/jobs/{{ job.id }}/media?v={{ job.revision }}"></video>
     {% else %}
-    <img src="/jobs/{{ job.id }}/media?v={{ job.revision }}" alt="{{ item.branch_display_name }} — {{ item.concept_name }}" />
+    <img src="/jobs/{{ job.id }}/media?v={{ job.revision }}" alt="{{ item.branch_display_name }}: {{ item.concept_name }}" />
     {% endif %}
   </div>
   {% elif job.status.value == 'HATA' %}
@@ -33,18 +36,18 @@
       hx-post="/jobs/{{ job.id }}/retry-render"
       hx-target="#dashboard-card-{{ job.id }}"
       hx-swap="outerHTML"
-      style="margin-top: 0.6rem; margin-bottom: 0;"
+      style="margin-top: 0.5rem; margin-bottom: 0;"
     >
-      <button type="submit" style="width: auto; padding: 0.35rem 0.7rem; font-size: 0.82rem;">Tekrar Dene</button>
+      <button type="submit">Tekrar Dene</button>
     </form>
   </div>
   {% else %}
   <div class="media-preview">
     <div class="media-placeholder">
       {% if job.status.value == 'RENDER_KUYRUKTA' %}
-        Render kuyruğunda işleniyor...
+        Render kuyruğunda işleniyor…
       {% elif job.status.value == 'METIN_HAZIR' %}
-        Metin hazır — render onayı bekleniyor (<a href="/batches/{{ job.batch_id }}">Partiye git</a>)
+        Metin hazır, render onayı bekleniyor (<a href="/batches/{{ job.batch_id }}">Partiye git</a>)
       {% else %}
         Önizleme henüz hazır değil ({{ job.status | status_label }}).
       {% endif %}
@@ -59,7 +62,7 @@
 
   {% if job.published_at %}
   <div class="muted-meta">
-    <strong>Paylaşım Zamanı:</strong> {{ job.published_at | format_dt }}
+    <strong>Paylaşım Zamanı:</strong> <span class="mono-reading">{{ job.published_at | format_dt }}</span>
   </div>
   {% endif %}
 

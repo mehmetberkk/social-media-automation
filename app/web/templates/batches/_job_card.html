@@ -1,6 +1,6 @@
 <article
   id="job-{{ job.id }}"
-  class="studio-card {% if job.status.value == 'REVIZE_GEREKLI' %}revise-highlight{% elif job.status.value == 'HATA' %}error-highlight{% endif %}"
+  class="studio-card job-card {% if job.status.value == 'REVIZE_GEREKLI' %}revise-highlight{% elif job.status.value == 'HATA' %}error-highlight{% endif %}{% if job.status.value in ['RENDER_KUYRUKTA', 'RENDER_EDILIYOR'] %} is-queued{% endif %}"
 >
   <div class="card-top">
     <div>
@@ -10,7 +10,10 @@
         {% endif %}
         <strong>{{ branch.display_name }}</strong>
       </label>
-      <div class="muted-meta">@{{ branch.handle }} &middot; {{ branch.city }} / {{ branch.district }}</div>
+      <div class="meta-row">
+        <span>@{{ branch.handle }}</span>
+        <span>{{ branch.city }} / {{ branch.district }}</span>
+      </div>
     </div>
     <div class="card-badges">
       <span class="badge {{ job.status | status_css_class }}">{{ job.status | status_label }}</span>
@@ -39,9 +42,9 @@
       hx-post="/batches/{{ batch.id }}/jobs/{{ job.id }}/retry"
       hx-target="#job-{{ job.id }}"
       hx-swap="outerHTML"
-      style="margin-top: 0.6rem; margin-bottom: 0;"
+      style="margin-top: 0.5rem; margin-bottom: 0;"
     >
-      <button type="submit" style="width: auto; padding: 0.35rem 0.7rem; font-size: 0.82rem;">Tekrar Dene</button>
+      <button type="submit">Tekrar Dene</button>
     </form>
   </div>
   {% elif job.error_message or job.error_log %}
@@ -65,7 +68,7 @@
   >
     {% for spec in manifest.text_fields %}
       {% set val = job.text_fields.get(spec.name, '') %}
-      <label style="font-size: 0.88rem;">
+      <label>
         {{ spec.label }}
         <span class="char-hint">(maks. {{ spec.max_chars }} karakter{% if spec.required %}, zorunlu{% endif %})</span>
         {% if spec.type == 'textarea' %}
@@ -89,7 +92,7 @@
       </label>
     {% endfor %}
 
-    <label style="font-size: 0.88rem;">
+    <label>
       Instagram Açıklaması (Caption)
       <textarea
         name="caption"

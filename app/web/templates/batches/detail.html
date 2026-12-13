@@ -1,17 +1,19 @@
 {% extends "base.html" %}
-{% block title %}Metin Onayı (#{{ batch.id }}) — Yerel İçerik Stüdyosu{% endblock %}
+{% block title %}Metin Onayı (#{{ batch.id }}): Yerel İçerik Stüdyosu{% endblock %}
 
 {% block content %}
 <div class="page-header">
   <div>
-    <h1>{{ template.name }} — Metin İnceleme ve Onay</h1>
-    <p class="page-subtitle">
-      Parti #{{ batch.id }} &middot;
-      Hedef Tarih: <strong>{{ batch.target_date.isoformat() }}</strong> &middot;
+    <h1>{{ template.name }}: Metin İnceleme ve Onay</h1>
+    <div class="meta-row">
+      <span class="mono-reading">Parti #{{ batch.id }}</span>
+      <span class="meta-sep" aria-hidden="true"></span>
+      <span>Hedef Tarih: <strong class="mono-reading">{{ batch.target_date.isoformat() }}</strong></span>
+      <span class="meta-sep" aria-hidden="true"></span>
       <span class="badge badge-format">{{ template.media_type | media_type_badge }}</span>
-    </p>
+    </div>
   </div>
-  <div style="display: flex; gap: 0.5rem;">
+  <div class="card-actions">
     <a href="/?target_date={{ batch.target_date.isoformat() }}" role="button" class="outline">Dağıtım Panosunu Aç</a>
     <a href="/batches/new" role="button" class="outline secondary">Yeni Kampanya</a>
   </div>
@@ -19,31 +21,105 @@
 
 {% include "batches/_queue_status.html" %}
 
+{% set completed_jobs = (summary.rendered_count or 0) + (summary.approved_count or 0) %}
+{% set total_jobs = summary.total or 0 %}
+{% set progress_pct = ((completed_jobs * 100) // total_jobs) if total_jobs > 0 else 0 %}
+{% if progress_pct > 100 %}{% set progress_pct = 100 %}{% endif %}
+
+<section class="batch-summary-band" aria-label="Parti İlerleme ve Toplu Aksiyonlar">
+  <div class="batch-progress-head">
+    <div>
+      <strong>Parti İlerleme Durumu</strong>
+      <div class="muted-meta">Tamamlanan / Toplam İş: <strong class="mono-reading">{{ completed_jobs }} / {{ total_jobs }}</strong></div>
+    </div>
+    <span class="badge badge-format mono-reading">%{{ progress_pct }}</span>
+  </div>
+  <div class="batch-progress-track" role="progressbar" aria-valuenow="{{ progress_pct }}" aria-valuemin="0" aria-valuemax="100">
+    <div class="batch-progress-fill" style="transform: scaleX({{ (progress_pct / 100.0) | round(4) }});"></div>
+  </div>
+
+  <div class="batch-action-row">
+    <form id="enqueue-form" method="post" action="/batches/{{ batch.id }}/enqueue" class="card-actions">
+      <div>
+        <strong>Operatör Onayı ve Render Kuyruğu</strong>
+        <div class="muted-meta">Seçili ve <em>Metin Hazır</em> durumundaki şubeler sırayla render edilir.</div>
+      </div>
+      <button type="submit">Onayla ve Render Kuyruğuna Gönder</button>
+    </form>
+  </div>
+
+  <div class="batch-action-row">
+    <form method="post" action="/batches/{{ batch.id }}/approve-all" class="card-actions" style="width: 100%; justify-content: space-between;">
+      <div>
+        <strong>Render Sonrası Toplu Onay</strong>
+        <div class="muted-meta">Onay bekleyen <em>Render Edildi</em> iş sayısı: <strong class="mono-reading">{{ summary.awaiting_approval_count }}</strong></div>
+      </div>
+      <button type="submit" class="outline" {% if summary.awaiting_approval_count == 0 %}disabled{% endif %}>
+        Tümünü Onayla ({{ summary.awaiting_approval_count }})
+      </button>
+    </form>
+  </div>
+</section>
+
 {% if summary.error_count > 0 or summary.manual_entry_needed_count > 0 %}
-<div class="alert alert-error" role="alert" style="margin-bottom: 1.25rem;">
+<div class="alert alert-error" role="alert">
   <strong>Metin Üretim / Render Hatası:</strong>
   LLM servisine erişilemeyen veya hata veren işler için aşağıdaki kartlardan tüm dinamik metin alanlarını elle doldurup <em>Metni Kaydet</em> ile <em>Metin Hazır</em> durumuna geçirebilirsiniz.
 </div>
 {% endif %}
 
-<article style="margin-bottom: 1.25rem;">
-  <form id="enqueue-form" method="post" action="/batches/{{ batch.id }}/enqueue" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; margin: 0;">
+{% if jobs %}
+<section class="poster-section">
+  <div class="studio-band-head">
     <div>
-      <strong>Operatör Onayı ve Render Kuyruğu</strong><br />
-      <small class="muted-meta">Seçili ve <em>Metin Hazır</em> durumundaki şubeler sırayla render edilir.</small>
+      <h2>Afiş ve Medya Önizleme Izgarası</h2>
+      <p class="page-subtitle">4:5 afiş provaları, durum rozetleri ve tek tıkla editör veya indirme aksiyonları.</p>
     </div>
-    <button type="submit" style="width: auto; margin: 0;">Onayla ve Render Kuyruğuna Gönder</button>
-  </form>
-  <form method="post" action="/batches/{{ batch.id }}/approve-all" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px solid var(--pico-muted-border-color, #cbd5e1); margin-bottom: 0;">
-    <div>
-      <strong>Render Sonrası Toplu Onay</strong><br />
-      <small class="muted-meta">Onay bekleyen <em>Render Edildi</em> iş sayısı: <strong>{{ summary.awaiting_approval_count }}</strong></small>
-    </div>
-    <button type="submit" class="outline" style="width: auto; margin: 0;" {% if summary.awaiting_approval_count == 0 %}disabled{% endif %}>
-      Tümünü Onayla ({{ summary.awaiting_approval_count }})
-    </button>
-  </form>
-</article>
+  </div>
+  <div class="poster-grid">
+    {% for item in jobs %}
+      {% set job = item.job %}
+      {% set branch = item.branch %}
+      <article class="poster-card {% if job.status.value in ['RENDER_KUYRUKTA', 'RENDER_EDILIYOR'] %}is-queued{% endif %}">
+        <div class="card-top">
+          <div>
+            <strong>{{ branch.display_name }}</strong>
+            <div class="muted-meta">@{{ branch.handle }}</div>
+          </div>
+          <span class="badge {{ job.status | status_css_class }}">{{ job.status | status_label }}</span>
+        </div>
+
+        <div class="poster-frame">
+          {% if job.status.value in ['RENDER_EDILDI', 'ONAYLANDI', 'PAYLASILDI'] and job.output_media_path %}
+            {% if (job.output_media_path | is_video_path) or template.media_type.value in ['REELS', 'VIDEO_STORY'] %}
+              <video controls preload="metadata" poster="/static/img/video-poster.svg" src="/jobs/{{ job.id }}/media?v={{ job.revision }}"></video>
+            {% else %}
+              <img src="/jobs/{{ job.id }}/media?v={{ job.revision }}" alt="{{ branch.display_name }}: {{ template.name }}" />
+            {% endif %}
+          {% else %}
+            <div class="poster-frame-empty">
+              {% if job.status.value in ['RENDER_KUYRUKTA', 'RENDER_EDILIYOR'] %}
+                Render işleniyor…
+              {% else %}
+                {{ job.status | status_label }}
+              {% endif %}
+            </div>
+          {% endif %}
+        </div>
+
+        <div class="card-actions">
+          {% if manifest and manifest.is_editor_enabled %}
+          <a href="/jobs/{{ job.id }}/editor" role="button" class="outline">Editörde Aç</a>
+          {% endif %}
+          {% if job.output_media_path %}
+          <a href="/jobs/{{ job.id }}/media?v={{ job.revision }}" download role="button" class="outline secondary">İndir</a>
+          {% endif %}
+        </div>
+      </article>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
 
 <div class="cards-grid">
   {% for item in jobs %}

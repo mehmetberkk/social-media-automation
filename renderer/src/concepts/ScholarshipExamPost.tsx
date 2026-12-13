@@ -104,12 +104,12 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
         : LOCAL_FONT_STACK;
 
   const isLightTheme = themeVariant === "light" || themeVariant === "yellow";
-  const heroLeadColor =
-    overlayMode === "clean"
-      ? "#FFFFFF"
-      : palette.titleColor;
-  const heroAccentColor =
-    themeVariant === "yellow" ? RED : YELLOW;
+  const isYellowTheme = themeVariant === "yellow";
+  const isNavyTheme = themeVariant === "navy";
+  const headlineLeadColor = isNavyTheme ? "#FFFFFF" : NAVY;
+  const headlineAccentColor = isNavyTheme ? YELLOW : RED;
+  const headlineTextShadow =
+    isNavyTheme ? "0 6px 20px rgba(0, 0, 0, 0.45)" : "none";
 
   const themedScrimColor =
     themeVariant === "navy"
@@ -250,6 +250,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
           width: "100%",
           height: "100%",
           overflow: "hidden",
+          zIndex: 0,
           ...computeBlockStyle(overrides, "media_block"),
         }}
       >
@@ -287,8 +288,8 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
         />
       ) : null}
 
-      {/* Variant-specific readability scrims when overlayMode is clean */}
-      {designVariant === "top_hero" ? (
+      {/* Variant-specific readability scrims only when overlayMode is themed on navy */}
+      {overlayMode === "themed" && themeVariant === "navy" && designVariant === "top_hero" ? (
         <>
           <div
             style={{
@@ -319,7 +320,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
         </>
       ) : null}
 
-      {designVariant === "split_left" ? (
+      {overlayMode === "themed" && themeVariant === "navy" && designVariant === "split_left" ? (
         <>
           <div
             style={{
@@ -350,7 +351,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
         </>
       ) : null}
 
-      {designVariant === "center_stage" ? (
+      {overlayMode === "themed" && themeVariant === "navy" && designVariant === "center_stage" ? (
         <div
           style={{
             position: "absolute",
@@ -368,6 +369,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
           style={{
             position: "absolute",
             inset: 60,
+            zIndex: 10,
             display: "flex",
             flexDirection: "column",
             justifyContent: "space-between",
@@ -401,16 +403,16 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
                   lineHeight: 1.02,
                   letterSpacing: 1,
                   textTransform: "uppercase",
-                  textShadow: "0 6px 20px rgba(0, 0, 0, 0.45)",
+                  textShadow: headlineTextShadow,
                   textAlign: "center",
                   maxWidth: 940,
                 }}
               >
-                <span style={{ color: heroLeadColor }}>{headlineLead}</span>
+                <span style={{ color: headlineLeadColor }}>{headlineLead}</span>
                 {headlineAccent ? (
                   <>
                     {" "}
-                    <span style={{ color: heroAccentColor }}>{headlineAccent}</span>
+                    <span style={{ color: headlineAccentColor }}>{headlineAccent}</span>
                   </>
                 ) : null}
               </div>
@@ -425,8 +427,8 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
                   alignItems: "center",
                   justifyContent: "center",
                   gap: 16,
-                  backgroundColor: YELLOW,
-                  color: NAVY,
+                  backgroundColor: themeVariant === "yellow" ? NAVY : YELLOW,
+                  color: themeVariant === "yellow" ? "#FFFFFF" : NAVY,
                   padding: "12px 26px",
                   borderRadius: 14,
                   boxShadow: "0 10px 24px rgba(0, 0, 0, 0.28)",
@@ -449,8 +451,8 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
                       fontFamily: fontPreset === "editorial" ? CAVEAT_FONT_STACK : bodyFont,
                       fontSize: fontPreset === "editorial" ? 30 : 22,
                       fontWeight: 800,
-                      color: RED,
-                      borderLeft: `3px solid ${NAVY}`,
+                      color: themeVariant === "yellow" ? YELLOW : RED,
+                      borderLeft: `3px solid ${themeVariant === "yellow" ? YELLOW : NAVY}`,
                       paddingLeft: 14,
                       lineHeight: 1.1,
                     }}
@@ -501,6 +503,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
           style={{
             position: "absolute",
             inset: 60,
+            zIndex: 10,
             display: "flex",
             flexDirection: "column",
             justifyContent: "space-between",
@@ -529,14 +532,14 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
                   fontWeight: 900,
                   lineHeight: 1.02,
                   textTransform: "uppercase",
-                  textShadow: "0 6px 18px rgba(0, 0, 0, 0.45)",
+                  textShadow: headlineTextShadow,
                 }}
               >
-                <span style={{ color: "#FFFFFF" }}>{headlineLead}</span>
+                <span style={{ color: headlineLeadColor }}>{headlineLead}</span>
                 {headlineAccent ? (
                   <>
                     <br />
-                    <span style={{ color: YELLOW }}>{headlineAccent}</span>
+                    <span style={{ color: headlineAccentColor }}>{headlineAccent}</span>
                   </>
                 ) : null}
               </div>
@@ -551,8 +554,8 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
                   flexDirection: "column",
                   alignItems: "flex-start",
                   gap: 6,
-                  backgroundColor: themeVariant === "yellow" ? RED : YELLOW,
-                  color: themeVariant === "yellow" ? "#FFFFFF" : NAVY,
+                  backgroundColor: isYellowTheme ? RED : YELLOW,
+                  color: isYellowTheme ? "#FFFFFF" : NAVY,
                   padding: "18px 30px",
                   borderRadius: 16,
                   boxShadow: "0 12px 26px rgba(0, 0, 0, 0.3)",
@@ -623,6 +626,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
           style={{
             position: "absolute",
             inset: 60,
+            zIndex: 10,
             display: "flex",
             flexDirection: "column",
             justifyContent: "space-between",
@@ -657,16 +661,16 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
                   fontWeight: 900,
                   lineHeight: 1.04,
                   textTransform: "uppercase",
-                  textShadow: "0 8px 24px rgba(0, 0, 0, 0.5)",
+                  textShadow: headlineTextShadow,
                   textAlign: "center",
                   overflowWrap: "break-word",
                 }}
               >
-                <span style={{ color: "#FFFFFF" }}>{headlineLead}</span>
+                <span style={{ color: headlineLeadColor }}>{headlineLead}</span>
                 {headlineAccent ? (
                   <>
                     {" "}
-                    <span style={{ color: YELLOW }}>{headlineAccent}</span>
+                    <span style={{ color: headlineAccentColor }}>{headlineAccent}</span>
                   </>
                 ) : null}
               </div>
@@ -749,6 +753,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
               top: 60,
               left: 60,
               right: 60,
+              zIndex: 10,
               display: "flex",
               justifyContent: "flex-end",
             }}
@@ -766,6 +771,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
               right: 0,
               bottom: 0,
               height: "48%",
+              zIndex: 10,
               backgroundColor: hexToRgba(palette.background, 0.94),
               borderTop: `6px solid ${themeVariant === "yellow" ? RED : YELLOW}`,
               padding: "32px 60px 40px 60px",
@@ -789,11 +795,11 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
                   textAlign: "center",
                 }}
               >
-                <span style={{ color: palette.titleColor }}>{headlineLead}</span>
+                <span style={{ color: headlineLeadColor }}>{headlineLead}</span>
                 {headlineAccent ? (
                   <>
                     {" "}
-                    <span style={{ color: themeVariant === "navy" ? YELLOW : RED }}>
+                    <span style={{ color: headlineAccentColor }}>
                       {headlineAccent}
                     </span>
                   </>

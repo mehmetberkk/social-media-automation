@@ -1,44 +1,127 @@
 <!DOCTYPE html>
-<html lang="tr" data-theme="light">
+<html lang="tr" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Yerel İçerik Stüdyosu: çok şubeli kampanya üretimi, metin onayı ve afiş editörü." />
   <title>{% block title %}Yerel İçerik Stüdyosu{% endblock %}</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css" />
-  <link rel="stylesheet" href="/static/studio.css" />
-  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <script>
+    (function () {
+      try {
+        var saved = window.localStorage.getItem("studio-theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (_e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/css/studio_theme.css" />
+  <script src="/static/js/htmx.min.js"></script>
+  <script src="/static/js/studio_ui.js" defer></script>
   <script src="/static/studio.js" defer></script>
 </head>
 <body>
-  <header class="studio-header">
-    <div class="container">
-      <nav aria-label="Ana Menü">
-        <ul>
-          <li><a href="/" class="brand-link"><strong>Yerel İçerik Stüdyosu</strong></a></li>
-        </ul>
-        <ul>
-          <li>
-            <a href="/" class="{% if active_nav == 'dashboard' %}nav-active{% endif %}">Dağıtım Panosu</a>
-          </li>
-          <li>
-            <a href="/batches/new" class="{% if active_nav == 'batches' %}nav-active{% endif %}">Yeni Kampanya / Üret</a>
-          </li>
-          <li>
-            <a href="/branches" class="{% if active_nav == 'branches' %}nav-active{% endif %}">Şubeler</a>
-          </li>
-        </ul>
-      </nav>
-    </div>
-  </header>
+  <div class="studio-shell">
+    <aside class="studio-sidebar" aria-label="Ana Menü">
+      <div>
+        <div class="sidebar-header">
+          <div class="sidebar-title-row">
+            <a href="/" class="sidebar-brand-group">
+              <span class="sidebar-brand-mark">YİS</span>
+              <span class="sidebar-brand">İçerik Stüdyosu</span>
+            </a>
+            <button
+              type="button"
+              class="sidebar-theme-btn"
+              data-theme-toggle
+              title="Tema Değiştir"
+              aria-label="Koyu ve Açık Tema Arasında Geçiş Yap"
+              aria-pressed="false"
+            >
+              <svg data-icon-sun viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="4"></circle>
+                <path d="M12 2v2"></path>
+                <path d="M12 20v2"></path>
+                <path d="m4.93 4.93 1.41 1.41"></path>
+                <path d="m17.66 17.66 1.41 1.41"></path>
+                <path d="M2 12h2"></path>
+                <path d="M20 12h2"></path>
+                <path d="m6.34 17.66-1.41 1.41"></path>
+                <path d="m19.07 4.93-1.41 1.41"></path>
+              </svg>
+              <svg data-icon-moon viewBox="0 0 24 24" style="display: none;" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+              </svg>
+            </button>
+          </div>
+          <p class="sidebar-subtitle">Çok Şubeli Üretim ve Dağıtım</p>
+        </div>
 
-  <main class="container studio-main">
-    {% if flash_error %}
-    <div class="alert alert-error" role="alert">{{ flash_error }}</div>
-    {% endif %}
-    {% if flash_success %}
-    <div class="alert alert-success" role="status">{{ flash_success }}</div>
-    {% endif %}
-    {% block content %}{% endblock %}
-  </main>
+        <nav class="sidebar-nav" aria-label="Stüdyo Gezintisi">
+          <a href="/" class="sidebar-nav-item {% if active_nav == 'dashboard' %}nav-active{% endif %}">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="9" rx="1"></rect>
+              <rect x="14" y="3" width="7" height="5" rx="1"></rect>
+              <rect x="14" y="12" width="7" height="9" rx="1"></rect>
+              <rect x="3" y="16" width="7" height="5" rx="1"></rect>
+            </svg>
+            <span class="sidebar-nav-title">Dağıtım Panosu</span>
+          </a>
+
+          <a href="/batches/new" class="sidebar-nav-item {% if active_nav == 'batches' %}nav-active{% endif %}">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 5v14"></path>
+              <path d="M5 12h14"></path>
+            </svg>
+            <span class="sidebar-nav-title">Yeni Kampanya / Üret</span>
+          </a>
+
+          <a href="/batches/new#template-approval-panel" class="sidebar-nav-item">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="1"></rect>
+              <path d="M3 10h18"></path>
+              <path d="M9 10v10"></path>
+            </svg>
+            <span class="sidebar-nav-title">Şablon Onay Kapısı</span>
+          </a>
+
+          <a href="/branches" class="sidebar-nav-item {% if active_nav == 'branches' %}nav-active{% endif %}">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 21h18"></path>
+              <path d="M5 21V7l7-4 7 4v14"></path>
+              <path d="M9 11h6"></path>
+              <path d="M9 15h6"></path>
+            </svg>
+            <span class="sidebar-nav-title">Şubeler</span>
+          </a>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <a href="/batches/new" class="sidebar-cta">+ Yeni Parti</a>
+      </div>
+    </aside>
+
+    <div class="studio-sidebar-backdrop" data-sidebar-backdrop aria-hidden="true"></div>
+
+    <div class="studio-content-wrap">
+      <div class="studio-mobile-bar">
+        <button type="button" class="outline secondary" data-sidebar-toggle>
+          Menü
+        </button>
+        <span class="studio-mobile-title">Yerel İçerik Stüdyosu</span>
+      </div>
+
+      <main class="studio-main">
+        {% if flash_error %}
+        <div class="alert alert-error" role="alert">{{ flash_error }}</div>
+        {% endif %}
+        {% if flash_success %}
+        <div class="alert alert-success" role="status">{{ flash_success }}</div>
+        {% endif %}
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
 </body>
 </html>

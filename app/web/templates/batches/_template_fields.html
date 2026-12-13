@@ -1,17 +1,19 @@
-<article>
-  <header>
-    <strong>{{ manifest.name }}</strong>
-    <span class="badge badge-format">{{ manifest.media_type | media_type_badge }}</span>
-    <small class="muted-meta">{{ manifest.width }}x{{ manifest.height }}</small>
+<section class="studio-band">
+  <div class="studio-band-head">
+    <div class="meta-row">
+      <strong>{{ manifest.name }}</strong>
+      <span class="badge badge-format">{{ manifest.media_type | media_type_badge }}</span>
+      <span class="mono-reading">{{ manifest.width }}×{{ manifest.height }}</span>
+    </div>
     {% if manifest.description %}
-    <p class="muted-meta" style="margin: 0.35rem 0 0 0;">{{ manifest.description }}</p>
+    <p class="page-subtitle">{{ manifest.description }}</p>
     {% endif %}
-  </header>
+  </div>
 
   {% if manifest.shared_fields %}
     {% for field in manifest.shared_fields %}
       {% set current_val = shared_params.get(field.name, '') %}
-      <div style="margin-bottom: 1rem;">
+      <div>
         {% if field.type == 'select' %}
         <label>
           {{ field.label }}{% if field.required %} *{% endif %}
@@ -120,15 +122,16 @@
   {% else %}
   <p class="muted-meta">Bu şablon için ortak kampanya parametresi gerekmiyor.</p>
   {% endif %}
-</article>
+</section>
 
-<article style="margin-top: 1rem;">
-  <header>
+<section class="studio-band">
+  <div class="studio-band-head">
     <strong>Hedef Aktif Şubeler</strong>
-    <p class="muted-meta" style="margin: 0.2rem 0 0 0;">Her şube için seçilen konseptin marka gereksinimleri aşağıda kontrol edilir.</p>
-  </header>
+    <span class="muted-meta">Her şube için seçilen konseptin marka gereksinimleri aşağıda kontrol edilir.</span>
+  </div>
 
   {% if branch_items %}
+  <div class="branch-pill-grid">
     {% for item in branch_items %}
       {% set b = item.branch %}
       {% set v = item.validation %}
@@ -142,14 +145,17 @@
           />
           <span>
             <strong>{{ b.display_name }}</strong>
-            <span class="muted-meta">@{{ b.handle }} &middot; {{ b.city }} / {{ b.district }}</span>
-            {% if v.is_valid and not v.warnings %}
-              <span class="badge badge-active">Hazır</span>
-            {% elif v.is_valid and v.warnings %}
-              <span class="badge badge-kuyrukta">Uyarılı</span>
-            {% else %}
-              <span class="badge badge-hata">Eksik</span>
-            {% endif %}
+            <span class="branch-item-meta muted-meta">
+              <span>@{{ b.handle }}</span>
+              <span>{{ b.city }} / {{ b.district }}</span>
+              {% if v.is_valid and not v.warnings %}
+                <span class="badge badge-active">Hazır</span>
+              {% elif v.is_valid and v.warnings %}
+                <span class="badge badge-kuyrukta">Uyarılı</span>
+              {% else %}
+                <span class="badge badge-hata">Eksik</span>
+              {% endif %}
+            </span>
           </span>
         </label>
         {% if v.errors or v.warnings %}
@@ -164,7 +170,8 @@
         {% endif %}
       </div>
     {% endfor %}
+  </div>
   {% else %}
     <p>Aktif şube bulunamadı. Önce <a href="/branches/new">şube ekleyin</a>.</p>
   {% endif %}
-</article>
+</section>

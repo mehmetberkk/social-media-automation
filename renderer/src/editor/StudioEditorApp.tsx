@@ -174,6 +174,31 @@ const PROVIDER_LABELS: Record<string, string> = {
   local_pool: "Yerel Havuz",
 };
 
+type InspectorTab = "design" | "media" | "texts";
+
+interface ToastState {
+  id: number;
+  kind: "success" | "error";
+  message: string;
+}
+
+const STATUS_BADGE_CLASS: Record<string, string> = {
+  TASLAK: "badge-taslak",
+  METIN_HAZIR: "badge-metin-hazir",
+  KUYRUKTA: "badge-kuyrukta",
+  RENDER_EDILDI: "badge-render-edildi",
+  ONAYLANDI: "badge-onaylandi",
+  PAYLASILDI: "badge-paylasildi",
+  REVIZE: "badge-revize",
+  HATA: "badge-hata",
+};
+
+const THEME_VARIANT_OPTIONS = [
+  { value: "navy", label: "Lacivert", dotColor: "#1e3a8a" },
+  { value: "yellow", label: "Sarı", dotColor: "#eab308" },
+  { value: "light", label: "Açık", dotColor: "#f8fafc" },
+] as const;
+
 function createDefaultOverrides(): LayoutOverrides {
   return {
     version: 1,
@@ -299,9 +324,15 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   const [actionBusy, setActionBusy] = useState<"draft" | "approve" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionWarnings, setActionWarnings] = useState<string[]>([]);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [overflowConfirm, setOverflowConfirm] = useState<EditableBlockId[] | null>(null);
   const [downloadFailure, setDownloadFailure] = useState<string | null>(null);
+
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("design");
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [isLightTheme, setIsLightTheme] = useState<boolean>(() =>
+    typeof document !== "undefined" &&
+    document.documentElement.getAttribute("data-theme") === "light"
+  );
 
   const stageViewportRef = useRef<HTMLDivElement | null>(null);
   const canvasBoxRef = useRef<HTMLDivElement | null>(null);
@@ -427,6 +458,55 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
   }, [isDirty]);
+
+  // Auto-dismiss floating toast after 2.5 seconds
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => {
+      setToast((curr) => (curr && curr.id === toast.id ? null : curr));
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  // Sync light/dark theme if changed from another tab or left rail
+  useEffect(() => {
+    const syncTheme = () => {
+      try {
+        const saved =
+          window.localStorage.getItem("studio-theme") ||
+          window.localStorage.getItem("studio_theme") ||
+          window.localStorage.getItem("theme");
+        const light = saved === "light";
+        if (light) {
+          document.documentElement.setAttribute("data-theme", "light");
+        } else {
+          document.documentElement.removeAttribute("data-theme");
+        }
+        setIsLightTheme(light);
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener("storage", syncTheme);
+    return () => window.removeEventListener("storage", syncTheme);
+  }, []);
+
+  const toggleTheme = () => {
+    const nextLight = !isLightTheme;
+    setIsLightTheme(nextLight);
+    if (nextLight) {
+      document.documentElement.setAttribute("data-theme", "light");
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+    }
+    try {
+      const val = nextLight ? "light" : "dark";
+      window.localStorage.setItem("studio-theme", val);
+      window.localStorage.setItem("studio_theme", val);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   // Fit 1080x1350 reference canvas responsively via ResizeObserver
   useEffect(() => {
@@ -975,7 +1055,6 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     setActionBusy(kind);
     setActionError(null);
     setActionWarnings([]);
-    setActionNotice(null);
     setDownloadFailure(null);
     const base: Record<string, unknown> = {
       text_fields: textValues,
@@ -1021,10 +1100,10 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
         setOverflowConfirm(null);
         const warns = Array.isArray(payload?.warnings) ? (payload!.warnings as string[]) : [];
         setActionWarnings(warns);
-        setActionNotice(
+        const msg =
           (typeof payload?.saved_notice === "string" && payload.saved_notice) ||
-            (kind === "draft" ? "Taslak kaydedildi ✓" : "Onaylandı; render kuyruğuna alındı ✓")
-        );
+          (kind === "draft" ? "Taslak kaydedildi" : "Onaylandı; render kuyruğuna alındı");
+        setToast({ id: Date.now(), kind: "success", message: msg });
         return;
       }
       const msg = formatApiDetail(payload, `İşlem başarısız (HTTP ${res.status}).`);
@@ -1033,16 +1112,17 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
       } else if (res.status === 502) {
         setDownloadFailure(msg);
       } else {
-        setActionError(
+        const errText =
           res.status === 409
             ? `Benzersizlik/durum çakışması: ${msg}`
             : res.status === 422
               ? `Doğrulama hatası: ${msg}`
-              : msg
-        );
+              : msg;
+        setActionError(errText);
       }
     } catch {
-      setActionError("Ağ veya sunucu hatası oluştu.");
+      const netErr = "Ağ veya sunucu hatası oluştu.";
+      setActionError(netErr);
     } finally {
       setActionBusy(null);
     }
@@ -1085,44 +1165,159 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     );
   }
 
+  const statusBadgeClass = STATUS_BADGE_CLASS[context.job.status] || "badge-taslak";
+  const isRendering =
+    actionBusy === "approve" || context.job.status === "KUYRUKTA";
+  const downloadUrl = (
+    context.job as unknown as { download_url?: string | null }
+  ).download_url;
+  const hasTextTabAlert =
+    hasTextErrors || outOfSafeZoneBlocks.length > 0 || overflowBlocks.length > 0;
+
   return (
     <div className="editor-shell">
-      {/* Top Toolbar */}
+      {/* Sticky Glass Top Toolbar */}
       <header className="editor-topbar">
         <div className="editor-topbar-left">
-          <a href={`/batches/${context.job.batch_id}`} className="editor-btn editor-btn-outline">
-            ← Partiye Dön
+          <a
+            href={`/batches/${context.job.batch_id}`}
+            className="editor-btn editor-btn-outline editor-btn-sm"
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M19 12H5" />
+              <path d="M12 19l-7-7 7-7" />
+            </svg>
+            Partiye Dön
           </a>
-          <div>
+          <div className="editor-title-group">
             <div className="editor-title">
-              {context.render_props.brand_props.display_name} — {context.concept.name}
+              {context.render_props.brand_props.display_name}: {context.concept.name}
             </div>
             <div className="editor-subtitle">
-              İş #{context.job.id} &middot; Durum: <strong>{context.job.status}</strong> &middot;
-              Revizyon: {context.job.revision}
-              {isDirty ? " • Kaydedilmemiş önizleme değişikliği var" : ""}
+              <span>İş #{context.job.id}</span>
+              <span className={`badge ${statusBadgeClass}`}>{context.job.status}</span>
+              <span>Revizyon {context.job.revision}</span>
             </div>
           </div>
         </div>
+
         <div className="editor-topbar-right">
-          <label className="editor-toggle">
-            <input
-              type="checkbox"
-              checked={showSafeZone}
-              onChange={(e) => setShowSafeZone(e.target.checked)}
-            />
-            <span>60 px Güvenli Alan Kılavuzu</span>
-          </label>
+          {isDirty && (
+            <span className="editor-dirty-pill" title="Kaydedilmemiş değişiklikler var">
+              Kaydedilmemiş değişiklik
+            </span>
+          )}
+
           <button
             type="button"
-            className={`editor-btn ${photoPanMode ? "editor-btn-primary" : "editor-btn-outline"}`}
-            disabled={readOnly}
-            onClick={() => {
-              setPhotoPanMode((v) => !v);
-              setSelectedBlock(null);
-            }}
+            className="editor-btn editor-btn-outline editor-btn-icon"
+            onClick={toggleTheme}
+            title={isLightTheme ? "Koyu Temaya Geç" : "Açık Temaya Geç"}
+            aria-label={isLightTheme ? "Koyu Temaya Geç" : "Açık Temaya Geç"}
           >
-            {photoPanMode ? "Kadraj Sürükleme: Açık" : "Kadraj Sürükle"}
+            {isLightTheme ? (
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            ) : (
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="5" />
+                <line x1="12" y1="1" x2="12" y2="3" />
+                <line x1="12" y1="21" x2="12" y2="23" />
+                <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+                <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+                <line x1="1" y1="12" x2="3" y2="12" />
+                <line x1="21" y1="12" x2="23" y2="12" />
+                <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+                <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+              </svg>
+            )}
+          </button>
+
+          {downloadUrl ? (
+            <a
+              href={downloadUrl}
+              download
+              className="editor-btn editor-btn-outline"
+            >
+              İndir
+            </a>
+          ) : null}
+
+          <button
+            type="button"
+            className="editor-btn editor-btn-outline"
+            disabled={readOnly || hasTextErrors || Boolean(actionBusy)}
+            onClick={() => void submitAction("draft")}
+          >
+            {actionBusy === "draft" ? (
+              <svg
+                className="editor-spinner"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+              </svg>
+            ) : null}
+            {actionBusy === "draft" ? "Kaydediliyor…" : "Taslağı Kaydet"}
+          </button>
+
+          <button
+            type="button"
+            className="editor-btn editor-btn-primary"
+            disabled={readOnly || hasTextErrors || Boolean(actionBusy) || isRendering}
+            onClick={() => void submitAction("approve")}
+          >
+            {isRendering ? (
+              <svg
+                className="editor-spinner"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.5"
+                aria-hidden="true"
+              >
+                <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+              </svg>
+            ) : null}
+            {actionBusy === "approve"
+              ? "Onaylanıyor…"
+              : context.job.status === "KUYRUKTA"
+                ? "Kuyrukta…"
+                : "Render Al / Onayla"}
           </button>
         </div>
       </header>
@@ -1144,7 +1339,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             {!readOnly && (
               <button
                 type="button"
-                className="editor-btn editor-btn-outline"
+                className="editor-btn editor-btn-outline editor-btn-sm"
                 onClick={handleLocalResetOverrides}
               >
                 Düzen Ayarlarını Sıfırla
@@ -1152,7 +1347,6 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             )}
           </div>
         )}
-        {actionNotice && <div className="alert alert-success">{actionNotice}</div>}
         {actionError && (
           <div className="alert alert-error">
             <strong>Hata:</strong> {actionError}
@@ -1168,7 +1362,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             <span>{downloadFailure}</span>
             <button
               type="button"
-              className="editor-btn editor-btn-outline"
+              className="editor-btn editor-btn-outline editor-btn-sm"
               disabled={Boolean(actionBusy)}
               onClick={() => void submitAction("approve", false)}
             >
@@ -1176,11 +1370,12 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             </button>
             <button
               type="button"
-              className="editor-btn editor-btn-outline"
+              className="editor-btn editor-btn-outline editor-btn-sm"
               onClick={() => {
                 setDownloadFailure(null);
                 setSelectedCandidate(null);
                 setSearchQuery("");
+                setInspectorTab("media");
                 void runSearch({
                   conceptCode: context.concept.code,
                   query: "",
@@ -1199,21 +1394,23 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
               <strong>Güvenli alan dışında bloklar var; açık onay gerekiyor:</strong>{" "}
               {overflowConfirm.map((b) => BLOCK_LABELS[b] || b).join(", ")}
             </span>
-            <button
-              type="button"
-              className="editor-btn editor-btn-primary"
-              disabled={Boolean(actionBusy)}
-              onClick={() => void submitAction("approve", true)}
-            >
-              Yine de Onayla
-            </button>
-            <button
-              type="button"
-              className="editor-btn editor-btn-outline"
-              onClick={() => setOverflowConfirm(null)}
-            >
-              Vazgeç
-            </button>
+            <div style={{ display: "flex", gap: "0.5rem" }}>
+              <button
+                type="button"
+                className="editor-btn editor-btn-primary editor-btn-sm"
+                disabled={Boolean(actionBusy)}
+                onClick={() => void submitAction("approve", true)}
+              >
+                Yine de Onayla
+              </button>
+              <button
+                type="button"
+                className="editor-btn editor-btn-outline editor-btn-sm"
+                onClick={() => setOverflowConfirm(null)}
+              >
+                Vazgeç
+              </button>
+            </div>
           </div>
         )}
         {context.job.ignored_blocks.length > 0 && (
@@ -1249,20 +1446,45 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
 
       {/* Main Split Workspace */}
       <div className="editor-workspace">
-        {/* Left: Single Source of Truth Remotion Player Stage */}
+        {/* Center: Neutral Studio Canvas Stage */}
         <section className="editor-stage-pane" ref={stageViewportRef}>
-          <div className="editor-stage-meta">
-            <span>
-              Tuval: 1080×1350 referans piksel &middot; Ölçek:{" "}
-              {Math.round(canvasScale * 100)}%
-            </span>
-            <span>
-              {selectedBlock
-                ? `Seçili Blok: ${BLOCK_LABELS[selectedBlock] || selectedBlock} (Ok tuşları: 1 px, Shift+Ok: 10 px, Esc: Bırak)`
-                : photoPanMode
-                  ? "Fotoğraf kadrajını tuval üzerinde sürükleyerek ayarlayın"
-                  : "Blok seçmek için üzerine tıklayın; blok seçili değilken ←/→ karuselde gezer"}
-            </span>
+          <div className="editor-stage-toolbar">
+            <div className="editor-stage-meta">
+              <span className="editor-stage-dims">
+                1080×1350 (%{Math.round(canvasScale * 100)})
+              </span>
+              <span>
+                {selectedBlock
+                  ? `Seçili Blok: ${BLOCK_LABELS[selectedBlock] || selectedBlock} (Ok: 1 px, Shift+Ok: 10 px, Esc: Bırak)`
+                  : photoPanMode
+                    ? "Fotoğraf kadrajını tuval üzerinde sürükleyerek ayarlayın"
+                    : "Blok seçmek için tıklayın; blok seçili değilken sol/sağ ok tuşları karuselde gezer"}
+              </span>
+            </div>
+
+            <div className="editor-stage-controls">
+              <label className="editor-toggle">
+                <input
+                  type="checkbox"
+                  checked={showSafeZone}
+                  onChange={(e) => setShowSafeZone(e.target.checked)}
+                />
+                <span><span className="mono-reading">60 px</span> Güvenli Alan</span>
+              </label>
+              <button
+                type="button"
+                className={`editor-btn editor-btn-sm ${
+                  photoPanMode ? "editor-btn-primary" : "editor-btn-outline"
+                }`}
+                disabled={readOnly}
+                onClick={() => {
+                  setPhotoPanMode((v) => !v);
+                  setSelectedBlock(null);
+                }}
+              >
+                {photoPanMode ? "Kadraj Sürükle: Açık" : "Kadraj Sürükle"}
+              </button>
+            </div>
           </div>
 
           <div
@@ -1351,681 +1573,867 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
           </div>
         </section>
 
-        {/* Right: Controls Sidebar */}
-        <aside className="editor-sidebar">
-          {/* 1. Stock Search & Carousel */}
-          <div className="editor-panel">
-            <h2 className="editor-panel-title">Stok Fotoğraf ve Havuz Seçici</h2>
-            <form
-              className="editor-search-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void runSearch({
-                  conceptCode: context.concept.code,
-                  query: searchQuery,
-                  provider: providerFilter,
-                  forceRefresh: false,
-                });
-              }}
+        {/* Right: Tabbed Glass Inspector Panel */}
+        <aside className="editor-sidebar" aria-label="Stüdyo Denetçisi">
+          <div className="editor-tabs-bar" role="tablist" aria-label="Denetçi Sekmeleri">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspectorTab === "design"}
+              className={`editor-tab-btn ${inspectorTab === "design" ? "is-active" : ""}`}
+              onClick={() => setInspectorTab("design")}
             >
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="İngilizce arama terimi (ör. students studying)"
-                aria-label="Stok fotoğraf arama terimi"
-              />
-              <select
-                value={providerFilter}
-                onChange={(e) => {
-                  const next = e.target.value as "all" | "unsplash" | "pixabay" | "local_pool";
-                  setProviderFilter(next);
-                  void runSearch({
-                    conceptCode: context.concept.code,
-                    query: searchQuery,
-                    provider: next,
-                    forceRefresh: false,
-                  });
-                }}
-                aria-label="Sağlayıcı filtresi"
-              >
-                <option value="all">Tümü</option>
-                <option value="unsplash">Unsplash</option>
-                <option value="pixabay">Pixabay</option>
-                <option value="local_pool">Yerel Havuz</option>
-              </select>
-              <button type="submit" className="editor-btn editor-btn-primary" disabled={searchLoading}>
-                {searchLoading ? "Aranıyor…" : "Ara"}
-              </button>
-            </form>
+              Tasarım
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspectorTab === "media"}
+              className={`editor-tab-btn ${inspectorTab === "media" ? "is-active" : ""}`}
+              onClick={() => setInspectorTab("media")}
+            >
+              Havuz &amp; Fotoğraf
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={inspectorTab === "texts"}
+              className={`editor-tab-btn ${inspectorTab === "texts" ? "is-active" : ""}`}
+              onClick={() => setInspectorTab("texts")}
+            >
+              Metinler
+              {hasTextTabAlert ? (
+                <span className="editor-tab-alert-dot" aria-label="Uyarı var" />
+              ) : null}
+            </button>
+          </div>
 
-            {context.stock_providers.status_message && !searchResponse && (
-              <div className="alert alert-warning editor-compact-alert">
-                {context.stock_providers.status_message}
-              </div>
-            )}
-
-            {searchError && (
-              <div className="alert alert-error editor-compact-alert editor-banner-row">
-                <span>{searchError}</span>
-                <button
-                  type="button"
-                  className="editor-btn editor-btn-outline"
-                  onClick={() =>
-                    void runSearch({
-                      conceptCode: context.concept.code,
-                      query: searchQuery,
-                      provider: providerFilter,
-                      forceRefresh: true,
-                    })
-                  }
-                >
-                  Tekrar Dene
-                </button>
-              </div>
-            )}
-
-            {searchResponse?.status_message && (
-              <div className="alert alert-warning editor-compact-alert editor-banner-row">
-                <span>{searchResponse.status_message}</span>
-                {searchResponse.mode === "local_pool" && (
-                  <button
-                    type="button"
-                    className="editor-btn editor-btn-outline"
-                    onClick={() =>
-                      void runSearch({
-                        conceptCode: context.concept.code,
-                        query: searchQuery,
-                        provider: providerFilter,
-                        forceRefresh: true,
-                      })
-                    }
-                  >
-                    Tekrar Dene
-                  </button>
-                )}
-              </div>
-            )}
-
-            {searchResponse?.warnings.map((w, i) => (
-              <div key={`warn-${i}`} className="alert alert-warning editor-compact-alert">
-                {w}
-              </div>
-            ))}
-
-            {/* Zero Results */}
-            {!searchLoading && searchResponse && candidates.length === 0 && (
-              <div className="editor-empty-state">
-                <p>Aramanız için sonuç bulunamadı.</p>
-                <div className="editor-empty-actions">
-                  <button
-                    type="button"
-                    className="editor-btn editor-btn-outline"
-                    onClick={() => {
-                      setSearchQuery("");
-                      void runSearch({
-                        conceptCode: context.concept.code,
-                        query: "",
-                        provider: providerFilter,
-                        forceRefresh: false,
-                      });
-                    }}
-                  >
-                    Yerel Havuza Geç
-                  </button>
-                  <button
-                    type="button"
-                    className="editor-btn editor-btn-outline"
-                    onClick={() =>
-                      void runSearch({
-                        conceptCode: context.concept.code,
-                        query: searchQuery,
-                        provider: providerFilter,
-                        forceRefresh: true,
-                      })
-                    }
-                  >
-                    Tekrar Dene
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Carousel Controls + Active Candidate */}
-            {candidates.length > 0 && activeCandidate && (
-              <div className="editor-carousel">
-                <div className="editor-carousel-bar">
-                  <button
-                    type="button"
-                    className="editor-btn editor-btn-outline"
-                    onClick={() =>
-                      selectCandidate(
-                        (activeCandidateIdx - 1 + candidates.length) % candidates.length
-                      )
-                    }
-                  >
-                    ← Önceki
-                  </button>
-                  <span className="editor-carousel-counter">
-                    {activeCandidateIdx + 1} / {candidates.length}
-                  </span>
-                  <button
-                    type="button"
-                    className="editor-btn editor-btn-outline"
-                    onClick={() =>
-                      selectCandidate((activeCandidateIdx + 1) % candidates.length)
-                    }
-                  >
-                    Sonraki →
-                  </button>
-                </div>
-
-                <div className="editor-thumb-grid">
-                  {candidates.map((cand, idx) => {
-                    const key = candidateKey(cand);
-                    const isBroken = Boolean(brokenImageKeys[key]);
-                    const isActive = idx === activeCandidateIdx;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        className={`editor-thumb-card ${isActive ? "is-active" : ""}`}
-                        onClick={() => selectCandidate(idx)}
-                        title={cand.photographer_name || cand.local_filename || cand.photo_id}
-                      >
-                        {isBroken ? (
-                          <div className="editor-thumb-broken">Yüklenemedi</div>
-                        ) : (
-                          <img
-                            src={cand.preview_url}
-                            alt={cand.photographer_name || cand.photo_id}
-                            loading="lazy"
-                            onError={() =>
-                              setBrokenImageKeys((prev) => ({ ...prev, [key]: true }))
-                            }
-                          />
-                        )}
-                        <span className="editor-thumb-badge">
-                          {PROVIDER_LABELS[cand.provider] || cand.provider}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="editor-attribution">
-                  <div>
-                    <strong>Sağlayıcı:</strong>{" "}
-                    {PROVIDER_LABELS[activeCandidate.provider] || activeCandidate.provider}
-                    {activeCandidate.width > 0 && activeCandidate.height > 0
-                      ? ` (${activeCandidate.width}×${activeCandidate.height})`
-                      : ""}
-                  </div>
-                  {activeCandidate.photographer_name && (
-                    <div>
-                      <strong>Fotoğrafçı:</strong> {activeCandidate.photographer_name}
-                      {activeCandidate.source_page_url ? (
-                        <>
-                          {" "}
-                          (
-                          <a
-                            href={activeCandidate.source_page_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            Kaynak
-                          </a>
-                          )
-                        </>
-                      ) : null}
+          <div className="editor-sidebar-scroll">
+            {/* TAB 1: TASARIM */}
+            {inspectorTab === "design" && (
+              <>
+                {context.concept.composition_id === "ScholarshipExamPost" ? (
+                  <div className="editor-panel">
+                    <div className="editor-panel-header">
+                      <h2 className="editor-panel-title">Tasarım İskeleti</h2>
                     </div>
-                  )}
-                  <div className="editor-brand-reminder">
-                    {context.notices.third_party_brand_reminder}
+                    <div
+                      className="editor-segmented"
+                      role="group"
+                      aria-label="Tasarım İskeleti"
+                    >
+                      {DESIGN_VARIANT_OPTIONS.map((option) => {
+                        const active =
+                          (layoutOverrides.designVariant ?? "top_hero") === option.value;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                            disabled={readOnly}
+                            aria-pressed={active}
+                            onClick={() => {
+                              setLayoutOverrides((prev) => ({
+                                ...prev,
+                                designVariant: option.value,
+                              }));
+                              setIsDirty(true);
+                            }}
+                          >
+                            {option.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              </div>
-            )}
-          </div>
+                ) : null}
 
-          {/* 2. Photo Crop Controls */}
-          {context.concept.composition_id === "ScholarshipExamPost" ? (
-            <div className="editor-panel">
-              <div className="editor-panel-header">
-                <h2 className="editor-panel-title">Tasarım İskeleti</h2>
-              </div>
-              <div className="editor-theme-selector" role="group" aria-label="Tasarım İskeleti">
-                {DESIGN_VARIANT_OPTIONS.map((option) => {
-                  const active = (layoutOverrides.designVariant ?? "top_hero") === option.value;
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
-                      disabled={readOnly}
-                      aria-pressed={active}
-                      onClick={() => {
-                        setLayoutOverrides((prev) => ({
-                          ...prev,
-                          designVariant: option.value,
-                        }));
-                        setIsDirty(true);
-                      }}
-                    >
-                      {option.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
-
-          <div className="editor-panel">
-            <div className="editor-panel-header">
-              <h2 className="editor-panel-title">Tema Seçimi</h2>
-            </div>
-            <div className="editor-theme-selector" role="group" aria-label="Tema Seçimi">
-              {(
-                [
-                  { value: "navy", label: "Lacivert" },
-                  { value: "yellow", label: "Sarı" },
-                  { value: "light", label: "Açık" },
-                ] as const
-              ).map((option) => {
-                const active = (layoutOverrides.themeVariant ?? "navy") === option.value;
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
-                    disabled={readOnly}
-                    aria-pressed={active}
-                    onClick={() => {
-                      setLayoutOverrides((prev) => ({
-                        ...prev,
-                        themeVariant: option.value,
-                      }));
-                      setIsDirty(true);
-                    }}
-                  >
-                    {option.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {context.concept.composition_id === "ExamSchedulePost" ? (
-            <div className="editor-panel">
-              <div className="editor-panel-header">
-                <h2 className="editor-panel-title">Font Stili</h2>
-              </div>
-              <div className="editor-theme-selector" role="group" aria-label="Font Stili">
-                {FONT_PRESET_OPTIONS.map((option) => {
-                  const active = (layoutOverrides.fontPreset ?? "modern") === option.value;
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
-                      disabled={readOnly}
-                      aria-pressed={active}
-                      onClick={() => {
-                        setLayoutOverrides((prev) => ({
-                          ...prev,
-                          fontPreset: option.value,
-                        }));
-                        setIsDirty(true);
-                      }}
-                    >
-                      {option.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ) : null}
-
-          {context.concept.composition_id === "BrandOverlayPost" ||
-          context.concept.composition_id === "ScholarshipExamPost" ? (
-            <div className="editor-panel">
-              <div className="editor-panel-header">
-                <h2 className="editor-panel-title">Giydirme Ayarları</h2>
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div className="editor-theme-selector" role="group" aria-label="Giydirme Modu">
-                  {(
-                    [
-                      { value: "themed", label: "Temalı" },
-                      { value: "clean", label: "Saf Giydirme (Perdesiz)" },
-                    ] as const
-                  ).map((option) => {
-                    const defaultOverlayMode =
-                      context.concept.composition_id === "ScholarshipExamPost"
-                        ? "clean"
-                        : "themed";
-                    const active =
-                      (layoutOverrides.overlayMode ?? defaultOverlayMode) === option.value;
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
-                        disabled={readOnly}
-                        aria-pressed={active}
-                        onClick={() => {
-                          setLayoutOverrides((prev) => ({
-                            ...prev,
-                            overlayMode: option.value,
-                          }));
-                          setIsDirty(true);
-                        }}
-                      >
-                        {option.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-                  <input
-                    type="checkbox"
-                    checked={layoutOverrides.showTextOverlay !== false}
-                    disabled={readOnly}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setLayoutOverrides((prev) => ({
-                        ...prev,
-                        showTextOverlay: checked,
-                      }));
-                      setIsDirty(true);
-                    }}
-                  />
-                  Başlık Katmanını Göster
-                </label>
-
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-                  <input
-                    type="checkbox"
-                    checked={layoutOverrides.showContactStrip !== false}
-                    disabled={readOnly}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setLayoutOverrides((prev) => ({
-                        ...prev,
-                        showContactStrip: checked,
-                      }));
-                      setIsDirty(true);
-                    }}
-                  />
-                  İletişim Şeridini Göster
-                </label>
-
-                <div className="editor-theme-selector" role="group" aria-label="Logo Metin Rengi">
-                  {(
-                    [
-                      { value: "auto", label: "Otomatik" },
-                      { value: "light", label: "Beyaz" },
-                      { value: "dark", label: "Koyu" },
-                    ] as const
-                  ).map((option) => {
-                    const active = (layoutOverrides.logoTone ?? "auto") === option.value;
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
-                        disabled={readOnly}
-                        aria-pressed={active}
-                        onClick={() => {
-                          setLayoutOverrides((prev) => ({
-                            ...prev,
-                            logoTone: option.value,
-                          }));
-                          setIsDirty(true);
-                        }}
-                      >
-                        {option.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <span style={{ fontSize: 12, fontWeight: 600, color: "#475569" }}>
-                    Font Stili
-                  </span>
-                  <div className="editor-theme-selector" role="group" aria-label="Font Stili">
-                    {FONT_PRESET_OPTIONS.map((option) => {
-                      const active = (layoutOverrides.fontPreset ?? "modern") === option.value;
+                <div className="editor-panel">
+                  <div className="editor-panel-header">
+                    <h2 className="editor-panel-title">Tema Seçimi</h2>
+                  </div>
+                  <div className="editor-segmented" role="group" aria-label="Tema Seçimi">
+                    {THEME_VARIANT_OPTIONS.map((option) => {
+                      const active =
+                        (layoutOverrides.themeVariant ?? "navy") === option.value;
                       return (
                         <button
                           key={option.value}
                           type="button"
-                          className={`editor-btn ${active ? "editor-btn-primary" : "editor-btn-outline"}`}
+                          className={`editor-seg-btn ${active ? "is-active" : ""}`}
                           disabled={readOnly}
                           aria-pressed={active}
                           onClick={() => {
                             setLayoutOverrides((prev) => ({
                               ...prev,
-                              fontPreset: option.value,
+                              themeVariant: option.value,
                             }));
                             setIsDirty(true);
                           }}
                         >
+                          <span
+                            className="editor-theme-dot"
+                            style={{ background: option.dotColor }}
+                            aria-hidden="true"
+                          />
                           {option.label}
                         </button>
                       );
                     })}
                   </div>
                 </div>
-              </div>
-            </div>
-          ) : null}
 
-          <div className="editor-panel">
-            <div className="editor-panel-header">
-              <h2 className="editor-panel-title">Fotoğraf Kadrajı</h2>
-              <button
-                type="button"
-                className="editor-btn editor-btn-outline editor-btn-sm"
-                disabled={readOnly}
-                onClick={() => updatePhotoCrop({ ...FOCAL_DEFAULT })}
-              >
-                Kadrajı Sıfırla
-              </button>
-            </div>
+                {context.concept.composition_id === "ExamSchedulePost" ? (
+                  <div className="editor-panel">
+                    <div className="editor-panel-header">
+                      <h2 className="editor-panel-title">Font Stili</h2>
+                    </div>
+                    <div className="editor-segmented" role="group" aria-label="Font Stili">
+                      {FONT_PRESET_OPTIONS.map((option) => {
+                        const active =
+                          (layoutOverrides.fontPreset ?? "modern") === option.value;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                            disabled={readOnly}
+                            aria-pressed={active}
+                            onClick={() => {
+                              setLayoutOverrides((prev) => ({
+                                ...prev,
+                                fontPreset: option.value,
+                              }));
+                              setIsDirty(true);
+                            }}
+                          >
+                            {option.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
 
-            <label className="editor-range-field">
-              <span>Yatay Odak (focalX): %{currentCrop.focalX.toFixed(0)}</span>
-              <input
-                type="range"
-                min={FOCAL_MIN}
-                max={FOCAL_MAX}
-                step={1}
-                disabled={readOnly}
-                value={currentCrop.focalX}
-                onChange={(e) => updatePhotoCrop({ focalX: Number(e.target.value) })}
-              />
-            </label>
+                {context.concept.composition_id === "BrandOverlayPost" ||
+                context.concept.composition_id === "ScholarshipExamPost" ? (
+                  <div className="editor-panel">
+                    <div className="editor-panel-header">
+                      <h2 className="editor-panel-title">Giydirme Ayarları</h2>
+                    </div>
 
-            <label className="editor-range-field">
-              <span>Dikey Odak (focalY): %{currentCrop.focalY.toFixed(0)}</span>
-              <input
-                type="range"
-                min={FOCAL_MIN}
-                max={FOCAL_MAX}
-                step={1}
-                disabled={readOnly}
-                value={currentCrop.focalY}
-                onChange={(e) => updatePhotoCrop({ focalY: Number(e.target.value) })}
-              />
-            </label>
+                    <div className="editor-segmented" role="group" aria-label="Giydirme Modu">
+                      {(
+                        [
+                          { value: "themed", label: "Temalı" },
+                          { value: "clean", label: "Saf Giydirme" },
+                        ] as const
+                      ).map((option) => {
+                        const defaultOverlayMode =
+                          context.concept.composition_id === "ScholarshipExamPost"
+                            ? "clean"
+                            : "themed";
+                        const active =
+                          (layoutOverrides.overlayMode ?? defaultOverlayMode) ===
+                          option.value;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                            disabled={readOnly}
+                            aria-pressed={active}
+                            onClick={() => {
+                              setLayoutOverrides((prev) => ({
+                                ...prev,
+                                overlayMode: option.value,
+                              }));
+                              setIsDirty(true);
+                            }}
+                          >
+                            {option.label}
+                          </button>
+                        );
+                      })}
+                    </div>
 
-            <label className="editor-range-field">
-              <span>Yakınlaştırma (zoom): {currentCrop.zoom.toFixed(2)}×</span>
-              <input
-                type="range"
-                min={ZOOM_MIN}
-                max={ZOOM_MAX}
-                step={0.05}
-                disabled={readOnly}
-                value={currentCrop.zoom}
-                onChange={(e) => updatePhotoCrop({ zoom: Number(e.target.value) })}
-              />
-            </label>
-          </div>
+                    <label className="editor-toggle">
+                      <input
+                        type="checkbox"
+                        checked={layoutOverrides.showTextOverlay !== false}
+                        disabled={readOnly}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setLayoutOverrides((prev) => ({
+                            ...prev,
+                            showTextOverlay: checked,
+                          }));
+                          setIsDirty(true);
+                        }}
+                      />
+                      <span>Başlık Katmanını Göster</span>
+                    </label>
 
-          {/* 3. Editable Blocks Positioning & Scale */}
-          <div className="editor-panel">
-            <div className="editor-panel-header">
-              <h2 className="editor-panel-title">Blok Konumu ve Ölçeği</h2>
-              {selectedBlock && (
-                <button
-                  type="button"
-                  className="editor-btn editor-btn-outline editor-btn-sm"
-                  disabled={readOnly}
-                  onClick={() => updateSelectedBlock({ dx: 0, dy: 0, scale: 1 })}
-                >
-                  Bloğu Sıfırla
-                </button>
-              )}
-            </div>
+                    <label className="editor-toggle">
+                      <input
+                        type="checkbox"
+                        checked={layoutOverrides.showContactStrip !== false}
+                        disabled={readOnly}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setLayoutOverrides((prev) => ({
+                            ...prev,
+                            showContactStrip: checked,
+                          }));
+                          setIsDirty(true);
+                        }}
+                      />
+                      <span>İletişim Şeridini Göster</span>
+                    </label>
 
-            <div className="editor-block-pills">
-              {editableBlocks.map((blockId) => (
-                <button
-                  key={blockId}
-                  type="button"
-                  className={`editor-btn editor-btn-sm ${
-                    selectedBlock === blockId ? "editor-btn-primary" : "editor-btn-outline"
-                  }`}
-                  onClick={() => {
-                    setPhotoPanMode(false);
-                    setSelectedBlock((curr) => (curr === blockId ? null : blockId));
-                  }}
-                >
-                  {BLOCK_LABELS[blockId] || blockId}
-                </button>
-              ))}
-            </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <span className="editor-field-label">Logo Rengi</span>
+                      <div
+                        className="editor-segmented"
+                        role="group"
+                        aria-label="Logo Metin Rengi"
+                      >
+                        {(
+                          [
+                            { value: "auto", label: "Otomatik" },
+                            { value: "light", label: "Beyaz" },
+                            { value: "dark", label: "Koyu" },
+                          ] as const
+                        ).map((option) => {
+                          const active =
+                            (layoutOverrides.logoTone ?? "auto") === option.value;
+                          return (
+                            <button
+                              key={option.value}
+                              type="button"
+                              className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                              disabled={readOnly}
+                              aria-pressed={active}
+                              onClick={() => {
+                                setLayoutOverrides((prev) => ({
+                                  ...prev,
+                                  logoTone: option.value,
+                                }));
+                                setIsDirty(true);
+                              }}
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
 
-            {selectedBlock ? (
-              <div className="editor-block-controls">
-                <div className="editor-coords-row">
-                  <span>dx: {Math.round(selectedBlockTransform.dx)} px</span>
-                  <span>dy: {Math.round(selectedBlockTransform.dy)} px</span>
-                  <span>Ölçek: %{Math.round(selectedBlockTransform.scale * 100)}</span>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <span className="editor-field-label">Font Stili</span>
+                      <div className="editor-segmented" role="group" aria-label="Font Stili">
+                        {FONT_PRESET_OPTIONS.map((option) => {
+                          const active =
+                            (layoutOverrides.fontPreset ?? "modern") === option.value;
+                          return (
+                            <button
+                              key={option.value}
+                              type="button"
+                              className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                              disabled={readOnly}
+                              aria-pressed={active}
+                              onClick={() => {
+                                setLayoutOverrides((prev) => ({
+                                  ...prev,
+                                  fontPreset: option.value,
+                                }));
+                                setIsDirty(true);
+                              }}
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Block Positioning & Scale */}
+                <div className="editor-panel">
+                  <div className="editor-panel-header">
+                    <h2 className="editor-panel-title">Blok Konumu ve Ölçeği</h2>
+                    {selectedBlock ? (
+                      <button
+                        type="button"
+                        className="editor-btn editor-btn-outline editor-btn-sm"
+                        disabled={readOnly}
+                        onClick={() => updateSelectedBlock({ dx: 0, dy: 0, scale: 1 })}
+                      >
+                        Bloğu Sıfırla
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="editor-btn editor-btn-outline editor-btn-sm"
+                        disabled={readOnly}
+                        onClick={handleResetDefaults}
+                      >
+                        Varsayılana Sıfırla
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="editor-block-pills">
+                    {editableBlocks.map((blockId) => (
+                      <button
+                        key={blockId}
+                        type="button"
+                        className={`editor-btn editor-btn-sm ${
+                          selectedBlock === blockId
+                            ? "editor-btn-primary"
+                            : "editor-btn-outline"
+                        }`}
+                        onClick={() => {
+                          setPhotoPanMode(false);
+                          setSelectedBlock((curr) => (curr === blockId ? null : blockId));
+                        }}
+                      >
+                        {BLOCK_LABELS[blockId] || blockId}
+                      </button>
+                    ))}
+                  </div>
+
+                  {selectedBlock ? (
+                    <div className="editor-block-controls">
+                      <div className="editor-coords-row">
+                        <span>dx: {Math.round(selectedBlockTransform.dx)} px</span>
+                        <span>dy: {Math.round(selectedBlockTransform.dy)} px</span>
+                        <span>Ölçek: %{Math.round(selectedBlockTransform.scale * 100)}</span>
+                      </div>
+                      <label className="editor-range-field">
+                        <div className="editor-range-head">
+                          <span>Blok Ölçeği (%80 - %120)</span>
+                          <span className="editor-range-val">
+                            %{Math.round(selectedBlockTransform.scale * 100)}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={SCALE_MIN}
+                          max={SCALE_MAX}
+                          step={0.01}
+                          disabled={readOnly}
+                          value={selectedBlockTransform.scale}
+                          onChange={(e) =>
+                            updateSelectedBlock({ scale: Number(e.target.value) })
+                          }
+                        />
+                      </label>
+                    </div>
+                  ) : (
+                    <p className="editor-muted-hint">
+                      Tuvalde veya yukarıdaki listede bir blok seçerek sürükleyin ya da ok
+                      tuşlarıyla taşıyın.
+                    </p>
+                  )}
                 </div>
+              </>
+            )}
+
+            {/* TAB 2: HAVUZ & FOTOĞRAF */}
+            {inspectorTab === "media" && (
+              <>
+                <div className="editor-panel">
+                  <div className="editor-panel-header">
+                    <h2 className="editor-panel-title">Stok Fotoğraf ve Havuz Seçici</h2>
+                  </div>
+                  <form
+                    className="editor-search-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void runSearch({
+                        conceptCode: context.concept.code,
+                        query: searchQuery,
+                        provider: providerFilter,
+                        forceRefresh: false,
+                      });
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="İngilizce arama terimi (ör. students studying)"
+                      aria-label="Stok fotoğraf arama terimi"
+                    />
+                    <button
+                      type="submit"
+                      className="editor-btn editor-btn-primary editor-btn-sm"
+                      disabled={searchLoading}
+                    >
+                      {searchLoading ? "Aranıyor…" : "Ara"}
+                    </button>
+                    <select
+                      value={providerFilter}
+                      onChange={(e) => {
+                        const next = e.target.value as
+                          | "all"
+                          | "unsplash"
+                          | "pixabay"
+                          | "local_pool";
+                        setProviderFilter(next);
+                        void runSearch({
+                          conceptCode: context.concept.code,
+                          query: searchQuery,
+                          provider: next,
+                          forceRefresh: false,
+                        });
+                      }}
+                      aria-label="Sağlayıcı filtresi"
+                    >
+                      <option value="all">Tümü</option>
+                      <option value="unsplash">Unsplash</option>
+                      <option value="pixabay">Pixabay</option>
+                      <option value="local_pool">Yerel Havuz</option>
+                    </select>
+                  </form>
+
+                  {context.stock_providers.status_message && !searchResponse && (
+                    <div className="alert alert-warning editor-compact-alert">
+                      {context.stock_providers.status_message}
+                    </div>
+                  )}
+
+                  {searchError && (
+                    <div className="alert alert-error editor-compact-alert editor-banner-row">
+                      <span>{searchError}</span>
+                      <button
+                        type="button"
+                        className="editor-btn editor-btn-outline editor-btn-sm"
+                        onClick={() =>
+                          void runSearch({
+                            conceptCode: context.concept.code,
+                            query: searchQuery,
+                            provider: providerFilter,
+                            forceRefresh: true,
+                          })
+                        }
+                      >
+                        Tekrar Dene
+                      </button>
+                    </div>
+                  )}
+
+                  {searchResponse?.status_message && (
+                    <div className="alert alert-warning editor-compact-alert editor-banner-row">
+                      <span>{searchResponse.status_message}</span>
+                      {searchResponse.mode === "local_pool" && (
+                        <button
+                          type="button"
+                          className="editor-btn editor-btn-outline editor-btn-sm"
+                          onClick={() =>
+                            void runSearch({
+                              conceptCode: context.concept.code,
+                              query: searchQuery,
+                              provider: providerFilter,
+                              forceRefresh: true,
+                            })
+                          }
+                        >
+                          Tekrar Dene
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {searchResponse?.warnings.map((w, i) => (
+                    <div key={`warn-${i}`} className="alert alert-warning editor-compact-alert">
+                      {w}
+                    </div>
+                  ))}
+
+                  {!searchLoading && searchResponse && candidates.length === 0 && (
+                    <div className="editor-empty-state">
+                      <p>Aramanız için sonuç bulunamadı.</p>
+                      <div className="editor-empty-actions">
+                        <button
+                          type="button"
+                          className="editor-btn editor-btn-outline editor-btn-sm"
+                          onClick={() => {
+                            setSearchQuery("");
+                            void runSearch({
+                              conceptCode: context.concept.code,
+                              query: "",
+                              provider: providerFilter,
+                              forceRefresh: false,
+                            });
+                          }}
+                        >
+                          Yerel Havuza Geç
+                        </button>
+                        <button
+                          type="button"
+                          className="editor-btn editor-btn-outline editor-btn-sm"
+                          onClick={() =>
+                            void runSearch({
+                              conceptCode: context.concept.code,
+                              query: searchQuery,
+                              provider: providerFilter,
+                              forceRefresh: true,
+                            })
+                          }
+                        >
+                          Tekrar Dene
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {candidates.length > 0 && activeCandidate && (
+                    <div className="editor-carousel">
+                      <div className="editor-carousel-bar">
+                        <button
+                          type="button"
+                          className="editor-btn editor-btn-outline editor-btn-sm"
+                          onClick={() =>
+                            selectCandidate(
+                              (activeCandidateIdx - 1 + candidates.length) %
+                                candidates.length
+                            )
+                          }
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <polyline points="15 18 9 12 15 6" />
+                          </svg>
+                          Önceki
+                        </button>
+                        <span className="editor-carousel-counter">
+                          {activeCandidateIdx + 1} / {candidates.length}
+                        </span>
+                        <button
+                          type="button"
+                          className="editor-btn editor-btn-outline editor-btn-sm"
+                          onClick={() =>
+                            selectCandidate((activeCandidateIdx + 1) % candidates.length)
+                          }
+                        >
+                          Sonraki
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <polyline points="9 18 15 12 9 6" />
+                          </svg>
+                        </button>
+                      </div>
+
+                      <div className="editor-thumb-grid">
+                        {candidates.map((cand, idx) => {
+                          const key = candidateKey(cand);
+                          const isBroken = Boolean(brokenImageKeys[key]);
+                          const isActive = idx === activeCandidateIdx;
+                          const shortLabel = (
+                            cand.local_filename ||
+                            cand.photo_id ||
+                            cand.photographer_name ||
+                            ""
+                          ).replace(/\.[a-z0-9]+$/i, "");
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              className={`editor-thumb-card ${isActive ? "is-active" : ""}`}
+                              onClick={() => selectCandidate(idx)}
+                              title={
+                                cand.local_filename ||
+                                cand.photographer_name ||
+                                cand.photo_id
+                              }
+                            >
+                              <div className="editor-thumb-media">
+                                {isBroken ? (
+                                  <div className="editor-thumb-broken">Yüklenemedi</div>
+                                ) : (
+                                  <img
+                                    src={cand.preview_url}
+                                    alt={cand.photographer_name || cand.photo_id}
+                                    decoding="async"
+                                    onError={() =>
+                                      setBrokenImageKeys((prev) => ({
+                                        ...prev,
+                                        [key]: true,
+                                      }))
+                                    }
+                                  />
+                                )}
+                                {isActive && (
+                                  <span className="editor-thumb-check" aria-hidden="true">
+                                    <svg
+                                      width="12"
+                                      height="12"
+                                      viewBox="0 0 24 24"
+                                      fill="none"
+                                      stroke="currentColor"
+                                      strokeWidth="3"
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                    >
+                                      <polyline points="20 6 9 17 4 12" />
+                                    </svg>
+                                  </span>
+                                )}
+                              </div>
+                              <span className="editor-thumb-label">
+                                {shortLabel || PROVIDER_LABELS[cand.provider] || cand.provider}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="editor-attribution">
+                        <div>
+                          <strong>Sağlayıcı:</strong>{" "}
+                          {PROVIDER_LABELS[activeCandidate.provider] ||
+                            activeCandidate.provider}
+                          {activeCandidate.width > 0 && activeCandidate.height > 0
+                            ? ` (${activeCandidate.width}×${activeCandidate.height})`
+                            : ""}
+                        </div>
+                        {activeCandidate.photographer_name && (
+                          <div>
+                            <strong>Fotoğrafçı:</strong> {activeCandidate.photographer_name}
+                            {activeCandidate.source_page_url ? (
+                              <>
+                                {" "}
+                                (
+                                <a
+                                  href={activeCandidate.source_page_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  Kaynak
+                                </a>
+                                )
+                              </>
+                            ) : null}
+                          </div>
+                        )}
+                        <div className="editor-brand-reminder">
+                          {context.notices.third_party_brand_reminder}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Photo Crop Sliders */}
+                <div className="editor-panel">
+                  <div className="editor-panel-header">
+                    <h2 className="editor-panel-title">Fotoğraf Kadrajı</h2>
+                    <button
+                      type="button"
+                      className="editor-btn editor-btn-outline editor-btn-sm"
+                      disabled={readOnly}
+                      onClick={() => updatePhotoCrop({ ...FOCAL_DEFAULT })}
+                    >
+                      Kadrajı Sıfırla
+                    </button>
+                  </div>
+
+                  <label className="editor-range-field">
+                    <div className="editor-range-head">
+                      <span>Yatay Odak (focalX)</span>
+                      <span className="editor-range-val">
+                        %{currentCrop.focalX.toFixed(0)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={FOCAL_MIN}
+                      max={FOCAL_MAX}
+                      step={1}
+                      disabled={readOnly}
+                      value={currentCrop.focalX}
+                      onChange={(e) =>
+                        updatePhotoCrop({ focalX: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+
+                  <label className="editor-range-field">
+                    <div className="editor-range-head">
+                      <span>Dikey Odak (focalY)</span>
+                      <span className="editor-range-val">
+                        %{currentCrop.focalY.toFixed(0)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={FOCAL_MIN}
+                      max={FOCAL_MAX}
+                      step={1}
+                      disabled={readOnly}
+                      value={currentCrop.focalY}
+                      onChange={(e) =>
+                        updatePhotoCrop({ focalY: Number(e.target.value) })
+                      }
+                    />
+                  </label>
+
+                  <label className="editor-range-field">
+                    <div className="editor-range-head">
+                      <span>Yakınlaştırma (zoom)</span>
+                      <span className="editor-range-val">
+                        {currentCrop.zoom.toFixed(2)}×
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={ZOOM_MIN}
+                      max={ZOOM_MAX}
+                      step={0.05}
+                      disabled={readOnly}
+                      value={currentCrop.zoom}
+                      onChange={(e) => updatePhotoCrop({ zoom: Number(e.target.value) })}
+                    />
+                  </label>
+                </div>
+              </>
+            )}
+
+            {/* TAB 3: METİNLER */}
+            {inspectorTab === "texts" && (
+              <div className="editor-panel">
+                <div className="editor-panel-header">
+                  <h2 className="editor-panel-title">Metin Alanları</h2>
+                </div>
+
+                {outOfSafeZoneBlocks.length > 0 && (
+                  <div className="alert alert-warning editor-compact-alert">
+                    <strong>Güvenli Alan Uyarısı:</strong>{" "}
+                    {outOfSafeZoneBlocks.map((b) => BLOCK_LABELS[b] || b).join(", ")}
+                  </div>
+                )}
+
+                {overflowBlocks.length > 0 && (
+                  <div className="alert alert-error editor-compact-alert">
+                    <strong>Taşma Uyarısı:</strong>{" "}
+                    {overflowBlocks.map((b) => BLOCK_LABELS[b] || b).join(", ")}
+                  </div>
+                )}
+
+                {context.concept.text_field_specs.map((spec) => {
+                  const value = textValues[spec.name] ?? "";
+                  const remaining = spec.max_chars - value.length;
+                  const over = remaining < 0;
+                  const common = {
+                    value,
+                    disabled: readOnly,
+                    placeholder: spec.placeholder,
+                    "aria-invalid": Boolean(textErrors[spec.name]),
+                    onChange: (
+                      e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>
+                    ) => {
+                      const next = e.target.value;
+                      setTextValues((prev) => ({ ...prev, [spec.name]: next }));
+                      setIsDirty(true);
+                    },
+                  };
+                  return (
+                    <label key={spec.name} className="editor-range-field">
+                      <div className="editor-range-head">
+                        <span>
+                          {spec.label}
+                          {spec.required ? " *" : ""}
+                        </span>
+                        <span className={`editor-char-count ${over ? "is-over" : ""}`}>
+                          {value.length}/{spec.max_chars} ({remaining >= 0 ? `kalan ${remaining}` : `${Math.abs(remaining)} fazla`})
+                        </span>
+                      </div>
+                      {spec.type === "textarea" ? (
+                        <textarea rows={spec.max_lines ?? 3} {...common} />
+                      ) : (
+                        <input type="text" {...common} />
+                      )}
+                      {textErrors[spec.name] && (
+                        <small className="editor-field-error">
+                          {textErrors[spec.name]}
+                        </small>
+                      )}
+                    </label>
+                  );
+                })}
+
                 <label className="editor-range-field">
-                  <span>
-                    Blok Ölçeği: %{Math.round(selectedBlockTransform.scale * 100)} (80%–120%)
-                  </span>
-                  <input
-                    type="range"
-                    min={SCALE_MIN}
-                    max={SCALE_MAX}
-                    step={0.01}
+                  <div className="editor-range-head">
+                    <span>Açıklama (caption)</span>
+                    <span className="editor-char-count">{captionValue.length}</span>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={captionValue}
                     disabled={readOnly}
-                    value={selectedBlockTransform.scale}
-                    onChange={(e) =>
-                      updateSelectedBlock({ scale: Number(e.target.value) })
-                    }
+                    onChange={(e) => {
+                      setCaptionValue(e.target.value);
+                      setIsDirty(true);
+                    }}
                   />
                 </label>
-              </div>
-            ) : (
-              <p className="editor-muted-hint">
-                Tuvalde veya yukarıdaki listede bir blok seçerek sürükleyin ya da ok tuşlarıyla
-                taşıyın.
-              </p>
-            )}
-          </div>
 
-          {/* 4. Text editing + actions */}
-          <div className="editor-panel">
-            <h2 className="editor-panel-title">Metin Alanları</h2>
-            {context.concept.text_field_specs.map((spec) => {
-              const value = textValues[spec.name] ?? "";
-              const over = value.length > spec.max_chars;
-              const common = {
-                value,
-                disabled: readOnly,
-                placeholder: spec.placeholder,
-                "aria-invalid": Boolean(textErrors[spec.name]),
-                onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-                  const next = e.target.value;
-                  setTextValues((prev) => ({ ...prev, [spec.name]: next }));
-                  setIsDirty(true);
-                },
-              };
-              return (
-                <label key={spec.name} className="editor-range-field">
-                  <span>
-                    {spec.label}
-                    {spec.required ? " *" : ""}{" "}
-                    <span style={{ color: over ? "#c0392b" : undefined }}>
-                      ({value.length}/{spec.max_chars})
-                    </span>
-                  </span>
-                  {spec.type === "textarea" ? (
-                    <textarea rows={spec.max_lines ?? 3} {...common} />
-                  ) : (
-                    <input type="text" {...common} />
-                  )}
-                  {textErrors[spec.name] && (
-                    <small style={{ color: "#c0392b" }}>{textErrors[spec.name]}</small>
-                  )}
-                </label>
-              );
-            })}
-            <label className="editor-range-field">
-              <span>Açıklama (caption) ({captionValue.length})</span>
-              <textarea
-                rows={3}
-                value={captionValue}
-                disabled={readOnly}
-                onChange={(e) => {
-                  setCaptionValue(e.target.value);
-                  setIsDirty(true);
-                }}
-              />
-            </label>
-            <dl className="editor-summary-list">
-              <div className="editor-summary-item">
-                <dt>Şube / Marka (salt okunur)</dt>
-                <dd>{context.render_props.brand_props.display_name}</dd>
+                <dl className="editor-summary-list">
+                  <div className="editor-summary-item">
+                    <dt>Şube / Marka (salt okunur)</dt>
+                    <dd>{context.render_props.brand_props.display_name}</dd>
+                  </div>
+                </dl>
               </div>
-            </dl>
-            <div className="editor-banner-row">
-              <button
-                type="button"
-                className="editor-btn editor-btn-outline"
-                disabled={readOnly}
-                onClick={handleResetDefaults}
-              >
-                Varsayılana Sıfırla
-              </button>
-              <button
-                type="button"
-                className="editor-btn editor-btn-outline"
-                disabled={readOnly || hasTextErrors || Boolean(actionBusy)}
-                onClick={() => void submitAction("draft")}
-              >
-                {actionBusy === "draft" ? "Kaydediliyor…" : "Taslağı Kaydet"}
-              </button>
-              <button
-                type="button"
-                className="editor-btn editor-btn-primary"
-                disabled={readOnly || hasTextErrors || Boolean(actionBusy)}
-                onClick={() => void submitAction("approve")}
-              >
-                {actionBusy === "approve" ? "Onaylanıyor…" : "Onayla ve Render Al"}
-              </button>
-            </div>
+            )}
           </div>
         </aside>
       </div>
+
+      {/* Floating Glass Toast */}
+      {toast && (
+        <div
+          className={`editor-toast ${
+            toast.kind === "success" ? "is-success" : "is-error"
+          }`}
+          role="status"
+          aria-live="polite"
+        >
+          {toast.kind === "success" ? (
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          ) : (
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="10" />
+              <line x1="12" y1="8" x2="12" y2="12" />
+              <line x1="12" y1="16" x2="12.01" y2="16" />
+            </svg>
+          )}
+          <span>{toast.message}</span>
+        </div>
+      )}
     </div>
   );
 };

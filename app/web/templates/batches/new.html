@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Yeni Kampanya / Üret — Yerel İçerik Stüdyosu{% endblock %}
+{% block title %}Yeni Kampanya / Üret: Yerel İçerik Stüdyosu{% endblock %}
 
 {% block content %}
 <div class="page-header">
@@ -15,32 +15,59 @@
 
 {% if templates %}
 <form method="post" action="/batches" enctype="multipart/form-data">
-  <article>
-    <div class="grid">
-      <label>
-        Konsept Şablonu *
-        <select
-          name="concept_code"
-          id="concept-select"
-          hx-get="/batches/template-fields"
-          hx-target="#template-dynamic-section"
-          hx-swap="innerHTML"
-          hx-trigger="change"
-        >
-          {% for tpl in templates %}
-          <option value="{{ tpl.code }}" {% if selected_template and tpl.code == selected_template.code %}selected{% endif %}>
-            {{ tpl.name }} ({{ tpl.media_type | media_type_badge }} &middot; {{ tpl.width }}x{{ tpl.height }})
-          </option>
-          {% endfor %}
-        </select>
-      </label>
+  <section class="studio-band">
+    <div class="studio-band-head">
+      <h2>Konsept Şablonu Seçimi *</h2>
+      <span class="muted-meta mono-reading">{{ templates | length }} aktif şablon</span>
+    </div>
 
+    <div class="concept-grid" role="radiogroup" aria-label="Konsept Şablonu Seçimi">
+      {% for tpl in templates %}
+      <label class="concept-card {% if selected_template and tpl.code == selected_template.code %}is-selected{% endif %}">
+        <input
+          type="radio"
+          name="_concept_card_picker"
+          value="{{ tpl.code }}"
+          data-concept-radio
+          {% if selected_template and tpl.code == selected_template.code %}checked{% endif %}
+        />
+        <div class="concept-card-head">
+          <span class="concept-card-title">{{ tpl.name }}</span>
+          <span class="badge badge-format">{{ tpl.media_type | media_type_badge }}</span>
+        </div>
+        <div class="concept-card-meta">
+          <code>{{ tpl.code }}</code>
+          <span class="mono-reading">{{ tpl.width }}×{{ tpl.height }}</span>
+        </div>
+      </label>
+      {% endfor %}
+    </div>
+
+    <select
+      name="concept_code"
+      id="concept-select"
+      class="sr-only"
+      tabindex="-1"
+      aria-hidden="true"
+      hx-get="/batches/template-fields"
+      hx-target="#template-dynamic-section"
+      hx-swap="innerHTML"
+      hx-trigger="change"
+    >
+      {% for tpl in templates %}
+      <option value="{{ tpl.code }}" {% if selected_template and tpl.code == selected_template.code %}selected{% endif %}>
+        {{ tpl.name }} ({{ tpl.media_type | media_type_badge }}, {{ tpl.width }}×{{ tpl.height }})
+      </option>
+      {% endfor %}
+    </select>
+
+    <div class="target-date-row">
       <label>
         Hedef Yayın Tarihi *
         <input type="date" name="target_date" required value="{{ target_date }}" />
       </label>
     </div>
-  </article>
+  </section>
 
   <div id="template-dynamic-section">
     {% if manifest %}
@@ -48,7 +75,7 @@
     {% endif %}
   </div>
 
-  <div style="margin-top: 1.25rem; display: flex; gap: 0.75rem;">
+  <div class="form-actions-bar">
     <button type="submit">Şube Varyasyonlarını Üret</button>
     <a href="/" role="button" class="outline secondary">Vazgeç</a>
   </div>
@@ -60,68 +87,46 @@
 {% endif %}
 
 {% if template_cards %}
-<section id="template-approval-panel" style="margin-top: 2rem;">
-  <div class="page-header">
+{% set ns = namespace(has_pending=false) %}
+{% for card in template_cards %}
+  {% if not (card.record.visual_approved and card.record.is_active) %}
+    {% set ns.has_pending = true %}
+  {% endif %}
+{% endfor %}
+<section id="template-approval-panel" class="template-approval-panel{% if not ns.has_pending %} is-all-approved{% endif %}">
+  <div class="page-header template-approval-header">
     <div>
-      <h2>Şablon Yönetimi &amp; Görsel Onay Kapısı</h2>
-      <p class="page-subtitle">Yeni veya değişen şablonlar taşma/SafeZone doğrulamasının ardından görsel önizleme onayı ile aktifleştirilir.</p>
+      <h2>Şablon Yönetimi ve Görsel Onay Kapısı</h2>
+      <p class="page-subtitle">Yeni veya değişen şablonlar taşma ve SafeZone doğrulamasının ardından görsel önizleme onayı ile aktifleştirilir.</p>
     </div>
   </div>
 
-  <div class="grid">
+  <div class="template-approval-grid">
     {% for card in template_cards %}
     {% set tpl = card.record %}
     {% set preview = card.sample_preview %}
-    <article data-template-code="{{ tpl.code }}">
-      <header style="display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem;">
-        <div>
-          <strong>{{ tpl.name }}</strong>
-          <div><small><code>{{ tpl.code }}</code> &middot; v{{ tpl.version }} &middot; {{ tpl.media_type | media_type_badge }}</small></div>
-        </div>
-        <div>
-          {% if tpl.visual_approved and tpl.is_active %}
-            <span class="badge">Görsel Onaylı &amp; Aktif</span>
-          {% elif card.is_pilot_default %}
-            <span class="badge">Pilot Varsayılan</span>
-          {% else %}
-            <span class="badge">Görsel Onay Bekliyor</span>
-          {% endif %}
-        </div>
+    <article class="template-approval-card{% if tpl.visual_approved and tpl.is_active %} is-approved{% endif %}" data-template-code="{{ tpl.code }}">
+      <header class="template-card-head">
+        <strong class="template-card-title">{{ tpl.name }}</strong>
+        {% if tpl.visual_approved and tpl.is_active %}
+          <span class="badge template-status-pill is-approved">Görsel Onaylı ve Aktif</span>
+        {% elif card.is_pilot_default %}
+          <span class="badge template-status-pill is-pilot">Pilot Varsayılan</span>
+        {% else %}
+          <span class="badge template-status-pill is-pending">Görsel Onay Bekliyor</span>
+        {% endif %}
       </header>
 
-      <div style="margin-top: 0.75rem; padding: 0.75rem; border: 1px dashed var(--pico-muted-border-color, #cbd5e1); border-radius: 6px;">
-        <div><strong>Örnek Render Önizleme</strong></div>
-        <small>
-          Bileşen: <code>{{ preview.composition_id }}</code> &middot;
-          Çözünürlük: {{ preview.resolution }} &middot;
-          Kullanılabilir Tuval: {{ preview.usable_size }}px
-        </small>
-        <div style="margin-top: 0.35rem;">
-          <small>
-            SafeZone (üst/alt/sol/sağ): {{ preview.safe_zone.top }}/{{ preview.safe_zone.bottom }}/{{ preview.safe_zone.left }}/{{ preview.safe_zone.right }}px
-          </small>
-        </div>
-        <div style="margin-top: 0.35rem;">
-          <small>Örnek Şube: {{ preview.sample_branch_name }}</small>
-        </div>
-        <ul style="margin-top: 0.5rem; margin-bottom: 0.25rem;">
-          {% for sample in preview.text_samples %}
-          <li>
-            <small><strong>{{ sample.label }}</strong> (max {{ sample.max_chars }}): {{ sample.sample }}</small>
-          </li>
-          {% endfor %}
-        </ul>
-        {% if preview.reference_screenshots %}
-        <div>
-          <small>Referans Görseller: {{ preview.reference_screenshots | join(", ") }}</small>
-        </div>
-        {% endif %}
+      <div class="template-card-meta">
+        <code>{{ tpl.code }}</code>
+        <span>{{ tpl.media_type | media_type_badge }}</span>
+        <span class="mono-reading">{{ preview.resolution }}</span>
       </div>
 
       {% if not card.layout_check.is_valid %}
-      <div class="alert alert-error" role="alert" style="margin-top: 0.75rem;">
+      <div class="alert alert-error template-card-alert" role="alert">
         <strong>Taşma / SafeZone Hatası:</strong>
-        <ul style="margin-bottom: 0;">
+        <ul>
           {% for err in card.layout_check.errors %}
           <li>{{ err }}</li>
           {% endfor %}
@@ -129,22 +134,64 @@
       </div>
       {% endif %}
 
-      <footer style="margin-top: 0.75rem; display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
-        <small>
-          {% if tpl.visual_approved_at %}
-            Onay Zamanı: {{ tpl.visual_approved_at.isoformat() }}
-          {% else %}
-            Taşma Testi: {{ "Geçti" if card.layout_check.is_valid else "Başarısız" }}
-          {% endif %}
-        </small>
+      <div class="template-card-actions">
         {% if not (tpl.visual_approved and tpl.is_active) %}
-        <form method="post" action="/batches/templates/{{ tpl.code }}/approve" style="margin: 0;">
-          <button type="submit" {% if not card.layout_check.is_valid %}disabled{% endif %}>
-            Görsel Onay Ver ve Aktifleştir
-          </button>
-        </form>
+          <form method="post" action="/batches/templates/{{ tpl.code }}/approve" class="template-approve-form">
+            <button type="submit" class="template-approve-btn" {% if not card.layout_check.is_valid %}disabled{% endif %}>
+              Görsel Onay Ver ve Aktifleştir
+            </button>
+          </form>
+        {% else %}
+          <span class="template-approved-date">
+            {% if tpl.visual_approved_at %}
+              Onaylandı <span class="mono-reading">{{ tpl.visual_approved_at.strftime('%d.%m.%Y') }}</span>
+            {% else %}
+              Onaylandı
+            {% endif %}
+          </span>
         {% endif %}
-      </footer>
+      </div>
+
+      <details class="template-tech-details">
+        <summary>Teknik Detaylar ve Alanlar</summary>
+        <div class="template-tech-body">
+          <div class="template-tech-title"><strong>Örnek Render Önizleme</strong></div>
+          <div class="meta-row">
+            <span class="mono-reading">v{{ tpl.version }}</span>
+            <code>{{ preview.composition_id }}</code>
+            <span class="mono-reading">{{ preview.resolution }}</span>
+            <span class="mono-reading">Tuval: {{ preview.usable_size }}px</span>
+          </div>
+          <div>
+            <small class="mono-reading">
+              SafeZone (üst/alt/sol/sağ): {{ preview.safe_zone.top }}/{{ preview.safe_zone.bottom }}/{{ preview.safe_zone.left }}/{{ preview.safe_zone.right }}px
+            </small>
+          </div>
+          <div>
+            <small>Örnek Şube: {{ preview.sample_branch_name }}</small>
+          </div>
+          <div>
+            <small>Taşma Testi: {{ "Geçti" if card.layout_check.is_valid else "Başarısız" }}</small>
+          </div>
+          {% if tpl.visual_approved_at %}
+          <div>
+            <small class="mono-reading">Onay Zamanı: {{ tpl.visual_approved_at.isoformat() }}</small>
+          </div>
+          {% endif %}
+          <ul>
+            {% for sample in preview.text_samples %}
+            <li>
+              <small><strong>{{ sample.label }}</strong> (maks. {{ sample.max_chars }}): {{ sample.sample }}</small>
+            </li>
+            {% endfor %}
+          </ul>
+          {% if preview.reference_screenshots %}
+          <div>
+            <small>Referans Görseller: {{ preview.reference_screenshots | join(", ") }}</small>
+          </div>
+          {% endif %}
+        </div>
+      </details>
     </article>
     {% endfor %}
   </div>

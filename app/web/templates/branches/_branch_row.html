@@ -1,6 +1,6 @@
 <tr id="branch-row-{{ branch.id }}">
   <td>
-    <div style="display: flex; gap: 0.4rem; align-items: center;">
+    <div class="card-actions">
       {% if branch.logo_path %}
       <img class="logo-thumb" src="/branches/{{ branch.id }}/logo/light" alt="{{ branch.display_name }} Logo" title="Varsayılan Logo" />
       {% else %}
@@ -12,17 +12,20 @@
     </div>
   </td>
   <td>
-    <strong>{{ branch.display_name }}</strong><br />
-    <span class="muted-meta">@{{ branch.handle }} &middot; <code>{{ branch.slug }}</code></span>
+    <strong>{{ branch.display_name }}</strong>
+    <div class="meta-row">
+      <span>@{{ branch.handle }}</span>
+      <code>{{ branch.slug }}</code>
+    </div>
     {% if branch.brand_tagline %}
-    <br /><small class="muted-meta">{{ branch.brand_tagline }}</small>
+    <small class="muted-meta">{{ branch.brand_tagline }}</small>
     {% endif %}
   </td>
   <td>
-    <span>{{ branch.city }} / {{ branch.district }}</span><br />
-    <small class="muted-meta">
+    <div>{{ branch.city }} / {{ branch.district }}</div>
+    <small class="muted-meta mono-reading">
       {{ branch.phone_primary or branch.phone or "Telefon yok" }}
-      {% if branch.phone_secondary %} &middot; {{ branch.phone_secondary }}{% endif %}
+      {% if branch.phone_secondary %} / {{ branch.phone_secondary }}{% endif %}
     </small>
   </td>
   <td>
@@ -38,21 +41,20 @@
     <span class="badge badge-passive">Pasif</span>
     {% endif %}
     {% if not validation.is_complete %}
-    <br /><small style="color: #b91c1c;">Eksik: {{ validation.missing_fields | join(", ") }}</small>
+    <br /><small class="field-error-text">Eksik: {{ validation.missing_fields | join(", ") }}</small>
     {% endif %}
   </td>
   <td>
-    <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;">
-      <a href="/branches/{{ branch.id }}/edit" role="button" class="outline secondary" style="padding: 0.35rem 0.65rem; font-size: 0.82rem;">Düzenle</a>
+    <div class="card-actions">
+      <a href="/branches/{{ branch.id }}/edit" role="button" class="outline secondary">Düzenle</a>
       <form
         method="post"
         action="/branches/{{ branch.id }}/toggle-active"
         hx-post="/branches/{{ branch.id }}/toggle-active"
         hx-target="#branch-row-{{ branch.id }}"
         hx-swap="outerHTML"
-        style="margin: 0;"
       >
-        <button type="submit" class="outline" style="padding: 0.35rem 0.65rem; font-size: 0.82rem;">
+        <button type="submit" class="outline">
           {% if branch.is_active %}Pasife Al{% else %}Aktife Al{% endif %}
         </button>
       </form>
