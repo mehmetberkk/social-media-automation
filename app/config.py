@@ -14,6 +14,8 @@ TEMPLATES_DIR = BASE_DIR / "templates"
 RENDERER_DIR = BASE_DIR / "renderer"
 LOGOS_DIR = DATA_DIR / "assets" / "logos"
 BACKGROUNDS_DIR = DATA_DIR / "assets" / "backgrounds"
+PREVIEWS_DIR = DATA_DIR / "assets" / "previews"
+AI_DRAFTS_DIR = DATA_DIR / "tmp" / "ai_drafts"
 DB_PATH = DATA_DIR / "studio.db"
 
 
@@ -108,8 +110,72 @@ class Settings(BaseSettings):
             "stock_max_download_bytes",
         ),
     )
+    ai_drafts_dir: Path = Field(
+        default=AI_DRAFTS_DIR,
+        validation_alias=AliasChoices(
+            "STUDIO_AI_DRAFTS_DIR",
+            "AI_DRAFTS_DIR",
+            "ai_drafts_dir",
+        ),
+    )
+    gemini_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "STUDIO_GEMINI_API_KEY",
+            "GEMINI_API_KEY",
+            "gemini_api_key",
+        ),
+    )
+    google_genai_use_vertexai: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "STUDIO_GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "google_genai_use_vertexai",
+        ),
+    )
+    google_cloud_project: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "STUDIO_GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_PROJECT",
+            "google_cloud_project",
+        ),
+    )
+    google_cloud_location: str = Field(
+        default="us-central1",
+        validation_alias=AliasChoices(
+            "STUDIO_GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_CLOUD_LOCATION",
+            "google_cloud_location",
+        ),
+    )
+    gemini_text_model: str = Field(
+        default="gemini-2.5-flash",
+        validation_alias=AliasChoices(
+            "STUDIO_GEMINI_TEXT_MODEL",
+            "GEMINI_TEXT_MODEL",
+            "gemini_text_model",
+        ),
+    )
+    gemini_image_model: str = Field(
+        default="gemini-2.5-flash-image",
+        validation_alias=AliasChoices(
+            "STUDIO_GEMINI_IMAGE_MODEL",
+            "GEMINI_IMAGE_MODEL",
+            "gemini_image_model",
+        ),
+    )
     host: str = "127.0.0.1"
     port: int = 8765
+    default_ui: Literal["studio", "classic"] = Field(
+        default="studio",
+        validation_alias=AliasChoices(
+            "STUDIO_DEFAULT_UI",
+            "DEFAULT_UI",
+            "default_ui",
+        ),
+    )
     render_timeout_seconds: int = 600
 
 
@@ -122,5 +188,13 @@ def get_settings() -> Settings:
 def ensure_directories(settings: Settings | None = None) -> None:
     """Çalışma zamanı için gerekli yerel veri ve çıktı dizinlerini oluşturur."""
     active = settings or get_settings()
-    for directory in (DATA_DIR, LOGOS_DIR, BACKGROUNDS_DIR, active.db_path.parent, active.exports_dir):
+    for directory in (
+        DATA_DIR,
+        LOGOS_DIR,
+        BACKGROUNDS_DIR,
+        PREVIEWS_DIR,
+        active.ai_drafts_dir,
+        active.db_path.parent,
+        active.exports_dir,
+    ):
         directory.mkdir(parents=True, exist_ok=True)

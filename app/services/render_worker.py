@@ -261,6 +261,27 @@ class RendererBackend(ABC):
     ) -> RenderResult:
         """Verilen iş ve props ile medya çıktısını hedef yola üretir."""
 
+    def render_still_frame(
+        self,
+        *,
+        job: ContentJob,
+        template: ConceptTemplateRecord,
+        props: Mapping[str, Any],
+        output_path: Path,
+        frame: int = 0,
+    ) -> Path:
+        """Belirtilen karenin (poster/kapak) JPEG önizlemesini hedef yola üretir."""
+        profile = get_output_profile(template.media_type)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = output_path.parent / f".tmp_still_{job.id or 0}_{uuid4().hex[:8]}.jpg"
+        try:
+            tmp_path.write_bytes(_build_mock_jpeg_bytes(profile.width, profile.height))
+            os.replace(tmp_path, output_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        return output_path
+
 
 class MockRenderer(RendererBackend):
     """Çevrimdışı testler için geçici dosya + atomik taşıma kullanan sahte renderer."""
@@ -569,6 +590,100 @@ class RemotionRenderer(RendererBackend):
             media_type=template.media_type,
             duration_ms=duration_ms,
         )
+
+    def render_still_frame(
+        self,
+        *,
+        job: ContentJob,
+        template: ConceptTemplateRecord,
+        props: Mapping[str, Any],
+        output_path: Path,
+        frame: int = 0,
+    ) -> Path:
+        """Remotion `still` CLI ile tek kare JPEG poster/önizleme üretir."""
+        if not self.renderer_dir.is_dir():
+            raise RenderError(f"Remotion renderer dizini bulunamadı: {self.renderer_dir}")
+
+        npx_bin = self._resolve_npx()
+        manifest = parse_template_manifest(template)
+        composition_id = manifest.renderer_composition_id
+        job_id_num = job.id or 0
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_output = output_path.parent / (
+            f".tmp_still_{job_id_num}_{uuid4().hex[:8]}.jpg"
+        )
+        props_to_stage = dict(props)
+        if not props_to_stage.get("background_image"):
+            job_bg = getattr(job, "background_image_path", None)
+            if isinstance(job_bg, str) and job_bg.strip():
+                props_to_stage["background_image"] = job_bg.strip()
+        staged_props, stage_dir = self._stage_job_assets(job_id_num, props_to_stage)
+        tmp_props_path: Path | None = None
+
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".json",
+                prefix=f"remotion_still_props_{job_id_num}_",
+                encoding="utf-8",
+                delete=False,
+            ) as tmp_file:
+                json.dump(staged_props, tmp_file, ensure_ascii=False)
+                tmp_props_path = Path(tmp_file.name)
+
+            cmd = [
+                npx_bin,
+                "remotion",
+                "still",
+                "src/index.ts",
+                composition_id,
+                str(tmp_output),
+                f"--frame={max(0, int(frame))}",
+                "--image-format=jpeg",
+                "--jpeg-quality=92",
+                f"--props={tmp_props_path}",
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(self.renderer_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout_seconds,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RenderError(
+                    f"Remotion still zaman aşımına uğradı ({self.timeout_seconds}s): "
+                    f"composition={composition_id}"
+                ) from exc
+            except OSError as exc:
+                raise RenderError(f"Remotion alt süreci başlatılamadı: {exc}") from exc
+
+            if proc.returncode != 0:
+                stderr_tail = (proc.stderr or "").strip()[-800:]
+                stdout_tail = (proc.stdout or "").strip()[-400:]
+                details = stderr_tail or stdout_tail or "Bilinmeyen Remotion still hatası"
+                raise RenderError(
+                    f"Remotion still başarısız (kod={proc.returncode}, "
+                    f"composition={composition_id}): {details}"
+                )
+
+            if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
+                raise RenderError(
+                    f"Remotion poster dosyası oluşturulamadı veya boş: {tmp_output}"
+                )
+            os.replace(tmp_output, output_path)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            if tmp_props_path is not None:
+                tmp_props_path.unlink(missing_ok=True)
+            if tmp_output.exists():
+                tmp_output.unlink(missing_ok=True)
+
+        return output_path
 
 
 class RenderWorker:

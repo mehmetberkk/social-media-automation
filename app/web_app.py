@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -24,6 +24,7 @@ from app.config import (
     DATA_DIR,
     EXPORTS_DIR,
     LOGOS_DIR,
+    PREVIEWS_DIR,
     TEMPLATES_DIR,
     Settings,
     ensure_directories,
@@ -98,6 +99,7 @@ class AppContext:
     logos_dir: Path
     campaign_assets_dir: Path
     backgrounds_dir: Path
+    previews_dir: Path
     base_dir: Path
     variation_service: VariationService
     render_worker: RenderWorker
@@ -217,6 +219,7 @@ def create_app(
     logos_dir: Path | None = None,
     campaign_assets_dir: Path | None = None,
     backgrounds_dir: Path | None = None,
+    previews_dir: Path | None = None,
     base_dir: Path | None = None,
     variation_service: VariationService | None = None,
     render_worker: RenderWorker | None = None,
@@ -247,6 +250,15 @@ def create_app(
         if backgrounds_dir is not None
         else BACKGROUNDS_DIR
     )
+    resolved_previews_dir = (
+        Path(previews_dir)
+        if previews_dir is not None
+        else (
+            resolved_base_dir / "data" / "assets" / "previews"
+            if base_dir is not None
+            else PREVIEWS_DIR
+        )
+    )
 
     active_publisher = publisher or LocalPanelPublisher(exports_dir=resolved_exports_dir)
     active_variation = variation_service or VariationService(
@@ -273,6 +285,7 @@ def create_app(
         logos_dir=resolved_logos_dir,
         campaign_assets_dir=resolved_campaign_assets_dir,
         backgrounds_dir=resolved_backgrounds_dir,
+        previews_dir=resolved_previews_dir,
         base_dir=resolved_base_dir,
         variation_service=active_variation,
         render_worker=active_worker,
@@ -293,6 +306,7 @@ def create_app(
             ctx.logos_dir,
             ctx.campaign_assets_dir,
             ctx.backgrounds_dir,
+            ctx.previews_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -332,18 +346,31 @@ def create_app(
 
     @app.get("/studio")
     @app.get("/studio/{path:path}")
-    def serve_studio_spa(path: str = "") -> Response:
+    def serve_studio_spa(request: Request, path: str = "") -> Response:
         """React Stüdyo SPA kabuğunu (/studio ve alt rotaları) sunar."""
         _ = path
         if not _STUDIO_INDEX_HTML.is_file():
+            detail = (
+                "React Stüdyo derlemesi bulunamadı. "
+                "Lütfen 'frontend' klasöründe 'npm run build' komutunu çalıştırın."
+            )
+            accept = (request.headers.get("accept") or "").lower()
+            if "text/html" in accept and "application/json" not in accept:
+                return HTMLResponse(
+                    status_code=503,
+                    content=(
+                        "<!DOCTYPE html><html lang='tr'><head><meta charset='utf-8'/>"
+                        "<title>Stüdyo Hazır Değil</title></head>"
+                        "<body style='font-family:sans-serif;padding:2rem;max-width:600px;margin:auto;'>"
+                        "<h1>Stüdyo arayüzü henüz hazır değil</h1>"
+                        f"<p>{detail}</p>"
+                        "<p><a href='/'>Klasik Panele Dön</a></p>"
+                        "</body></html>"
+                    ),
+                )
             return JSONResponse(
                 status_code=503,
-                content={
-                    "detail": (
-                        "React Stüdyo derlemesi bulunamadı. "
-                        "Lütfen 'frontend' klasöründe 'npm run build' komutunu çalıştırın."
-                    )
-                },
+                content={"detail": detail},
             )
         return FileResponse(path=_STUDIO_INDEX_HTML, media_type="text/html")
 

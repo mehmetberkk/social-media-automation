@@ -10,6 +10,7 @@ import {
 import {
   computeBlockStyle,
   computePhotoCropStyle,
+  resolveDesignVariant,
   resolveThemeVariant,
 } from "../shared/layoutOverrides";
 import { getThemePalette } from "../shared/themePalette";
@@ -569,13 +570,32 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
     getStringParam(shared_params, "background_image") ||
     getStringParam(shared_params, "background_asset_path");
   const bgAssetSrc = useResolvedAssetSrc(rawBgPath || undefined);
-  const photoCropStyle = computePhotoCropStyle(props.layout_overrides);
-  const themeVariant = resolveThemeVariant(props.layout_overrides);
+  const overrides = props.layout_overrides ?? null;
+  const photoCropStyle = computePhotoCropStyle(overrides);
+  const themeVariant = resolveThemeVariant(overrides);
   const palette = getThemePalette(themeVariant);
   const isNavyTheme = themeVariant === "navy";
   const isYellowTheme = themeVariant === "yellow";
 
-  const fontPreset = props.layout_overrides?.fontPreset ?? "poster";
+  const overlayMode = overrides?.overlayMode ?? (bgAssetSrc ? "clean" : "themed");
+  const isCleanOverlay = overlayMode === "clean" && Boolean(bgAssetSrc);
+  const rawDesignVariant = resolveDesignVariant(overrides);
+  const effectiveLayout: "top_hero" | "center_stage" | "bottom_band" =
+    rawDesignVariant === "bottom_band"
+      ? "bottom_band"
+      : rawDesignVariant === "top_hero"
+        ? "top_hero"
+        : "center_stage";
+
+  const resolvedLogoTone: "light" | "dark" =
+    overrides?.logoTone === "light" || overrides?.logoTone === "dark"
+      ? overrides.logoTone
+      : palette.logoTone;
+
+  const showTextOverlay = overrides?.showTextOverlay !== false;
+  const showContactStrip = overrides?.showContactStrip !== false;
+
+  const fontPreset = overrides?.fontPreset ?? "poster";
   const baseFontFamily = resolveFontFamily(brand_props.font_family);
   const headlineFontFamily =
     fontPreset === "editorial"
@@ -635,7 +655,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
 
   const phoneRaw = (brand_props.phone || "").trim();
   const appUrlRaw = (brand_props.application_url || "").trim();
-  const hasContactBox = Boolean(phoneRaw || appUrlRaw);
+  const hasContactBox = showContactStrip && Boolean(phoneRaw || appUrlRaw);
 
   const headlineTokens = splitHeadlineTokens(headline);
   const headlineFontSize = getTicketHeadlineFontSize(
@@ -651,6 +671,22 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
       : "rgba(7, 26, 82, 0.11)";
   const accentLineColor = isNavyTheme ? TICKET_YELLOW : TICKET_RED;
 
+  // High-contrast ticket surface per theme (keeps table legible on navy, yellow & light)
+  const ticketGradient = isNavyTheme
+    ? `linear-gradient(170deg, #E72633 0%, ${TICKET_RED} 55%, #B6131E 100%)`
+    : isYellowTheme
+      ? "linear-gradient(170deg, #0E2A78 0%, #071A52 60%, #041038 100%)"
+      : `linear-gradient(170deg, #0E2A78 0%, #071A52 58%, #051340 100%)`;
+
+  const notchFillColor = isCleanOverlay ? "rgba(7, 26, 82, 0.45)" : palette.background;
+  const detailTextBg = isCleanOverlay
+    ? isNavyTheme
+      ? "rgba(7, 26, 82, 0.72)"
+      : isYellowTheme
+        ? "rgba(255, 212, 0, 0.88)"
+        : "rgba(246, 248, 252, 0.88)"
+    : "transparent";
+
   return (
     <AbsoluteFill
       style={{
@@ -659,50 +695,61 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
         overflow: "hidden",
       }}
     >
-      {/* Optional Full-Canvas Background Photo + Atmospheric Blending */}
+      {/* zIndex: 0 — Full-Canvas Background Photo (Local Pool / AI / Shared Param) */}
       {bgAssetSrc ? (
-        <>
-          <Img
-            src={bgAssetSrc}
-            style={{
-              position: "absolute",
-              inset: 0,
-              width: "100%",
-              height: "100%",
-              objectFit: "cover",
-              opacity: isNavyTheme ? 0.22 : 0.12,
-              filter: "grayscale(100%) contrast(1.2) brightness(1.04)",
-              ...photoCropStyle,
-            }}
-          />
-          <AbsoluteFill
-            style={{
-              pointerEvents: "none",
-              background: isNavyTheme
-                ? "linear-gradient(160deg, rgba(7, 26, 82, 0.86) 0%, rgba(7, 26, 82, 0.72) 52%, rgba(4, 15, 52, 0.92) 100%)"
-                : isYellowTheme
-                  ? "linear-gradient(160deg, rgba(255, 212, 0, 0.84) 0%, rgba(255, 212, 0, 0.92) 100%)"
-                  : "linear-gradient(160deg, rgba(246, 248, 252, 0.84) 0%, rgba(246, 248, 252, 0.92) 100%)",
-            }}
-          />
-        </>
+        <Img
+          src={bgAssetSrc}
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 0,
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            opacity: isCleanOverlay ? 1 : isNavyTheme ? 0.28 : 0.16,
+            filter: isCleanOverlay
+              ? "none"
+              : "grayscale(100%) contrast(1.15) brightness(1.02)",
+            ...photoCropStyle,
+          }}
+        />
       ) : null}
 
-      {/* Radial Light Depth */}
+      {/* zIndex: 1 — Optional Atmospheric Overlay / Contrast Scrim */}
       <AbsoluteFill
         style={{
+          zIndex: 1,
           pointerEvents: "none",
-          background: isNavyTheme
-            ? "radial-gradient(ellipse 68% 52% at 50% 38%, rgba(36, 98, 232, 0.34) 0%, rgba(7, 26, 82, 0) 74%)"
-            : isYellowTheme
-              ? "radial-gradient(ellipse 72% 52% at 50% 38%, rgba(255, 244, 150, 0.52) 0%, rgba(255, 212, 0, 0) 74%)"
-              : "radial-gradient(ellipse 72% 52% at 50% 38%, rgba(219, 234, 254, 0.55) 0%, rgba(246, 248, 252, 0) 74%)",
+          background: isCleanOverlay
+            ? effectiveLayout === "bottom_band"
+              ? isNavyTheme
+                ? "linear-gradient(180deg, rgba(7, 26, 82, 0.08) 0%, rgba(7, 26, 82, 0.32) 48%, rgba(4, 15, 52, 0.78) 100%)"
+                : isYellowTheme
+                  ? "linear-gradient(180deg, rgba(255, 212, 0, 0.06) 0%, rgba(255, 212, 0, 0.28) 50%, rgba(255, 212, 0, 0.78) 100%)"
+                  : "linear-gradient(180deg, rgba(246, 248, 252, 0.06) 0%, rgba(246, 248, 252, 0.30) 50%, rgba(246, 248, 252, 0.82) 100%)"
+              : isNavyTheme
+                ? "linear-gradient(180deg, rgba(7, 26, 82, 0.28) 0%, rgba(7, 26, 82, 0.16) 45%, rgba(4, 15, 52, 0.48) 100%)"
+                : isYellowTheme
+                  ? "linear-gradient(180deg, rgba(255, 212, 0, 0.24) 0%, rgba(255, 212, 0, 0.12) 45%, rgba(255, 212, 0, 0.42) 100%)"
+                  : "linear-gradient(180deg, rgba(246, 248, 252, 0.26) 0%, rgba(246, 248, 252, 0.14) 45%, rgba(246, 248, 252, 0.46) 100%)"
+            : bgAssetSrc
+              ? isNavyTheme
+                ? "linear-gradient(160deg, rgba(7, 26, 82, 0.84) 0%, rgba(7, 26, 82, 0.70) 52%, rgba(4, 15, 52, 0.90) 100%)"
+                : isYellowTheme
+                  ? "linear-gradient(160deg, rgba(255, 212, 0, 0.82) 0%, rgba(255, 212, 0, 0.90) 100%)"
+                  : "linear-gradient(160deg, rgba(246, 248, 252, 0.82) 0%, rgba(246, 248, 252, 0.90) 100%)"
+              : isNavyTheme
+                ? "radial-gradient(ellipse 68% 52% at 50% 38%, rgba(36, 98, 232, 0.34) 0%, rgba(7, 26, 82, 0) 74%)"
+                : isYellowTheme
+                  ? "radial-gradient(ellipse 72% 52% at 50% 38%, rgba(255, 244, 150, 0.52) 0%, rgba(255, 212, 0, 0) 74%)"
+                  : "radial-gradient(ellipse 72% 52% at 50% 38%, rgba(219, 234, 254, 0.55) 0%, rgba(246, 248, 252, 0) 74%)",
         }}
       />
 
-      {isNavyTheme ? (
+      {!isCleanOverlay && isNavyTheme ? (
         <AbsoluteFill
           style={{
+            zIndex: 1,
             pointerEvents: "none",
             background:
               "radial-gradient(ellipse 88% 85% at 50% 48%, rgba(7, 26, 82, 0) 48%, rgba(3, 12, 42, 0.65) 100%)",
@@ -710,126 +757,148 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
         />
       ) : null}
 
-      {/* Minimal Corner Halftone & Geometric SVG Decorations */}
-      <svg
-        width="1080"
-        height="1350"
-        viewBox="0 0 1080 1350"
-        style={{
-          position: "absolute",
-          inset: 0,
-          pointerEvents: "none",
-        }}
-        aria-hidden="true"
-      >
-        <defs>
-          <pattern
-            id={halftoneId}
-            width="16"
-            height="16"
-            patternUnits="userSpaceOnUse"
-          >
-            <circle cx="4" cy="4" r="2.2" fill={decorColor} />
-          </pattern>
-        </defs>
-        {/* Top-left halftone corner */}
-        <rect x="0" y="0" width="190" height="190" fill={`url(#${halftoneId})`} />
-        {/* Bottom-right halftone corner */}
-        <rect
-          x="890"
-          y="1160"
-          width="190"
-          height="190"
-          fill={`url(#${halftoneId})`}
-        />
-        {/* Top-right geometric corner bracket */}
-        <path
-          d="M 960 32 L 1048 32 L 1048 120"
-          fill="none"
-          stroke={decorColor}
-          strokeWidth="3"
-        />
-        <line
-          x1="990"
-          y1="52"
-          x2="1032"
-          y2="94"
-          stroke={decorColor}
-          strokeWidth="2.5"
-        />
-        {/* Bottom-left geometric corner bracket */}
-        <path
-          d="M 32 1230 L 32 1318 L 120 1318"
-          fill="none"
-          stroke={decorColor}
-          strokeWidth="3"
-        />
-      </svg>
-
-      {/* Ultra-Fine SVG Noise / Grain Overlay */}
-      <AbsoluteFill
-        style={{
-          pointerEvents: "none",
-          opacity: 0.035,
-          mixBlendMode: "overlay",
-        }}
-      >
+      {/* Minimal Corner Halftone & Geometric SVG Decorations (Themed Mode) */}
+      {!isCleanOverlay ? (
         <svg
-          width="100%"
-          height="100%"
-          xmlns="http://www.w3.org/2000/svg"
+          width="1080"
+          height="1350"
+          viewBox="0 0 1080 1350"
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 1,
+            pointerEvents: "none",
+          }}
           aria-hidden="true"
         >
           <defs>
-            <filter id={grainFilterId}>
-              <feTurbulence
-                type="fractalNoise"
-                baseFrequency="0.75"
-                numOctaves={3}
-                seed={11}
-                stitchTiles="stitch"
-              />
-              <feColorMatrix type="saturate" values="0" />
-            </filter>
+            <pattern
+              id={halftoneId}
+              width="16"
+              height="16"
+              patternUnits="userSpaceOnUse"
+            >
+              <circle cx="4" cy="4" r="2.2" fill={decorColor} />
+            </pattern>
           </defs>
-          <rect width="100%" height="100%" filter={`url(#${grainFilterId})`} />
+          {/* Top-left halftone corner */}
+          <rect x="0" y="0" width="190" height="190" fill={`url(#${halftoneId})`} />
+          {/* Bottom-right halftone corner */}
+          <rect
+            x="890"
+            y="1160"
+            width="190"
+            height="190"
+            fill={`url(#${halftoneId})`}
+          />
+          {/* Top-right geometric corner bracket */}
+          <path
+            d="M 960 32 L 1048 32 L 1048 120"
+            fill="none"
+            stroke={decorColor}
+            strokeWidth="3"
+          />
+          <line
+            x1="990"
+            y1="52"
+            x2="1032"
+            y2="94"
+            stroke={decorColor}
+            strokeWidth="2.5"
+          />
+          {/* Bottom-left geometric corner bracket */}
+          <path
+            d="M 32 1230 L 32 1318 L 120 1318"
+            fill="none"
+            stroke={decorColor}
+            strokeWidth="3"
+          />
         </svg>
-      </AbsoluteFill>
+      ) : null}
 
+      {/* Ultra-Fine SVG Noise / Grain Overlay */}
+      {!isCleanOverlay ? (
+        <AbsoluteFill
+          style={{
+            zIndex: 1,
+            pointerEvents: "none",
+            opacity: 0.035,
+            mixBlendMode: "overlay",
+          }}
+        >
+          <svg
+            width="100%"
+            height="100%"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+          >
+            <defs>
+              <filter id={grainFilterId}>
+                <feTurbulence
+                  type="fractalNoise"
+                  baseFrequency="0.75"
+                  numOctaves={3}
+                  seed={11}
+                  stitchTiles="stitch"
+                />
+                <feColorMatrix type="saturate" values="0" />
+              </filter>
+            </defs>
+            <rect width="100%" height="100%" filter={`url(#${grainFilterId})`} />
+          </svg>
+        </AbsoluteFill>
+      ) : null}
+
+      {/* zIndex: 10 — Foreground Content Strictly Inside 60px SafeZone */}
       <SafeZone
         format="post"
         style={{
+          zIndex: 10,
           paddingTop: 60,
           paddingBottom: 60,
           paddingLeft: 60,
           paddingRight: 60,
-          justifyContent: "space-between",
+          justifyContent:
+            effectiveLayout === "bottom_band"
+              ? "flex-end"
+              : effectiveLayout === "top_hero"
+                ? "flex-start"
+                : "space-between",
           alignItems: "center",
           gap: isDenseMultiSection ? 16 : 22,
           fontFamily: baseFontFamily,
         }}
       >
-        {/* Center Red Perforated Ticket Card */}
+        {/* Schedule Ticket / Table Card */}
         <div
           data-editor-block="media_block"
           style={{
             width: "100%",
-            flex: 1,
+            flex: effectiveLayout === "center_stage" ? 1 : "0 1 auto",
             minHeight: 0,
+            marginTop: effectiveLayout === "bottom_band" ? "auto" : 0,
             display: "flex",
             flexDirection: "column",
-            justifyContent: "center",
-            ...computeBlockStyle(props.layout_overrides, "media_block"),
+            justifyContent:
+              effectiveLayout === "top_hero"
+                ? "flex-start"
+                : effectiveLayout === "bottom_band"
+                  ? "flex-end"
+                  : "center",
+            ...computeBlockStyle(overrides, "media_block"),
           }}
         >
           <div
             style={{
               width: "100%",
-              background: `linear-gradient(170deg, #E72633 0%, ${TICKET_RED} 55%, #B6131E 100%)`,
+              background: ticketGradient,
               borderRadius: 28,
+              border: isCleanOverlay
+                ? "1.5px solid rgba(255, 255, 255, 0.24)"
+                : "none",
               boxShadow: isNavyTheme
                 ? "0 26px 56px rgba(0, 5, 28, 0.55), inset 0 1.5px 0 rgba(255, 255, 255, 0.28)"
-                : "0 22px 46px rgba(7, 26, 82, 0.24), inset 0 1.5px 0 rgba(255, 255, 255, 0.3)",
+                : "0 22px 46px rgba(7, 26, 82, 0.28), inset 0 1.5px 0 rgba(255, 255, 255, 0.3)",
               display: "flex",
               flexDirection: "column",
               overflow: "hidden",
@@ -837,81 +906,85 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
             }}
           >
             {/* Ticket Upper Half: Main Exam Title */}
-            <div
-              data-editor-block="headline"
-              style={{
-                padding: isDenseMultiSection
-                  ? "28px 44px 20px"
-                  : "40px 44px 28px",
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 10,
-                textAlign: "center",
-                ...computeBlockStyle(props.layout_overrides, "headline"),
-              }}
-            >
+            {showTextOverlay ? (
               <div
+                data-editor-block="headline"
                 style={{
-                  fontFamily: headlineFontFamily,
-                  fontSize: headlineFontSize,
-                  fontWeight: fontPreset === "editorial" ? 700 : 900,
-                  lineHeight: fontPreset === "editorial" ? 1.08 : 1.04,
-                  letterSpacing: fontPreset === "poster" ? 1.2 : -0.5,
-                  textTransform: "uppercase",
-                  textShadow: "0 4px 14px rgba(0, 0, 0, 0.28)",
-                  overflowWrap: "anywhere",
-                  wordBreak: "break-word",
-                  maxWidth: "100%",
+                  padding: isDenseMultiSection
+                    ? "28px 44px 20px"
+                    : "40px 44px 28px",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 10,
+                  textAlign: "center",
+                  ...computeBlockStyle(overrides, "headline"),
                 }}
               >
-                {headlineTokens.map((token, idx) => (
-                  <React.Fragment key={`${token.text}-${idx}`}>
-                    {idx > 0 ? " " : ""}
-                    <span
-                      style={{
-                        color: token.highlight ? TICKET_YELLOW : "#FFFFFF",
-                      }}
-                    >
-                      {token.text}
-                    </span>
-                  </React.Fragment>
-                ))}
+                <div
+                  style={{
+                    fontFamily: headlineFontFamily,
+                    fontSize: headlineFontSize,
+                    fontWeight: fontPreset === "editorial" ? 700 : 900,
+                    lineHeight: fontPreset === "editorial" ? 1.08 : 1.04,
+                    letterSpacing: fontPreset === "poster" ? 1.2 : -0.5,
+                    textTransform: "uppercase",
+                    textShadow: "0 4px 14px rgba(0, 0, 0, 0.28)",
+                    overflowWrap: "anywhere",
+                    wordBreak: "break-word",
+                    maxWidth: "100%",
+                  }}
+                >
+                  {headlineTokens.map((token, idx) => (
+                    <React.Fragment key={`${token.text}-${idx}`}>
+                      {idx > 0 ? " " : ""}
+                      <span
+                        style={{
+                          color: token.highlight ? TICKET_YELLOW : "#FFFFFF",
+                        }}
+                      >
+                        {token.text}
+                      </span>
+                    </React.Fragment>
+                  ))}
+                </div>
               </div>
-            </div>
+            ) : null}
 
             {/* Perforated Ticket Cut (SVG Semicircles + Dashed Line) */}
-            <div
-              style={{
-                width: "100%",
-                height: 36,
-                position: "relative",
-                flexShrink: 0,
-              }}
-            >
-              <svg
-                width="100%"
-                height="36"
-                viewBox="0 0 960 36"
-                preserveAspectRatio="none"
-                style={{ display: "block" }}
-                aria-hidden="true"
+            {showTextOverlay ? (
+              <div
+                style={{
+                  width: "100%",
+                  height: 36,
+                  position: "relative",
+                  flexShrink: 0,
+                }}
               >
-                <line
-                  x1="28"
-                  y1="18"
-                  x2="932"
-                  y2="18"
-                  stroke="rgba(255, 255, 255, 0.58)"
-                  strokeWidth="3"
-                  strokeDasharray="12 10"
-                  strokeLinecap="round"
-                />
-                <circle cx="0" cy="18" r="18" fill={palette.background} />
-                <circle cx="960" cy="18" r="18" fill={palette.background} />
-              </svg>
-            </div>
+                <svg
+                  width="100%"
+                  height="36"
+                  viewBox="0 0 960 36"
+                  preserveAspectRatio="none"
+                  style={{ display: "block" }}
+                  aria-hidden="true"
+                >
+                  <line
+                    x1="28"
+                    y1="18"
+                    x2="932"
+                    y2="18"
+                    stroke="rgba(255, 255, 255, 0.58)"
+                    strokeWidth="3"
+                    strokeDasharray="12 10"
+                    strokeLinecap="round"
+                  />
+                  <circle cx="0" cy="18" r="18" fill={notchFillColor} />
+                  <circle cx="960" cy="18" r="18" fill={notchFillColor} />
+                </svg>
+              </div>
+            ) : null}
 
             {/* Ticket Lower Half: Date & Time / Schedule */}
             <div
@@ -1092,11 +1165,15 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
               width: "100%",
               flexShrink: 0,
               textAlign: "center",
+              marginTop: effectiveLayout === "top_hero" ? "auto" : 0,
             }}
           >
             <div
               style={{
                 color: palette.titleColor,
+                backgroundColor: detailTextBg,
+                padding: isCleanOverlay ? "8px 20px" : 0,
+                borderRadius: isCleanOverlay ? 14 : 0,
                 fontSize: getDetailTextFontSize(explicitDetail.length),
                 fontWeight: 800,
                 lineHeight: 1.24,
@@ -1208,12 +1285,14 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
             alignItems: "center",
             width: "100%",
             flexShrink: 0,
-            ...computeBlockStyle(props.layout_overrides, "footer_logo"),
+            marginTop:
+              effectiveLayout === "top_hero" && !explicitDetail ? "auto" : 0,
+            ...computeBlockStyle(overrides, "footer_logo"),
           }}
         >
           <BranchLogoLockup
             branch={brand_props}
-            tone={palette.logoTone}
+            tone={resolvedLogoTone}
             corporateTitle={corporateTitleOverride}
             logoMaxHeight={isDenseMultiSection ? 78 : 94}
           />

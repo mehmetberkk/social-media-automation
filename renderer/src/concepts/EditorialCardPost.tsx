@@ -1,35 +1,38 @@
-import React, { useId } from "react";
+import React from "react";
 import { AbsoluteFill, Img } from "remotion";
 import { BranchLogoLockup } from "../shared/BranchLogoLockup";
-import { SafeZone } from "../shared/SafeZone";
-import { resolveFontFamily } from "../shared/fonts";
+import {
+  CAVEAT_FONT_STACK,
+  LOCAL_FONT_STACK,
+  OSWALD_FONT_STACK,
+  resolveFontFamily,
+} from "../shared/fonts";
 import {
   computeBlockStyle,
   computePhotoCropStyle,
+  resolveDesignVariant,
+  resolveFontPreset,
   resolveThemeVariant,
 } from "../shared/layoutOverrides";
-import { getThemePalette } from "../shared/themePalette";
 import { useResolvedAssetSrc } from "../shared/resolveAssetSrc";
-import {
-  ConceptRenderProps,
-  getStringParam,
-} from "../types";
+import { getThemePalette } from "../shared/themePalette";
+import { ConceptRenderProps, getStringParam } from "../types";
 
-const ROYAL_BLUE_RADIAL =
-  "radial-gradient(64% 56% at 50% 48%, #002ECA 0%, #0026A8 42%, #00177A 76%, #000E52 100%)";
-const VIGNETTE_OVERLAY =
-  "radial-gradient(78% 74% at 50% 48%, rgba(0, 38, 168, 0) 54%, rgba(0, 7, 40, 0.48) 100%)";
-
-const ACCENT_YELLOW = "#FFDE00";
-const ACCENT_RED = "#E30613";
-const NAVY_INK = "#001258";
-const GUIDE_LINE_COLOR = "#F5E46B";
-
-const LOCAL_MONO_FONT_STACK =
-  '"Consolas", "Courier New", "Lucida Console", "DejaVu Sans Mono", ui-monospace, monospace';
+const NAVY = "#071A52";
+const YELLOW = "#FFD400";
+const RED = "#D91E2A";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) return `rgba(7, 26, 82, ${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
 function parsePillTags(raw: string): string[] {
@@ -49,62 +52,39 @@ function parsePillTags(raw: string): string[] {
     .slice(0, 4);
 }
 
-function getHeadlineFontSize(len: number): number {
-  if (len <= 28) return 45;
-  if (len <= 36) return 39;
-  if (len <= 48) return 33;
-  return 28;
+function splitHeadlineTwoTone(headline: string): { lead: string; accent: string } {
+  const words = headline.trim().split(/\s+/).filter(Boolean);
+  if (words.length <= 1) {
+    return { lead: headline.trim(), accent: "" };
+  }
+  const splitIdx = Math.max(1, words.length - 1);
+  return {
+    lead: words.slice(0, splitIdx).join(" "),
+    accent: words.slice(splitIdx).join(" "),
+  };
 }
 
-const ScissorsGraphic: React.FC<{
-  x: number;
-  y: number;
-  scale?: number;
-  direction?: "up" | "down";
-  color?: string;
-  pivotColor?: string;
-}> = ({
-  x,
-  y,
-  scale = 1,
-  direction = "up",
-  color = "#FFFFFF",
-  pivotColor = "#001675",
-}) => {
-  const rotation = direction === "down" ? 180 : 0;
-  const armPath =
-    "M -1.8 7 L -2.6 -43 C -2.6 -47 1.4 -44 3.4 -34 L 4.4 7 L 3.8 23 L -1.6 23 Z";
+function getHeadlineFontSize(len: number, compact = false): number {
+  if (compact) {
+    if (len <= 24) return 54;
+    if (len <= 38) return 44;
+    return 36;
+  }
+  if (len <= 20) return 66;
+  if (len <= 34) return 54;
+  if (len <= 48) return 44;
+  return 38;
+}
 
-  return (
-    <g transform={`translate(${x}, ${y}) rotate(${rotation}) scale(${scale})`}>
-      <g transform="rotate(22)">
-        <path d={armPath} fill={color} />
-        <ellipse
-          cx={3.8}
-          cy={35}
-          rx={7.6}
-          ry={12.8}
-          fill="none"
-          stroke={color}
-          strokeWidth={5.2}
-        />
-      </g>
-      <g transform="scale(-1, 1) rotate(22)">
-        <path d={armPath} fill={color} />
-        <ellipse
-          cx={3.8}
-          cy={35}
-          rx={7.6}
-          ry={12.8}
-          fill="none"
-          stroke={color}
-          strokeWidth={5.2}
-        />
-      </g>
-      <circle cx={0} cy={0} r={2.3} fill={pivotColor} />
-    </g>
-  );
-};
+function getFallbackGradient(theme: "navy" | "yellow" | "light"): string {
+  if (theme === "yellow") {
+    return "linear-gradient(155deg, #FFD400 0%, #FFE66D 55%, #F2C200 100%)";
+  }
+  if (theme === "light") {
+    return "linear-gradient(155deg, #F6F8FC 0%, #E7ECF5 55%, #DDE5F2 100%)";
+  }
+  return `linear-gradient(155deg, ${NAVY} 0%, #13317B 55%, #071A52 100%)`;
+}
 
 export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
   const shared_params = isRecord(props.shared_params) ? props.shared_params : {};
@@ -119,7 +99,20 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         secondary_color: "#FFDE00",
       };
 
-  const grainFilterId = `editorial-grain-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const overrides = props.layout_overrides ?? null;
+  const designVariant = resolveDesignVariant(overrides);
+  const themeVariant = resolveThemeVariant(overrides);
+  const palette = getThemePalette(themeVariant);
+  const fontPreset = resolveFontPreset(overrides);
+  const overlayMode = overrides?.overlayMode ?? "clean";
+
+  const resolvedLogoTone: "light" | "dark" =
+    overrides?.logoTone === "light" || overrides?.logoTone === "dark"
+      ? overrides.logoTone
+      : palette.logoTone;
+
+  const showTextOverlay = overrides?.showTextOverlay !== false;
+  const showContactStrip = overrides?.showContactStrip !== false;
 
   const topLevel = props as unknown as Record<string, unknown>;
   const rawBgPath =
@@ -131,18 +124,16 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
       ? topLevel.background_image_path.trim()
       : "") ||
     getStringParam(shared_params, "background_image") ||
-    getStringParam(shared_params, "background_asset_path");
+    getStringParam(shared_params, "background_asset_path") ||
+    getStringParam(shared_params, "base_image_path");
 
-  const bgAssetSrc = useResolvedAssetSrc(rawBgPath || undefined);
-  const photoCropStyle = computePhotoCropStyle(props.layout_overrides);
-  const themeVariant = resolveThemeVariant(props.layout_overrides);
-  const palette = getThemePalette(themeVariant);
-  const isNavyTheme = themeVariant === "navy";
+  const bgSrc = useResolvedAssetSrc(rawBgPath || undefined);
+  const cropStyle = computePhotoCropStyle(overrides);
 
-  const cardMode = getStringParam(shared_params, "card_mode", "motivation");
   const dateBadge = getStringParam(shared_params, "date_badge").trim();
-
-  const headline = (text_fields.headline || "").trim();
+  const headline = (text_fields.headline || "BİLGİYİ KENDİ DİLİNE ÇEVİR.")
+    .trim()
+    .toLocaleUpperCase("tr-TR");
   const subheadline = (text_fields.subheadline || "").trim();
   const bodyOrQuote = (text_fields.body_or_quote || "").trim();
   const quoteAuthor = (text_fields.quote_author || "").trim();
@@ -154,533 +145,587 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
     (brand_props.brand_tagline || "").trim() ||
     undefined;
 
-  const displayFont = resolveFontFamily(brand_props.font_family);
-  const headlineText = (headline || "BİLGİYİ KENDİ DİLİNE ÇEVİR.").toLocaleUpperCase(
-    "tr-TR"
-  );
-  const headlineFontSize = getHeadlineFontSize(headlineText.length);
-  const headlineColor = isNavyTheme
-    ? cardMode === "special_day"
-      ? NAVY_INK
-      : ACCENT_RED
-    : "#FFFFFF";
-  const headlineBannerBg = isNavyTheme ? ACCENT_YELLOW : "#071A52";
-  const guideStrokeColor = isNavyTheme ? GUIDE_LINE_COLOR : "#071A52";
-  const scissorsColor = isNavyTheme ? "#FFFFFF" : "#071A52";
-  const scissorsPivotColor = isNavyTheme ? "#001675" : palette.background;
+  const baseFont = resolveFontFamily(brand_props.font_family);
+  const headlineFont =
+    fontPreset === "poster" || fontPreset === "modern" ? OSWALD_FONT_STACK : baseFont;
+  const bodyFont =
+    fontPreset === "editorial"
+      ? CAVEAT_FONT_STACK
+      : fontPreset === "poster"
+        ? OSWALD_FONT_STACK
+        : LOCAL_FONT_STACK;
 
-  const hasBothCopyFields = Boolean(bodyOrQuote && subheadline);
-  const topBodyText = bgAssetSrc
-    ? bodyOrQuote || subheadline
-    : hasBothCopyFields
-      ? subheadline
-      : "";
-  const fallbackQuoteText = bodyOrQuote || subheadline || headlineText;
-  const isLongBody = topBodyText.length > 105;
+  const isNavyTheme = themeVariant === "navy";
+  const isYellowTheme = themeVariant === "yellow";
+
+  const headlineLeadColor = isNavyTheme ? "#FFFFFF" : NAVY;
+  const headlineAccentColor = isNavyTheme ? YELLOW : RED;
+  const headlineTextShadow = isNavyTheme
+    ? "0 6px 20px rgba(0, 0, 0, 0.45)"
+    : "none";
+
+  const quoteCardBg = isNavyTheme
+    ? "rgba(7, 26, 82, 0.84)"
+    : isYellowTheme
+      ? "rgba(255, 255, 255, 0.90)"
+      : "rgba(255, 255, 255, 0.92)";
+  const quoteCardBorder = isNavyTheme
+    ? `2px solid ${hexToRgba(YELLOW, 0.55)}`
+    : `2px solid ${hexToRgba(NAVY, 0.22)}`;
+  const quoteTextColor = isNavyTheme ? "#FFFFFF" : NAVY;
+  const subheadlineTextColor = isNavyTheme ? "#E2E8F0" : "#1E293B";
+  const authorColor = isNavyTheme ? YELLOW : RED;
+
+  const themedScrimColor = isNavyTheme
+    ? "rgba(7, 26, 82, 0.34)"
+    : isYellowTheme
+      ? "rgba(255, 212, 0, 0.26)"
+      : "rgba(246, 248, 252, 0.32)";
+
+  const scrimBaseRgb = isNavyTheme
+    ? "4, 14, 48"
+    : isYellowTheme
+      ? "255, 212, 0"
+      : "246, 248, 252";
+
+  const { lead: headlineLead, accent: headlineAccent } =
+    splitHeadlineTwoTone(headline);
+
+  const renderDateBadge = (extraStyle?: React.CSSProperties) => {
+    if (!dateBadge || !showTextOverlay) return null;
+    return (
+      <div
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: "6px 18px",
+          backgroundColor: isYellowTheme ? NAVY : RED,
+          border: `2.5px solid ${YELLOW}`,
+          borderRadius: 10,
+          color: "#FFFFFF",
+          fontFamily: OSWALD_FONT_STACK,
+          fontSize: 20,
+          fontWeight: 800,
+          letterSpacing: 1.1,
+          textTransform: "uppercase",
+          boxShadow: "0 8px 18px rgba(0, 0, 0, 0.25)",
+          ...extraStyle,
+        }}
+      >
+        {dateBadge}
+      </div>
+    );
+  };
+
+  const renderHeadline = (
+    align: "center" | "left",
+    compact = false,
+    maxWidth = 940,
+  ) => {
+    if (!showTextOverlay) return null;
+    const fontSize = getHeadlineFontSize(headline.length, compact);
+    return (
+      <div
+        data-editor-block="headline"
+        style={{
+          ...computeBlockStyle(overrides, "headline"),
+          fontFamily: headlineFont,
+          fontSize,
+          fontWeight: 900,
+          lineHeight: 1.05,
+          letterSpacing: 0.6,
+          textTransform: "uppercase",
+          textShadow: headlineTextShadow,
+          textAlign: align,
+          maxWidth,
+          overflowWrap: "anywhere",
+          wordBreak: "break-word",
+        }}
+      >
+        <span style={{ color: headlineLeadColor }}>{headlineLead}</span>
+        {headlineAccent ? (
+          <>
+            {" "}
+            <span style={{ color: headlineAccentColor }}>{headlineAccent}</span>
+          </>
+        ) : null}
+      </div>
+    );
+  };
+
+  const renderEditorialBody = (
+    align: "center" | "left",
+    compact = false,
+    maxWidth = 860,
+  ) => {
+    if (!showTextOverlay || (!subheadline && !bodyOrQuote && !quoteAuthor)) {
+      return null;
+    }
+    const quoteText = bodyOrQuote || "";
+    const isLongQuote = quoteText.length > 110;
+    const subSize =
+      fontPreset === "editorial"
+        ? compact
+          ? 27
+          : 31
+        : compact
+          ? 21
+          : 24;
+    const quoteSize =
+      fontPreset === "editorial"
+        ? isLongQuote
+          ? 27
+          : 32
+        : isLongQuote
+          ? compact
+            ? 20
+            : 23
+          : compact
+            ? 23
+            : 27;
+
+    return (
+      <div
+        data-editor-block="subheadline"
+        style={{
+          ...computeBlockStyle(overrides, "subheadline"),
+          display: "flex",
+          flexDirection: "column",
+          alignItems: align === "center" ? "center" : "flex-start",
+          textAlign: align,
+          gap: compact ? 8 : 12,
+          maxWidth,
+          width: "100%",
+          boxSizing: "border-box",
+          backgroundColor: quoteText ? quoteCardBg : "transparent",
+          border: quoteText ? quoteCardBorder : "none",
+          borderRadius: quoteText ? 16 : 0,
+          padding: quoteText ? (compact ? "14px 20px" : "20px 28px") : 0,
+          boxShadow: quoteText ? "0 10px 26px rgba(0, 0, 0, 0.22)" : "none",
+        }}
+      >
+        {subheadline ? (
+          <div
+            style={{
+              fontFamily: bodyFont,
+              fontSize: subSize,
+              fontWeight: 700,
+              lineHeight: 1.28,
+              color: quoteText ? authorColor : subheadlineTextColor,
+              overflowWrap: "anywhere",
+              wordBreak: "break-word",
+            }}
+          >
+            {subheadline}
+          </div>
+        ) : null}
+
+        {quoteText ? (
+          <div
+            style={{
+              fontFamily:
+                fontPreset === "editorial" ? CAVEAT_FONT_STACK : baseFont,
+              fontSize: quoteSize,
+              fontWeight: fontPreset === "editorial" ? 700 : 600,
+              fontStyle: "italic",
+              lineHeight: 1.36,
+              color: quoteTextColor,
+              overflowWrap: "anywhere",
+              wordBreak: "break-word",
+            }}
+          >
+            “{quoteText}”
+          </div>
+        ) : null}
+
+        {quoteAuthor ? (
+          <div
+            style={{
+              fontFamily: OSWALD_FONT_STACK,
+              fontSize: compact ? 18 : 21,
+              fontWeight: 700,
+              letterSpacing: 0.6,
+              color: authorColor,
+              textTransform: "uppercase",
+            }}
+          >
+            — {quoteAuthor}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const renderPillTags = (align: "center" | "flex-start" = "center") => {
+    if (!showTextOverlay || !showContactStrip || pillTags.length === 0) {
+      return null;
+    }
+    return (
+      <div
+        data-editor-block="pill_tags"
+        style={{
+          ...computeBlockStyle(overrides, "pill_tags"),
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: align,
+          gap: 10,
+          maxWidth: "100%",
+        }}
+      >
+        {pillTags.map((tag, idx) => (
+          <div
+            key={`${tag}-${idx}`}
+            style={{
+              backgroundColor: isNavyTheme ? RED : NAVY,
+              border: `2px solid ${isNavyTheme ? YELLOW : RED}`,
+              borderRadius: 999,
+              padding: "7px 18px",
+              boxShadow: "0 6px 16px rgba(0, 0, 0, 0.22)",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <span
+              style={{
+                color: "#FFFFFF",
+                fontFamily: OSWALD_FONT_STACK,
+                fontSize: 18,
+                fontWeight: 700,
+                letterSpacing: 0.8,
+                lineHeight: 1.1,
+              }}
+            >
+              {tag}
+            </span>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  const renderFooterLogo = (
+    align: "center" | "flex-start" = "center",
+    compact = true,
+  ) => (
+    <div
+      data-editor-block="footer_logo"
+      style={{
+        ...computeBlockStyle(overrides, "footer_logo"),
+        display: "flex",
+        flexDirection: "column",
+        alignItems: align,
+        justifyContent: "center",
+        width: "100%",
+      }}
+    >
+      <BranchLogoLockup
+        branch={{
+          ...brand_props,
+          name: brand_props.display_name,
+          corporate_title: corporateTitle,
+        }}
+        tone={resolvedLogoTone}
+        corporateTitle={corporateTitle}
+        compact={compact}
+        logoMaxHeight={compact ? 80 : 92}
+        style={{ alignItems: align }}
+      />
+    </div>
+  );
 
   return (
     <AbsoluteFill
       style={{
-        backgroundColor: isNavyTheme ? "#000E52" : palette.background,
-        backgroundImage: isNavyTheme ? ROYAL_BLUE_RADIAL : "none",
-        fontFamily: displayFont,
+        width: 1080,
+        height: 1350,
+        backgroundColor: palette.background,
         overflow: "hidden",
+        fontFamily: baseFont,
       }}
     >
-      {/* Vignette depth layer */}
-      {isNavyTheme ? (
-        <AbsoluteFill
+      {/* Full-canvas background photo (zIndex: 0) */}
+      <div
+        data-editor-block="media_block"
+        style={{
+          position: "absolute",
+          inset: 0,
+          width: "100%",
+          height: "100%",
+          overflow: "hidden",
+          zIndex: 0,
+          ...computeBlockStyle(overrides, "media_block"),
+        }}
+      >
+        {bgSrc ? (
+          <Img
+            src={bgSrc}
+            style={{
+              width: "100%",
+              height: "100%",
+              objectFit: "cover",
+              display: "block",
+              ...cropStyle,
+            }}
+          />
+        ) : (
+          <div
+            style={{
+              width: "100%",
+              height: "100%",
+              background: getFallbackGradient(themeVariant),
+            }}
+          />
+        )}
+      </div>
+
+      {/* Optional themed veil and variant readability scrims (zIndex: 1) */}
+      {overlayMode === "themed" ? (
+        <div
           style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 1,
+            backgroundColor: themedScrimColor,
             pointerEvents: "none",
-            background: VIGNETTE_OVERLAY,
           }}
         />
       ) : null}
 
-      {/* Subtle tactile SVG grain texture */}
-      <AbsoluteFill
-        style={{
-          pointerEvents: "none",
-          opacity: 0.045,
-          mixBlendMode: "overlay",
-        }}
-      >
-        <svg width="1080" height="1350" viewBox="0 0 1080 1350">
-          <filter id={grainFilterId}>
-            <feTurbulence
-              type="fractalNoise"
-              baseFrequency="0.78"
-              numOctaves={3}
-              stitchTiles="stitch"
-            />
-            <feColorMatrix type="saturate" values="0" />
-          </filter>
-          <rect
-            width="1080"
-            height="1350"
-            filter={`url(#${grainFilterId})`}
-            opacity="0.9"
+      {overlayMode === "themed" && designVariant === "top_hero" ? (
+        <>
+          <div
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 540,
+              zIndex: 1,
+              background: `linear-gradient(180deg, rgba(${scrimBaseRgb}, 0.86) 0%, rgba(${scrimBaseRgb}, 0.48) 66%, rgba(${scrimBaseRgb}, 0) 100%)`,
+              pointerEvents: "none",
+            }}
           />
-        </svg>
-      </AbsoluteFill>
+          <div
+            style={{
+              position: "absolute",
+              bottom: 0,
+              left: 0,
+              right: 0,
+              height: 360,
+              zIndex: 1,
+              background: `linear-gradient(0deg, rgba(${scrimBaseRgb}, 0.86) 0%, rgba(${scrimBaseRgb}, 0.44) 65%, rgba(${scrimBaseRgb}, 0) 100%)`,
+              pointerEvents: "none",
+            }}
+          />
+        </>
+      ) : null}
 
-      {/* Collage vertical dashed cut guides + 2 white scissors */}
-      <AbsoluteFill style={{ pointerEvents: "none" }}>
-        <svg width="1080" height="1350" viewBox="0 0 1080 1350">
-          <line
-            x1={58}
-            y1={0}
-            x2={58}
-            y2={1148}
-            stroke={guideStrokeColor}
-            strokeWidth={2.2}
-            strokeDasharray="10 7"
-            strokeLinecap="round"
-            opacity={0.88}
-          />
-          <ScissorsGraphic
-            x={58}
-            y={1208}
-            scale={0.92}
-            direction="up"
-            color={scissorsColor}
-            pivotColor={scissorsPivotColor}
-          />
-
-          <line
-            x1={1022}
-            y1={496}
-            x2={1022}
-            y2={1350}
-            stroke={guideStrokeColor}
-            strokeWidth={2.2}
-            strokeDasharray="10 7"
-            strokeLinecap="round"
-            opacity={0.88}
-          />
-          <ScissorsGraphic
-            x={1022}
-            y={444}
-            scale={0.8}
-            direction="down"
-            color={scissorsColor}
-            pivotColor={scissorsPivotColor}
-          />
-        </svg>
-      </AbsoluteFill>
-
-      {/* SafeZone foreground composition */}
-      <SafeZone
-        format="post"
-        style={{
-          alignItems: "center",
-          justifyContent: "space-between",
-          paddingTop: 68,
-          paddingBottom: 66,
-          paddingLeft: 72,
-          paddingRight: 72,
-          gap: 14,
-          fontFamily: displayFont,
-        }}
-      >
-        {/* Top Highlight Banner + Monospace Editorial Body */}
+      {overlayMode === "themed" && designVariant === "split_left" ? (
         <div
           style={{
-            width: "100%",
+            position: "absolute",
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: "64%",
+            zIndex: 1,
+            background: `linear-gradient(90deg, rgba(${scrimBaseRgb}, 0.90) 0%, rgba(${scrimBaseRgb}, 0.72) 76%, rgba(${scrimBaseRgb}, 0) 100%)`,
+            pointerEvents: "none",
+          }}
+        />
+      ) : null}
+
+      {overlayMode === "themed" && designVariant === "center_stage" ? (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 1,
+            background: `radial-gradient(circle at 50% 48%, rgba(${scrimBaseRgb}, 0.76) 0%, rgba(${scrimBaseRgb}, 0.44) 58%, rgba(${scrimBaseRgb}, 0.66) 100%)`,
+            pointerEvents: "none",
+          }}
+        />
+      ) : null}
+
+      {/* DESIGN VARIANT 1: TOP HERO (zIndex: 10, 60px SafeZone) */}
+      {designVariant === "top_hero" ? (
+        <div
+          style={{
+            position: "absolute",
+            inset: 60,
+            zIndex: 10,
             display: "flex",
             flexDirection: "column",
-            alignItems: "center",
-            flexShrink: 0,
+            justifyContent: "space-between",
           }}
         >
-          {dateBadge ? (
-            <div
-              style={{
-                marginBottom: 10,
-                padding: "4px 14px",
-                backgroundColor: ACCENT_RED,
-                border: `1.8px solid ${ACCENT_YELLOW}`,
-                color: "#FFFFFF",
-                fontSize: 16,
-                fontWeight: 800,
-                letterSpacing: 1.1,
-                textTransform: "uppercase",
-              }}
-            >
-              {dateBadge}
-            </div>
-          ) : null}
-
           <div
-            data-editor-block="headline"
             style={{
-              backgroundColor: headlineBannerBg,
-              width: 886,
-              maxWidth: "100%",
-              padding: "18px 36px",
-              boxShadow: isNavyTheme
-                ? `8px 8px 0px ${ACCENT_RED}, 0 14px 28px rgba(0, 5, 32, 0.34)`
-                : `8px 8px 0px ${ACCENT_RED}, 0 14px 28px rgba(7, 26, 82, 0.18)`,
               display: "flex",
+              flexDirection: "column",
               alignItems: "center",
-              justifyContent: "center",
-              boxSizing: "border-box",
-              ...computeBlockStyle(props.layout_overrides, "headline"),
+              textAlign: "center",
+              gap: 16,
+              width: "100%",
+              maxHeight: "54%",
             }}
           >
-            <div
-              style={{
-                color: headlineColor,
-                fontSize: headlineFontSize,
-                fontWeight: 900,
-                lineHeight: 1.08,
-                letterSpacing: -0.5,
-                textAlign: "center",
-                overflowWrap: "anywhere",
-                wordBreak: "break-word",
-              }}
-            >
-              {headlineText}
-            </div>
+            {renderDateBadge()}
+            {renderHeadline("center", false, 920)}
+            {renderEditorialBody("center", true, 860)}
           </div>
 
-          {topBodyText ? (
-            <div
-              data-editor-block="subheadline"
-              style={{
-                marginTop: 24,
-                maxWidth: isLongBody ? 760 : 680,
-                fontFamily: LOCAL_MONO_FONT_STACK,
-                fontWeight: 700,
-                fontStyle: "italic",
-                fontSize: isLongBody ? 23 : 26,
-                lineHeight: 1.38,
-                color: isNavyTheme ? "#FFFFFF" : palette.bodyColor,
-                textAlign: "center",
-                textShadow: isNavyTheme ? "0 2px 10px rgba(0, 6, 36, 0.42)" : "none",
-                overflowWrap: "anywhere",
-                wordBreak: "break-word",
-                ...computeBlockStyle(props.layout_overrides, "subheadline"),
-              }}
-            >
-              {topBodyText}
-            </div>
-          ) : null}
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 14,
+              width: "100%",
+            }}
+          >
+            {renderPillTags("center")}
+            {renderFooterLogo("center", true)}
+          </div>
         </div>
+      ) : null}
 
-        {/* Center Editorial Photo Collage Card or Dark Glass Quote Fallback */}
+      {/* DESIGN VARIANT 2: SPLIT LEFT (Left 55% content, right 45% open photo) */}
+      {designVariant === "split_left" ? (
         <div
           style={{
-            flex: 1,
-            width: "100%",
-            minHeight: 0,
-            position: "relative",
+            position: "absolute",
+            inset: 60,
+            zIndex: 10,
             display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: "10px 0",
+            flexDirection: "column",
+            justifyContent: "space-between",
           }}
         >
           <div
-            data-editor-block="media_block"
             style={{
-              maxWidth: "100%",
-              maxHeight: "100%",
+              width: "55%",
+              flex: 1,
               display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-              ...computeBlockStyle(props.layout_overrides, "media_block"),
+              flexDirection: "column",
+              alignItems: "flex-start",
+              justifyContent: "space-between",
+              gap: 18,
             }}
           >
-            {bgAssetSrc ? (
             <div
               style={{
-                position: "relative",
-                width: 820,
-                height: 514,
-                maxWidth: "100%",
-                maxHeight: "100%",
-                transform: "rotate(-1.2deg)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              {/* Clean geometric dashed white collage frame (12px offset) */}
-              <svg
-                viewBox="0 0 844 538"
-                preserveAspectRatio="none"
-                style={{
-                  position: "absolute",
-                  inset: -12,
-                  width: "calc(100% + 24px)",
-                  height: "calc(100% + 24px)",
-                  pointerEvents: "none",
-                  overflow: "visible",
-                  zIndex: 1,
-                }}
-              >
-                <rect
-                  x={1.5}
-                  y={1.5}
-                  width={841}
-                  height={535}
-                  rx={20}
-                  ry={20}
-                  fill="none"
-                  stroke={isNavyTheme ? "rgba(255, 255, 255, 0.86)" : "rgba(7, 26, 82, 0.65)"}
-                  strokeWidth={2.4}
-                  strokeDasharray="14 9"
-                  strokeLinecap="round"
-                />
-              </svg>
-
-              {/* Thin red offset corner accent (bottom-right) */}
-              <div
-                style={{
-                  position: "absolute",
-                  right: -6,
-                  bottom: -6,
-                  width: 184,
-                  height: 124,
-                  borderRadius: 11,
-                  backgroundColor: ACCENT_RED,
-                  boxShadow: "0 10px 22px rgba(0, 4, 24, 0.36)",
-                  pointerEvents: "none",
-                  zIndex: 1,
-                }}
-              />
-
-              {/* Thick 12px white photo frame + prominent bottom-right depth shadow */}
-              <div
-                style={{
-                  position: "relative",
-                  width: "100%",
-                  height: "100%",
-                  backgroundColor: "#FFFFFF",
-                  borderRadius: 10,
-                  padding: 12,
-                  boxSizing: "border-box",
-                  boxShadow:
-                    "14px 20px 38px rgba(0, 3, 22, 0.62), 0 6px 16px rgba(0, 6, 36, 0.34)",
-                  zIndex: 2,
-                }}
-              >
-                <div
-                  style={{
-                    position: "relative",
-                    width: "100%",
-                    height: "100%",
-                    borderRadius: 3,
-                    overflow: "hidden",
-                    backgroundColor: "#0A1854",
-                  }}
-                >
-                  <Img
-                    src={bgAssetSrc}
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      objectFit: "cover",
-                      objectPosition: "center",
-                      display: "block",
-                      filter: "contrast(1.04) saturate(1.06)",
-                      ...photoCropStyle,
-                    }}
-                  />
-                  {/* Subtle inner hairline & edge depth so bright photos stay crisp against the white border */}
-                  <div
-                    style={{
-                      position: "absolute",
-                      inset: 0,
-                      borderRadius: 3,
-                      boxShadow:
-                        "inset 0 0 0 1px rgba(0, 18, 88, 0.12), inset 0 -24px 44px rgba(0, 8, 42, 0.12)",
-                      pointerEvents: "none",
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* Translucent yellow editorial tape accent at top-center */}
-              <div
-                style={{
-                  position: "absolute",
-                  top: -6,
-                  left: "50%",
-                  transform: "translateX(-50%) rotate(1.4deg)",
-                  width: 132,
-                  height: 20,
-                  borderRadius: 2,
-                  background:
-                    "linear-gradient(90deg, rgba(255, 222, 0, 0.80) 0%, rgba(255, 232, 72, 0.90) 50%, rgba(255, 222, 0, 0.80) 100%)",
-                  border: "1px solid rgba(255, 255, 255, 0.38)",
-                  boxShadow: "0 2px 6px rgba(0, 8, 40, 0.22)",
-                  pointerEvents: "none",
-                  zIndex: 3,
-                }}
-              />
-            </div>
-          ) : (
-            <div
-              style={{
-                position: "relative",
-                width: 800,
-                maxWidth: "100%",
-                transform: "rotate(-0.8deg)",
-                padding: "42px 50px",
-                borderRadius: 12,
-                background: isNavyTheme
-                  ? "linear-gradient(145deg, rgba(0, 22, 108, 0.74) 0%, rgba(0, 10, 54, 0.86) 100%)"
-                  : "#FFFFFF",
-                backdropFilter: isNavyTheme ? "blur(14px)" : "none",
-                border: isNavyTheme
-                  ? "1.8px solid rgba(255, 255, 255, 0.26)"
-                  : "2px solid #071A52",
-                boxShadow: isNavyTheme
-                  ? `10px 10px 0px ${ACCENT_RED}, 0 22px 44px rgba(0, 4, 24, 0.56)`
-                  : `10px 10px 0px ${ACCENT_RED}, 0 18px 36px rgba(7, 26, 82, 0.16)`,
-                boxSizing: "border-box",
                 display: "flex",
                 flexDirection: "column",
-                alignItems: "center",
+                alignItems: "flex-start",
                 gap: 18,
+                width: "100%",
+                paddingTop: 12,
               }}
             >
-              <div
-                style={{
-                  position: "absolute",
-                  inset: -12,
-                  borderRadius: 20,
-                  border: isNavyTheme
-                    ? "2.2px dashed rgba(255, 255, 255, 0.78)"
-                    : "2.2px dashed rgba(7, 26, 82, 0.55)",
-                  pointerEvents: "none",
-                }}
-              />
-              <div
-                style={{
-                  width: 64,
-                  height: 5,
-                  borderRadius: 3,
-                  backgroundColor: isNavyTheme ? ACCENT_YELLOW : ACCENT_RED,
-                }}
-              />
-              <div
-                style={{
-                  fontFamily: LOCAL_MONO_FONT_STACK,
-                  fontWeight: 700,
-                  fontStyle: "italic",
-                  fontSize: fallbackQuoteText.length > 120 ? 27 : 31,
-                  lineHeight: 1.42,
-                  color: isNavyTheme ? "#FFFFFF" : "#071A52",
-                  textAlign: "center",
-                  overflowWrap: "anywhere",
-                  wordBreak: "break-word",
-                }}
-              >
-                {fallbackQuoteText}
-              </div>
-
-              {quoteAuthor ? (
-                <div
-                  style={{
-                    color: isNavyTheme ? ACCENT_YELLOW : ACCENT_RED,
-                    fontSize: 22,
-                    fontWeight: 800,
-                    letterSpacing: 0.4,
-                    textAlign: "center",
-                  }}
-                >
-                  — {quoteAuthor}
-                </div>
-              ) : null}
+              {renderDateBadge()}
+              {renderHeadline("left", true, 520)}
+              {renderEditorialBody("left", true, 520)}
+              {renderPillTags("flex-start")}
             </div>
-          )}
+
+            {renderFooterLogo("flex-start", true)}
           </div>
         </div>
+      ) : null}
 
-        {/* Bottom Tag Badges + Corporate Branch Signature */}
+      {/* DESIGN VARIANT 3: CENTER STAGE */}
+      {designVariant === "center_stage" ? (
         <div
           style={{
-            width: "100%",
+            position: "absolute",
+            inset: 60,
+            zIndex: 10,
             display: "flex",
             flexDirection: "column",
+            justifyContent: "space-between",
             alignItems: "center",
-            gap: 20,
-            flexShrink: 0,
           }}
         >
-          {pillTags.length > 0 ? (
-            <div
-              data-editor-block="pill_tags"
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: pillTags.length > 3 ? 18 : 28,
-                ...computeBlockStyle(props.layout_overrides, "pill_tags"),
-              }}
-            >
-              {pillTags.map((tag, idx) => (
-                <div
-                  key={`${tag}-${idx}`}
-                  style={{
-                    backgroundColor: isNavyTheme ? ACCENT_RED : "#071A52",
-                    border: isNavyTheme
-                      ? `2.4px solid ${ACCENT_YELLOW}`
-                      : `2.4px solid ${ACCENT_RED}`,
-                    padding: pillTags.length > 3 ? "8px 18px" : "9px 24px",
-                    minWidth: pillTags.length > 3 ? 136 : 168,
-                    boxShadow: isNavyTheme
-                      ? "0 6px 16px rgba(0, 4, 26, 0.4)"
-                      : "0 6px 16px rgba(7, 26, 82, 0.2)",
-                    boxSizing: "border-box",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <span
-                    style={{
-                      color: isNavyTheme ? "#FFFFFF" : "#071A52",
-                      fontSize: pillTags.length > 3 ? 21 : 25,
-                      fontWeight: 900,
-                      letterSpacing: 0.8,
-                      lineHeight: 1.1,
-                      textAlign: "center",
-                    }}
-                  >
-                    {tag}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
           <div
-            data-editor-block="footer_logo"
             style={{
               width: "100%",
-              ...computeBlockStyle(props.layout_overrides, "footer_logo"),
+              display: "flex",
+              justifyContent: "center",
+              minHeight: 40,
             }}
           >
-            <BranchLogoLockup
-              branch={{
-                ...brand_props,
-                name: brand_props.display_name,
-                corporate_title: corporateTitle,
-              }}
-              tone={isNavyTheme ? "dark" : palette.logoTone}
-              corporateTitle={corporateTitle}
-              logoMaxHeight={106}
-            />
+            {renderDateBadge()}
           </div>
+
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              textAlign: "center",
+              gap: 22,
+              width: "100%",
+              maxWidth: 820,
+            }}
+          >
+            {renderHeadline("center", false, 820)}
+            {renderEditorialBody("center", false, 780)}
+            {renderPillTags("center")}
+          </div>
+
+          {renderFooterLogo("center", true)}
         </div>
-      </SafeZone>
+      ) : null}
+
+      {/* DESIGN VARIANT 4: BOTTOM BAND */}
+      {designVariant === "bottom_band" ? (
+        <>
+          <div
+            style={{
+              position: "absolute",
+              top: 60,
+              left: 60,
+              right: 60,
+              zIndex: 10,
+              display: "flex",
+              justifyContent: "flex-end",
+            }}
+          >
+            {renderDateBadge()}
+          </div>
+
+          <div
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 0,
+              minHeight: "40%",
+              maxHeight: "48%",
+              zIndex: 10,
+              backgroundColor: hexToRgba(palette.background, 0.94),
+              borderTop: `6px solid ${isYellowTheme ? RED : YELLOW}`,
+              padding: "26px 60px 60px 60px",
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 14,
+              boxSizing: "border-box",
+              boxShadow: "0 -12px 32px rgba(0, 0, 0, 0.25)",
+            }}
+          >
+            {renderHeadline("center", true, 920)}
+            {renderEditorialBody("center", true, 880)}
+            {renderPillTags("center")}
+            {renderFooterLogo("center", true)}
+          </div>
+        </>
+      ) : null}
     </AbsoluteFill>
   );
 };

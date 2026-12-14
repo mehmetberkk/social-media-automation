@@ -77,6 +77,59 @@ _GENERIC_ENGLISH_EDUCATION_WORDS: frozenset[str] = frozenset(
     }
 )
 
+_FORBIDDEN_TURKISH_PHRASES: tuple[str, ...] = (
+    "hava suyunu hedef alan",
+    "yaklaşıyın",
+    "eski sınav",
+    "kendi kendini hedef alan",
+    "birebir yaklaşıyın",
+    "kaydedin hemen",
+)
+_FOREIGN_SCRIPT_RE = re.compile(r"[\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]")
+_LEAK_PHONE_RE = re.compile(r"(?:\+90\s*\d{3}|0\s*\d{3}[\s\-]?\d{3}|\b\d{3}[\s\-]\d{2,3}[\s\-]\d{2,4}\b|\d{7,})")
+_LEAK_URL_RE = re.compile(
+    r"(?:https?://|www\.|\b[a-z0-9\-]+\.(?:com|net|org|edu|gov|tr|io)\b)",
+    re.IGNORECASE,
+)
+_LEAK_HANDLE_RE = re.compile(r"(?<!\S)@[A-Za-z0-9_.]{2,}")
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?]+")
+
+_CONCEPT_WRITING_GUIDES: dict[str, str] = {
+    "brand_overlay_post": (
+        "`brand_overlay_post` şablonu için Türkçe reklam yazarlığı kuralları: "
+        "1) `headline` 3–6 vurucu kelimeden (22–48 karakter arası) oluşmalıdır; "
+        "'Online Sınav' gibi 2 kelimelik kuru etiketler yasaktır "
+        "(örn. 'PUSULAN ELİNDE, HEDEFİN NET!' veya 'DOĞRU SİSTEM SENİ HEDEFE TAŞIR'). "
+        "2) `subheadline` 1 tam, doğal ve akıcı Türkçe cümle (45–95 karakter arası) olmalıdır "
+        "(örn. 'Planlı çalışma, tam odaklanma ve birebir rehberlikle sınav yolculuğunda fark yarat.'). "
+        "3) `caption_hook` şubeye özel kısa davet açılışı olmalıdır."
+    ),
+    "editorial_card_post": (
+        "`editorial_card_post` şablonu için kurallar: "
+        "1) `headline` 2–5 kelimelik ilham verici/editoryal başlık olmalı ve `max_chars` (45) sınırını aşmamalıdır. "
+        "2) `body_or_quote` öğrenciye değer katan, akıcı 1–2 tam Türkçe cümle olmalıdır. "
+        "3) `pill_tags` varsa nokta ayraçlı kısa 2–3 kavram içermelidir (örn. 'NOT AL • PEKİŞTİR • ÇÖZÜMLE')."
+    ),
+    "scholarship_exam_post": (
+        "`scholarship_exam_post` şablonu için kurallar: "
+        "1) `headline` kısa ve net sınav/bursluluk başlığı olmalıdır (maks. 42 karakter). "
+        "2) `exam_date`, `exam_days`, `target_grades`, `badge_text`, `cta_text` alanları `shared_params` ile tutarlı ve kısa olmalıdır. "
+        "3) Görsel metinlere telefon veya adres yazma; şube iletişim bloğu şablonda otomatik eklenir."
+    ),
+    "exam_schedule_post": (
+        "`exam_schedule_post` şablonu için kurallar: "
+        "1) `headline` net sınav takvimi başlığı olmalıdır (maks. 45 karakter). "
+        "2) `footer_tagline` varsa resmi marka adı içermeyen kısa destekleyici not olmalıdır. "
+        "3) `caption_body` takvimin önemini ve başvuru yönlendirmesini iki tam cümlede özetlemelidir."
+    ),
+    "branded_reel_video": (
+        "`branded_reel_video` Reels şablonu için kurallar: "
+        "1) `intro_banner_text` ilk saniyede dikkat çeken kısa ve enerjik Türkçe kanca olmalıdır (maks. 60 karakter). "
+        "2) `mid_quote_text` orta sahnede okunaklı, anlamlı tam bir motivasyon/rehberlik cümlesi olmalıdır. "
+        "3) `mid_quote_author` varsa kurumun resmi adını yazmadan yalnızca '<İlçe> Eğitim Kadrosu' gibi genel bir imza kullan."
+    ),
+}
+
 
 class VariationError(Exception):
     """Metin varyasyonu üretiminde oluşan temel hata."""
@@ -353,12 +406,69 @@ def sanitize_stock_query_en(
     return cleaned
 
 
+def _has_two_meaningful_sentences(text: str) -> bool:
+    sentences = [
+        seg.strip()
+        for seg in _SENTENCE_SPLIT_RE.split(text.strip())
+        if len(seg.strip().split()) >= 2 or len(seg.strip()) >= 10
+    ]
+    return len(sentences) >= 2
+
+
+def _check_turkish_text_quality(
+    field_label: str,
+    value: str,
+    *,
+    branch: BranchAccount | None,
+    strict_turkish_quality: bool,
+) -> None:
+    if not value:
+        return
+    if _FOREIGN_SCRIPT_RE.search(value):
+        raise VariationSchemaError(
+            f"'{field_label}' alanında Türkçe dışı alfabe/karakter sızıntısı tespit edildi."
+        )
+    lowered_tr = value.replace("İ", "i").replace("I", "ı").lower()
+    for bad_phrase in _FORBIDDEN_TURKISH_PHRASES:
+        if bad_phrase in lowered_tr:
+            raise VariationSchemaError(
+                f"'{field_label}' alanında anlamsız veya bozuk Türkçe ifade ('{bad_phrase}') tespit edildi."
+            )
+    if _LEAK_PHONE_RE.search(value):
+        raise VariationSchemaError(
+            f"'{field_label}' alanında ham telefon numarası/rakam dizisi yer alamaz; "
+            "iletişim bilgileri şube kaydından otomatik eklenir."
+        )
+    if _LEAK_URL_RE.search(value):
+        raise VariationSchemaError(
+            f"'{field_label}' alanında web adresi/URL yer alamaz; "
+            "başvuru bağlantısı şube kaydından otomatik eklenir."
+        )
+    if _LEAK_HANDLE_RE.search(value):
+        raise VariationSchemaError(
+            f"'{field_label}' alanında '@kullanici' etiketi yer alamaz."
+        )
+    if branch is not None:
+        tone_norm = normalize_for_dedup(branch.tone_notes)
+        if tone_norm and normalize_for_dedup(value) == tone_norm:
+            raise VariationSchemaError(
+                f"'{field_label}' alanı şube ton notlarını ('{branch.tone_notes}') "
+                "birebir çıktı olarak kopyalayamaz."
+            )
+    if strict_turkish_quality and (value.endswith("...") or value.endswith("…")):
+        raise VariationSchemaError(
+            f"'{field_label}' alanı yarım kesilmiş ('...') ifade ile bitemez; "
+            "karakter sınırına sığan tam bir Türkçe ifade yazın."
+        )
+
+
 def validate_variation_output(
     output: VariationOutput,
     manifest: ConceptManifest,
     *,
     shared_params: Mapping[str, Any] | None = None,
     branch: BranchAccount | None = None,
+    strict_turkish_quality: bool = False,
 ) -> VariationOutput:
     """Sağlayıcı çıktısını manifest kurallarına göre doğrular; marka alanlarını yok sayar."""
     allowed_names = {field.name for field in manifest.text_fields} - FORBIDDEN_TEXT_FIELD_NAMES
@@ -372,7 +482,7 @@ def validate_variation_output(
             raise VariationSchemaError(
                 f"'{spec.name}' alanı metin olmalıdır (alınan: {type(raw_value).__name__})."
             )
-        value = raw_value.strip()
+        value = re.sub(r"\s+", " ", raw_value).strip()
         if spec.required and not value:
             raise VariationSchemaError(
                 f"Zorunlu metin alanı '{spec.name}' boş olamaz."
@@ -393,9 +503,24 @@ def validate_variation_output(
                     f"'{spec.name}' alanı kendi manifest etiketi veya alan adıyla ('{value}') "
                     "birebir aynı olamaz; şubeye ve kampanyaya uygun özgün Türkçe metin üretin."
                 )
+            _check_turkish_text_quality(
+                spec.name,
+                value,
+                branch=branch,
+                strict_turkish_quality=strict_turkish_quality,
+            )
         cleaned_fields[spec.name] = value
 
-    caption_body = output.caption_body.strip()
+    if strict_turkish_quality:
+        headline_norm = normalize_for_dedup(cleaned_fields.get("headline", ""))
+        for other_key in ("subheadline", "caption_hook"):
+            other_val = cleaned_fields.get(other_key, "")
+            if headline_norm and other_val and normalize_for_dedup(other_val) == headline_norm:
+                raise VariationSchemaError(
+                    f"'{other_key}' alanı 'headline' ile birebir aynı olamaz; farklı tamamlayıcı metin yazın."
+                )
+
+    caption_body = re.sub(r"\s+", " ", output.caption_body).strip()
     if manifest.caption_rules.required and not caption_body:
         raise VariationSchemaError("caption_body alanı zorunludur ve boş olamaz.")
 
@@ -426,6 +551,24 @@ def validate_variation_output(
                     "olamaz; bilgilendirme ve harekete geçirici çağrı içeren en az 2 anlamlı "
                     "Türkçe cümle üretin."
                 )
+        _check_turkish_text_quality(
+            "caption_body",
+            caption_body,
+            branch=branch,
+            strict_turkish_quality=strict_turkish_quality,
+        )
+        if strict_turkish_quality:
+            if not _has_two_meaningful_sentences(caption_body):
+                raise VariationSchemaError(
+                    "'caption_body' en az 2 anlamlı Türkçe cümle (bilgilendirme + harekete geçirici çağrı) içermelidir."
+                )
+            primary_name = get_primary_text_field_name(manifest)
+            for dup_key in (primary_name, "caption_hook"):
+                dup_val = cleaned_fields.get(dup_key, "")
+                if dup_val and norm_caption == normalize_for_dedup(dup_val):
+                    raise VariationSchemaError(
+                        f"'caption_body' alanı '{dup_key}' ile birebir aynı olamaz."
+                    )
 
     cleaned_hashtags = merge_hashtags(
         (),
@@ -846,6 +989,138 @@ class HttpLLMVariationProvider(VariationProvider):
             ) from exc
 
 
+def _build_structured_variation_prompts(
+    *,
+    branch: BranchAccount,
+    manifest: ConceptManifest,
+    shared_params: Mapping[str, Any],
+    avoid_texts: Sequence[str],
+    attempt: int,
+    retry_reason: str | None,
+) -> tuple[str, str]:
+    one_shot_example = json.dumps(
+        {
+            "text_fields": {
+                "headline": "Bakırköy'de Ara Tatil Etütleri",
+                "subheadline": "Eksik konular için planlı çalışma fırsatı",
+                "body_or_quote": (
+                    "Düzenli deneme analizi ve birebir soru çözüm dersleriyle "
+                    "sınav hedeflerinize emin adımlarla hazırlanın."
+                ),
+                "quote_author": "Bakırköy Rehberlik Birimi",
+                "pill_tags": "Etüt • Deneme • Rehberlik",
+            },
+            "caption_body": (
+                "Bakırköy şubemizde ara tatil hızlandırma ve soru çözüm grupları "
+                "için erken kayıt dönemi başladı. Sınırlı kontenjan fırsatlarından "
+                "yararlanmak için şubemizden bilgi alın ve hemen kayıt olun."
+            ),
+            "hashtags": ["#erkenkayit", "#dershane", "#yks2026"],
+            "stock_query_en": "students studying classroom desk",
+        },
+        ensure_ascii=False,
+    )
+    system_parts = [
+        "Sen Türkiye'deki bir eğitim kurumu (dershane / kurs merkezi) için "
+        "Instagram içerikleri hazırlayan deneyimli bir Türkçe sosyal medya metin yazarısın. "
+        "İçerik her zaman Türkiye'deki bir eğitim kurumu / kurs / sınav hazırlık şubesi "
+        "(YKS, LGS, bursluluk, rehberlik, kayıt) içindir.",
+        "Yalnızca manifestte tanımlanan dinamik metin alanlarını (`text_fields`), "
+        "`caption_body`, `hashtags` ve opsiyonel `stock_query_en` (marka/şube bilgisi içermeyen "
+        "2-5 kelimelik İngilizce stok arama terimi, en fazla 80 karakter; her zaman "
+        "eğitim/öğrenci/çalışma/okul/sınav temalı temiz İngilizce kelimeler üretmelidir, "
+        "moda/kıyafet vb. alakasız konular yasaktır) alanlarını üret.",
+        "ASLA marka adı, logo yolu, renk kodu, telefon numarası, adres, font adı, "
+        "başvuru URL'i veya sabit marka sloganı üretme/uydurma; bu sabit marka "
+        "varlıkları Python tarafında SQLite veritabanından otomatik enjekte edilir.",
+        "KURALLAR:",
+        "1) Alan etiketlerini ve yer tutucuları ('Ana Başlık', 'Alt Başlık', 'Kanca', "
+        "'Alıntı veya Gövde Metni', 'Caption', 'Etiketler' veya 'headline' gibi alan adlarını) "
+        "AYNEN ÇIKTI OLARAK YAZMA. Her alana kampanya konusuna ve şube ilçesine uygun özgün "
+        "bir Türkçe metin yaz.",
+        "2) `branch_context.tone_notes` içindeki iletişim tonu sıfatlarını ('Akademik, Dinamik', "
+        "'Samimi', 'Disiplinli' gibi) kelimesi kelimesine başlığa veya gövde metnine kopyalama; "
+        "bunları yalnızca yazım üslubunu belirleyen bir rehber olarak kullan.",
+        "3) Yalnızca ham kampanya adını/konusunu tek başına başlık ya da caption olarak AYNEN "
+        "TEKRAR ETME. Başlık (`headline`) kısa, vurucu ve tam anlamlı 3-5 kelimelik olsun; "
+        "`max_chars` sınırına sığdırmak için son kelimeyi yarıda kesme.",
+        "4) Türkiye'deki dershane ve kurs merkezi Instagram paylaşımlarına uygun, doğal, "
+        "dil bilgisi hatasız ve akıcı Türkçe kullan. 'kaydedin', 'yaklaşıyın', "
+        "'hava suyunu hedef alan' veya 'eski sınav' gibi uydurma/anlamsız/çeviri kokan "
+        "ifadeler ASLA kullanma; yabancı alfabe karakteri ekleme; temiz 'siz' kipiyle "
+        "'kayıt olun', 'bilgi alın', 'kontenjan', 'erken kayıt', 'birebir rehberlik', "
+        "'deneme analizi' gibi doğal ifadeler tercih et.",
+        "5) `caption_body` en az 2 anlamlı ve eksiksiz Türkçe cümle içermelidir "
+        "(1. cümle: şube ilçe bağlamına uygun bilgilendirme; 2. cümle: harekete geçirici çağrı) "
+        "ve kampanya başlığının veya kanca cümlenin birebir kopyası olmamalıdır. "
+        "`caption_rules.include_contact_block` veya `include_address` doğruysa telefon/adres "
+        "zaten otomatik eklenir; metin içinde ham telefon, URL veya `@handle` yazma.",
+        "6) `hashtags` alanına yalnızca kısa, okunaklı ve anlamlı Türkçe eğitim etiketleri yaz "
+        "(örn. '#erkenkayit', '#dershane', '#yks2026'); harf hatası veya bitişik anlamsız kelimeler üretme.",
+        "7) Her alan için manifestteki `max_chars` maksimum karakter sınırına (boşluklar "
+        "ve noktalama işaretleri dahil) kesinlikle uy ve sonuna '...' koyarak kelime kesme.",
+        f"ÖRNEK ÇIKTI STİLİ (buradaki ilçe ve kampanya adını kopyalama; yalnızca mevcut "
+        f"şemada istenen `text_fields` anahtarlarını doldur): {one_shot_example}",
+        "Yalnızca verilen JSON şemasına birebir uyan geçerli JSON döndür; açıklama "
+        "veya markdown kod çiti ekleme.",
+    ]
+    concept_guide = _CONCEPT_WRITING_GUIDES.get(manifest.code)
+    if concept_guide:
+        system_parts.append(concept_guide)
+    if retry_reason or avoid_texts:
+        system_parts.append(
+            "YENİDEN DENEME KURALI: Verilen `retry_reason` sorununu mutlaka düzelt; "
+            "alan etiketlerini ('Ana Başlık' vb.), ton sıfatlarını veya ham kampanya adını "
+            "aynen yazma, karakter sınırını aşma ve `forbidden_texts` listesindeki önceki "
+            "metinlerden belirgin biçimde farklı bir ifade kullan."
+        )
+    system_prompt = " ".join(system_parts)
+
+    fields_desc = [
+        {
+            "name": f.name,
+            "label": f.label,
+            "required": f.required,
+            "max_chars": f.max_chars,
+            **({"placeholder": f.placeholder} if f.placeholder else {}),
+        }
+        for f in manifest.text_fields
+        if f.name not in FORBIDDEN_TEXT_FIELD_NAMES
+    ]
+    primary_phone = (branch.phone_primary or branch.phone or "").strip()
+    user_payload: dict[str, Any] = {
+        "concept_code": manifest.code,
+        "concept_name": manifest.name,
+        "branch_context": {
+            "city": branch.city,
+            "district": branch.district,
+            "handle": branch.handle,
+            "has_phone": bool(primary_phone),
+            "has_address": bool(branch.address.strip()),
+            "tone_notes": branch.tone_notes,
+        },
+        "shared_params": dict(shared_params),
+        "text_fields": fields_desc,
+        "caption_rules": {
+            "required": manifest.caption_rules.required,
+            "include_contact_block": manifest.caption_rules.include_contact_block,
+            "include_address": manifest.caption_rules.include_address,
+            "include_brand_tagline": manifest.caption_rules.include_brand_tagline,
+            "max_hashtags": manifest.caption_rules.max_hashtags,
+        },
+        "attempt": attempt,
+    }
+    if avoid_texts:
+        user_payload["forbidden_texts"] = list(avoid_texts)
+        user_payload["instruction"] = (
+            "forbidden_texts listesindeki metinlerle aynı veya çok benzer ifadeler kullanma."
+        )
+    if retry_reason:
+        user_payload["retry_reason"] = retry_reason
+
+    return system_prompt, json.dumps(user_payload, ensure_ascii=False)
+
+
 class OllamaVariationProvider(VariationProvider):
     """Yerel Ollama `/api/chat` uç noktasını yapısal JSON şeması ile çağıran sağlayıcı."""
 
@@ -882,123 +1157,14 @@ class OllamaVariationProvider(VariationProvider):
         attempt: int,
         retry_reason: str | None,
     ) -> tuple[str, str]:
-        one_shot_example = json.dumps(
-            {
-                "text_fields": {
-                    "headline": "Bakırköy'de Ara Tatil Etütleri",
-                    "subheadline": "Eksik konular için planlı çalışma fırsatı",
-                    "body_or_quote": (
-                        "Düzenli deneme analizi ve birebir soru çözüm dersleriyle "
-                        "sınav hedeflerinize emin adımlarla hazırlanın."
-                    ),
-                    "quote_author": "Bakırköy Rehberlik Birimi",
-                    "pill_tags": "Etüt • Deneme • Rehberlik",
-                },
-                "caption_body": (
-                    "Bakırköy şubemizde ara tatil hızlandırma ve soru çözüm grupları "
-                    "için erken kayıt dönemi başladı. Sınırlı kontenjan fırsatlarından "
-                    "yararlanmak için şubemizden bilgi alın ve hemen kayıt olun."
-                ),
-                "hashtags": ["#erkenkayit", "#dershane", "#yks2026"],
-                "stock_query_en": "students studying classroom desk",
-            },
-            ensure_ascii=False,
+        return _build_structured_variation_prompts(
+            branch=branch,
+            manifest=manifest,
+            shared_params=shared_params,
+            avoid_texts=avoid_texts,
+            attempt=attempt,
+            retry_reason=retry_reason,
         )
-        system_parts = [
-            "Sen Türkiye'deki bir eğitim kurumu (dershane / kurs merkezi) için "
-            "Instagram içerikleri hazırlayan deneyimli bir Türkçe sosyal medya metin yazarısın. "
-            "İçerik her zaman Türkiye'deki bir eğitim kurumu / kurs / sınav hazırlık şubesi "
-            "(YKS, LGS, bursluluk, rehberlik, kayıt) içindir.",
-            "Yalnızca manifestte tanımlanan dinamik metin alanlarını (`text_fields`), "
-            "`caption_body`, `hashtags` ve opsiyonel `stock_query_en` (marka/şube bilgisi içermeyen "
-            "2-5 kelimelik İngilizce stok arama terimi, en fazla 80 karakter; her zaman "
-            "eğitim/öğrenci/çalışma/okul/sınav temalı temiz İngilizce kelimeler üretmelidir, "
-            "moda/kıyafet vb. alakasız konular yasaktır) alanlarını üret.",
-            "ASLA marka adı, logo yolu, renk kodu, telefon numarası, adres, font adı, "
-            "başvuru URL'i veya sabit marka sloganı üretme/uydurma; bu sabit marka "
-            "varlıkları Python tarafında SQLite veritabanından otomatik enjekte edilir.",
-            "KURALLAR:",
-            "1) Alan etiketlerini ve yer tutucuları ('Ana Başlık', 'Alt Başlık', 'Kanca', "
-            "'Alıntı veya Gövde Metni', 'Caption', 'Etiketler' veya 'headline' gibi alan adlarını) "
-            "AYNEN ÇIKTI OLARAK YAZMA. Her alana kampanya konusuna ve şube ilçesine uygun özgün "
-            "bir Türkçe metin yaz.",
-            "2) `branch_context.tone_notes` içindeki iletişim tonu sıfatlarını ('Akademik, Dinamik', "
-            "'Samimi', 'Disiplinli' gibi) kelimesi kelimesine başlığa veya gövde metnine kopyalama; "
-            "bunları yalnızca yazım üslubunu belirleyen bir rehber olarak kullan.",
-            "3) Yalnızca ham kampanya adını/konusunu tek başına başlık ya da caption olarak AYNEN "
-            "TEKRAR ETME. Başlık (`headline`) kısa, vurucu ve tam anlamlı 3-5 kelimelik olsun; "
-            "`max_chars` sınırına sığdırmak için son kelimeyi yarıda kesme.",
-            "4) Türkiye'deki dershane ve kurs merkezi Instagram paylaşımlarına uygun, doğal, "
-            "dil bilgisi hatasız ve akıcı Türkçe kullan. 'kaydedin', 'yaklaşıyın' veya 'eski sınav' "
-            "gibi uydurma/anlamsız ifadeler ASLA kullanma; temiz 'siz' kipiyle 'kayıt olun', "
-            "'bilgi alın', 'kontenjan', 'erken kayıt', 'birebir rehberlik', 'deneme analizi' "
-            "gibi doğal ifadeler tercih et.",
-            "5) `caption_body` en az 2 anlamlı ve eksiksiz Türkçe cümle içermelidir "
-            "(1. cümle: kampanya/program hakkında bilgilendirme; 2. cümle: harekete geçirici çağrı) "
-            "ve kampanya başlığının birebir kopyası olmamalıdır.",
-            "6) `hashtags` alanına yalnızca kısa, okunaklı ve anlamlı Türkçe eğitim etiketleri yaz "
-            "(örn. '#erkenkayit', '#dershane', '#yks2026'); harf hatası veya bitişik anlamsız kelimeler üretme.",
-            "7) Her alan için manifestteki `max_chars` maksimum karakter sınırına (boşluklar "
-            "ve noktalama işaretleri dahil) kesinlikle uy.",
-            f"ÖRNEK ÇIKTI STİLİ (buradaki ilçe ve kampanya adını kopyalama; yalnızca mevcut "
-            f"şemada istenen `text_fields` anahtarlarını doldur): {one_shot_example}",
-            "Yalnızca verilen JSON şemasına birebir uyan geçerli JSON döndür; açıklama "
-            "veya markdown kod çiti ekleme.",
-        ]
-        if manifest.code == "brand_overlay_post":
-            system_parts.append(
-                "`brand_overlay_post` şablonu için Türkçe reklam yazarlığı kuralları: "
-                "1) `headline` 3–6 vurucu kelimeden (22–48 karakter arası) oluşmalıdır; "
-                "'Online Sınav' gibi 2 kelimelik kuru etiketler yasaktır "
-                "(örn. 'PUSULAN ELİNDE, HEDEFİN NET!' veya 'DOĞRU SİSTEM SENİ HEDEFE TAŞIR'). "
-                "2) `subheadline` 1 tam, doğal ve akıcı Türkçe cümle (45–95 karakter arası) olmalıdır "
-                "(örn. 'Planlı çalışma, tam odaklanma ve birebir rehberlikle sınav yolculuğunda fark yarat.'). "
-                "3) Bozuk çeviri kokan ifadelerden kaçın; doğrudan Türkiye YKS/LGS kurs diliyle yaz."
-            )
-        if retry_reason or avoid_texts:
-            system_parts.append(
-                "YENİDEN DENEME KURALI: Verilen `retry_reason` sorununu mutlaka düzelt; "
-                "alan etiketlerini ('Ana Başlık' vb.), ton sıfatlarını veya ham kampanya adını "
-                "aynen yazma, karakter sınırını aşma ve `forbidden_texts` listesindeki önceki "
-                "metinlerden belirgin biçimde farklı bir ifade kullan."
-            )
-        system_prompt = " ".join(system_parts)
-
-        fields_desc = [
-            {
-                "name": f.name,
-                "label": f.label,
-                "required": f.required,
-                "max_chars": f.max_chars,
-            }
-            for f in manifest.text_fields
-            if f.name not in FORBIDDEN_TEXT_FIELD_NAMES
-        ]
-        user_payload: dict[str, Any] = {
-            "concept_code": manifest.code,
-            "concept_name": manifest.name,
-            "branch_context": {
-                "city": branch.city,
-                "district": branch.district,
-                "tone_notes": branch.tone_notes,
-            },
-            "shared_params": dict(shared_params),
-            "text_fields": fields_desc,
-            "caption_rules": {
-                "required": manifest.caption_rules.required,
-                "max_hashtags": manifest.caption_rules.max_hashtags,
-            },
-            "attempt": attempt,
-        }
-        if avoid_texts:
-            user_payload["forbidden_texts"] = list(avoid_texts)
-            user_payload["instruction"] = (
-                "forbidden_texts listesindeki metinlerle aynı veya çok benzer ifadeler kullanma."
-            )
-        if retry_reason:
-            user_payload["retry_reason"] = retry_reason
-
-        return system_prompt, json.dumps(user_payload, ensure_ascii=False)
 
     def _post_chat(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         headers = {"Content-Type": "application/json"}
@@ -1139,11 +1305,216 @@ class OllamaVariationProvider(VariationProvider):
         )
 
 
+class GeminiVariationProvider(VariationProvider):
+    """Resmi `google-genai` SDK'sı ile Gemini metin varyasyonu üreten sağlayıcı."""
+
+    DEFAULT_MODEL = "gemini-2.5-flash"
+
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        model: str = DEFAULT_MODEL,
+        temperature: float = 0.7,
+        client: Any | None = None,
+    ) -> None:
+        self.settings = settings
+        self.model = model.strip() or self.DEFAULT_MODEL
+        self.temperature = temperature
+        self._client = client
+
+    def _call_gemini(
+        self,
+        active_client: Any,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_schema: type[BaseModel],
+    ) -> str:
+        from google.genai import types
+
+        from app.services.google_ai_service import GoogleAIError
+
+        try:
+            response = active_client.models.generate_content(
+                model=self.model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    response_mime_type="application/json",
+                    response_schema=response_schema,
+                    temperature=self.temperature,
+                ),
+            )
+        except GoogleAIError as exc:
+            raise VariationProviderError(str(exc)) from exc
+        except Exception as exc:
+            raise VariationProviderError(
+                f"Gemini metin varyasyonu çağrısı başarısız oldu (model: '{self.model}'): {exc}"
+            ) from exc
+
+        raw_text = getattr(response, "text", None)
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise VariationProviderError(
+                "Gemini yanıtında beklenen JSON metni bulunamadı."
+            )
+        return raw_text
+
+    def _parse_and_validate(
+        self,
+        raw_text: str,
+        *,
+        manifest: ConceptManifest,
+        shared_params: Mapping[str, Any],
+        branch: BranchAccount,
+    ) -> VariationOutput:
+        cleaned_json = _CODE_FENCE_RE.sub("", raw_text.strip()).strip()
+        try:
+            parsed = json.loads(cleaned_json)
+        except json.JSONDecodeError as exc:
+            raise VariationSchemaError(
+                f"Gemini yanıtı geçerli JSON değil: {exc}"
+            ) from exc
+
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("text_fields"), dict):
+            raise VariationSchemaError(
+                "Gemini JSON yanıtında 'text_fields' nesnesi eksik veya geçersiz."
+            )
+
+        normalized_fields: dict[str, Any] = dict(parsed["text_fields"])
+        for spec in manifest.text_fields:
+            if spec.name in FORBIDDEN_TEXT_FIELD_NAMES:
+                continue
+            val = normalized_fields.get(spec.name)
+            if val is None and not spec.required:
+                normalized_fields[spec.name] = ""
+            elif isinstance(val, str):
+                normalized_fields[spec.name] = re.sub(r"\s+", " ", val).strip()
+        parsed["text_fields"] = normalized_fields
+        if parsed.get("caption_body") is None:
+            parsed["caption_body"] = ""
+        if parsed.get("hashtags") is None:
+            parsed["hashtags"] = []
+        if parsed.get("stock_query_en") is None:
+            parsed["stock_query_en"] = ""
+
+        try:
+            output = VariationOutput.model_validate(parsed)
+        except ValidationError as exc:
+            raise VariationSchemaError(
+                f"Gemini yanıtı temel çıktı şemasına uymuyor: {exc}"
+            ) from exc
+
+        return validate_variation_output(
+            output,
+            manifest,
+            shared_params=shared_params,
+            branch=branch,
+            strict_turkish_quality=True,
+        )
+
+    def _repair_variation_output(
+        self,
+        active_client: Any,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        previous_raw: str,
+        error_reason: str,
+        response_schema: type[BaseModel],
+    ) -> str:
+        repair_payload = {
+            "task": "Önceki JSON çıktısındaki şema/kalite hatasını yalnızca bozuk alanları düzelterek onar.",
+            "error_reason": error_reason,
+            "previous_output": previous_raw[:1500],
+            "original_request": json.loads(user_prompt),
+        }
+        return self._call_gemini(
+            active_client,
+            system_prompt=system_prompt,
+            user_prompt=json.dumps(repair_payload, ensure_ascii=False),
+            response_schema=response_schema,
+        )
+
+    def generate(
+        self,
+        *,
+        branch: BranchAccount,
+        manifest: ConceptManifest,
+        shared_params: Mapping[str, Any],
+        avoid_texts: Sequence[str] = (),
+        attempt: int = 1,
+        retry_reason: str | None = None,
+    ) -> VariationOutput:
+        from app.services.google_ai_service import GoogleAIError, create_genai_client
+
+        system_prompt, user_prompt = _build_structured_variation_prompts(
+            branch=branch,
+            manifest=manifest,
+            shared_params=shared_params,
+            avoid_texts=avoid_texts,
+            attempt=attempt,
+            retry_reason=retry_reason,
+        )
+        response_schema = build_variation_response_model(manifest)
+
+        try:
+            active_client = self._client or create_genai_client(self.settings)
+        except GoogleAIError as exc:
+            raise VariationProviderError(str(exc)) from exc
+
+        raw_text = self._call_gemini(
+            active_client,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_schema=response_schema,
+        )
+        try:
+            return self._parse_and_validate(
+                raw_text,
+                manifest=manifest,
+                shared_params=shared_params,
+                branch=branch,
+            )
+        except VariationSchemaError as first_exc:
+            repaired_raw = self._repair_variation_output(
+                active_client,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                previous_raw=raw_text,
+                error_reason=str(first_exc),
+                response_schema=response_schema,
+            )
+            return self._parse_and_validate(
+                repaired_raw,
+                manifest=manifest,
+                shared_params=shared_params,
+                branch=branch,
+            )
+
+
 def create_variation_provider(settings: Settings | None = None) -> VariationProvider:
     """Yapılandırma ayarlarına göre uygun VariationProvider örneğini oluşturur."""
     active = settings or get_settings()
     if active.llm_provider == "mock":
         return MockVariationProvider()
+    if active.llm_provider == "gemini":
+        effective_settings = active
+        if (
+            not active.gemini_api_key.get_secret_value().strip()
+            and active.llm_api_key.get_secret_value().strip()
+        ):
+            effective_settings = active.model_copy(
+                update={"gemini_api_key": active.llm_api_key}
+            )
+        return GeminiVariationProvider(
+            settings=effective_settings,
+            model=(
+                active.llm_model
+                or active.gemini_text_model
+                or GeminiVariationProvider.DEFAULT_MODEL
+            ).strip(),
+        )
     if active.llm_provider == "ollama":
         return OllamaVariationProvider(
             base_url=active.llm_base_url or active.ollama_base_url,

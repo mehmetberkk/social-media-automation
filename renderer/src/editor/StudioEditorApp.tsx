@@ -12,6 +12,7 @@ import {
   BLOCK_DY_MAX,
   BLOCK_DY_MIN,
   BlockTransformOverride,
+  DesignVariant,
   EditableBlockId,
   FOCAL_DEFAULT,
   FOCAL_MAX,
@@ -20,6 +21,7 @@ import {
   PhotoCropOverride,
   SCALE_MAX,
   SCALE_MIN,
+  ThemeVariant,
   ZOOM_MAX,
   ZOOM_MIN,
   clampNumber,
@@ -135,6 +137,39 @@ export interface StockSearchResponse {
   status_message: string | null;
 }
 
+interface EditorAIStatus {
+  configured: boolean;
+  mode: string;
+  text_model: string;
+  image_model: string;
+}
+
+interface EditorAICandidate {
+  draft_id: string;
+  source_draft_id?: string;
+  preview_url: string;
+  prompt_used: string;
+  layout: DesignVariant;
+  theme: ThemeVariant;
+  concept_code: string;
+  model: string;
+}
+
+interface EditorAISaveResponse {
+  ok: boolean;
+  draft_id: string;
+  concept_code: string;
+  filename: string;
+  path: string;
+  url: string;
+  size_bytes: number;
+  preset: {
+    designVariant?: DesignVariant | null;
+    themeVariant?: ThemeVariant | null;
+    logoTone?: "auto" | "light" | "dark" | null;
+  } | null;
+}
+
 export interface StudioEditorAppProps {
   jobId: number;
   compositions: Record<string, React.FC<ConceptRenderProps>>;
@@ -143,6 +178,12 @@ export interface StudioEditorAppProps {
 const REFERENCE_WIDTH = 1080;
 const REFERENCE_HEIGHT = 1350;
 const DEFAULT_SAFE_ZONE = { top: 60, bottom: 60, left: 60, right: 60 };
+const MULTI_VARIANT_COMPOSITIONS = new Set([
+  "ScholarshipExamPost",
+  "EditorialCardPost",
+  "BrandOverlayPost",
+  "ExamSchedulePost",
+]);
 
 const FONT_PRESET_OPTIONS = [
   { value: "modern", label: "Modern" },
@@ -182,15 +223,36 @@ interface ToastState {
   message: string;
 }
 
+const BLOCK_TO_FIELD_ALIASES: Partial<Record<EditableBlockId, string[]>> = {
+  subheadline: ["subtitle", "body", "description"],
+  badge_text: ["badge"],
+  pill_tags: ["tags"],
+};
+
 const STATUS_BADGE_CLASS: Record<string, string> = {
   TASLAK: "badge-taslak",
   METIN_HAZIR: "badge-metin-hazir",
   KUYRUKTA: "badge-kuyrukta",
+  RENDER_KUYRUKTA: "badge-kuyrukta",
+  RENDER_EDILIYOR: "badge-kuyrukta",
   RENDER_EDILDI: "badge-render-edildi",
   ONAYLANDI: "badge-onaylandi",
   PAYLASILDI: "badge-paylasildi",
   REVIZE: "badge-revize",
   HATA: "badge-hata",
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  TASLAK: "Taslak",
+  METIN_HAZIR: "Metin Hazır",
+  KUYRUKTA: "Kuyrukta",
+  RENDER_KUYRUKTA: "Kuyrukta",
+  RENDER_EDILIYOR: "Render Ediliyor",
+  RENDER_EDILDI: "Render Edildi",
+  ONAYLANDI: "Onaylandı",
+  PAYLASILDI: "Paylaşıldı",
+  REVIZE: "Revize",
+  HATA: "Hata",
 };
 
 const THEME_VARIANT_OPTIONS = [
@@ -328,7 +390,23 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   const [downloadFailure, setDownloadFailure] = useState<string | null>(null);
 
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("design");
+  const [pendingFocusField, setPendingFocusField] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  const [aiStatus, setAiStatus] = useState<EditorAIStatus | null>(null);
+  const [aiStatusLoading, setAiStatusLoading] = useState<boolean>(true);
+  const [aiPanelOpen, setAiPanelOpen] = useState<boolean>(false);
+  const [aiLayout, setAiLayout] = useState<DesignVariant>("top_hero");
+  const [aiTheme, setAiTheme] = useState<ThemeVariant>("navy");
+  const [aiIdea, setAiIdea] = useState<string>("");
+  const [aiRevisionText, setAiRevisionText] = useState<string>("");
+  const [aiSaveLabel, setAiSaveLabel] = useState<string>("");
+  const [aiDraftChain, setAiDraftChain] = useState<EditorAICandidate[]>([]);
+  const [aiActiveVersionIdx, setAiActiveVersionIdx] = useState<number>(0);
+  const [aiGenerating, setAiGenerating] = useState<boolean>(false);
+  const [aiEditing, setAiEditing] = useState<boolean>(false);
+  const [aiSaving, setAiSaving] = useState<boolean>(false);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [isLightTheme, setIsLightTheme] = useState<boolean>(() =>
     typeof document !== "undefined" &&
     document.documentElement.getAttribute("data-theme") === "light"
@@ -337,6 +415,9 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   const stageViewportRef = useRef<HTMLDivElement | null>(null);
   const canvasBoxRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<DragState | null>(null);
+  const textInputRefs = useRef<
+    Record<string, HTMLInputElement | HTMLTextAreaElement | null>
+  >({});
 
   const navOrigin = useMemo(() => {
     if (typeof window === "undefined") {
@@ -401,12 +482,56 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     };
   }, [jobId]);
 
+  // Fetch AI service status on mount
+  useEffect(() => {
+    let cancelled = false;
+    setAiStatusLoading(true);
+    fetch("/api/v1/ai/status", { headers: { Accept: "application/json" } })
+      .then(async (res) => {
+        if (!res.ok) throw new Error("AI status failed");
+        return (await res.json()) as EditorAIStatus;
+      })
+      .then((data) => {
+        if (!cancelled) setAiStatus(data);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAiStatus({
+            configured: false,
+            mode: "unconfigured",
+            text_model: "",
+            image_model: "",
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAiStatusLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Sync AI defaults with currently active designVariant & themeVariant
+  useEffect(() => {
+    if (layoutOverrides.designVariant) {
+      setAiLayout(layoutOverrides.designVariant);
+    }
+  }, [layoutOverrides.designVariant]);
+
+  useEffect(() => {
+    if (layoutOverrides.themeVariant) {
+      setAiTheme(layoutOverrides.themeVariant);
+    }
+  }, [layoutOverrides.themeVariant]);
+
   const runSearch = useCallback(
     async (opts: {
       conceptCode: string;
       query: string;
       provider: "all" | "unsplash" | "pixabay" | "local_pool";
       forceRefresh?: boolean;
+      selectLocalFilename?: string;
     }) => {
       setSearchLoading(true);
       setSearchError(null);
@@ -433,7 +558,17 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
         }
         const data = (await res.json()) as StockSearchResponse;
         setSearchResponse(data);
-        setActiveCandidateIdx(0);
+        let nextIdx = 0;
+        if (opts.selectLocalFilename) {
+          const foundIdx = data.candidates.findIndex(
+            (c) =>
+              c.provider === "local_pool" &&
+              (c.local_filename === opts.selectLocalFilename ||
+                c.photo_id === opts.selectLocalFilename)
+          );
+          if (foundIdx >= 0) nextIdx = foundIdx;
+        }
+        setActiveCandidateIdx(nextIdx);
         setBrokenImageKeys({});
       } catch (err: unknown) {
         setSearchError(
@@ -478,6 +613,19 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     }, 2500);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  // Focus requested text field when switching to Metinler tab
+  useEffect(() => {
+    if (inspectorTab !== "texts" || !pendingFocusField) return;
+    const target = textInputRefs.current[pendingFocusField];
+    if (target) {
+      window.requestAnimationFrame(() => {
+        target.focus();
+        target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+      setPendingFocusField(null);
+    }
+  }, [inspectorTab, pendingFocusField]);
 
   // Sync light/dark theme if changed from another tab or left rail
   useEffect(() => {
@@ -689,6 +837,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
         const isFullCanvasMediaBlock =
           rawId === "media_block" &&
           (context.concept.composition_id === "BrandOverlayPost" ||
+            context.concept.composition_id === "EditorialCardPost" ||
             context.concept.composition_id === "ExamSchedulePost" ||
             context.concept.composition_id === "ScholarshipExamPost");
 
@@ -751,6 +900,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     safeZone.right,
     safeZone.top,
     selectedCandidate,
+    textValues,
   ]);
 
   const currentCrop = useMemo<PhotoCropOverride>(() => {
@@ -771,6 +921,19 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
       scale: clampNumber(t?.scale, SCALE_MIN, SCALE_MAX, 1),
     };
   }, [layoutOverrides.blocks, selectedBlock]);
+
+  const selectedBlockTextSpec = useMemo<EditorTextFieldSpec | null>(() => {
+    if (!selectedBlock || !context) return null;
+    const specs = context.concept.text_field_specs;
+    const exact = specs.find((s) => s.name === selectedBlock);
+    if (exact) return exact;
+    const aliases = BLOCK_TO_FIELD_ALIASES[selectedBlock] ?? [];
+    for (const alias of aliases) {
+      const matched = specs.find((s) => s.name === alias);
+      if (matched) return matched;
+    }
+    return null;
+  }, [context, selectedBlock]);
 
   const activeBackgroundUrl = useMemo(() => {
     if (selectedCandidate) {
@@ -1154,6 +1317,186 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     setIsDirty(true);
   };
 
+  const activeAIDraft = aiDraftChain[aiActiveVersionIdx] ?? null;
+  const aiConfigured = Boolean(aiStatus?.configured);
+  const aiBusy = aiGenerating || aiEditing || aiSaving;
+
+  const handleAIGenerate = async () => {
+    if (!context || readOnly || !aiConfigured || aiBusy) return;
+    setAiGenerating(true);
+    setAiError(null);
+    try {
+      const res = await fetch("/api/v1/ai/backgrounds/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          concept_code: context.concept.code,
+          layout: aiLayout,
+          theme: aiTheme,
+          user_idea_tr: aiIdea.trim(),
+          count: 1,
+        }),
+      });
+      let payload: Record<string, unknown> | null = null;
+      try {
+        payload = (await res.json()) as Record<string, unknown>;
+      } catch {
+        payload = null;
+      }
+      if (!res.ok) {
+        throw new Error(
+          formatApiDetail(payload, `AI taslak üretimi başarısız (HTTP ${res.status}).`)
+        );
+      }
+      const cands = Array.isArray(payload?.candidates)
+        ? (payload!.candidates as EditorAICandidate[])
+        : [];
+      if (cands.length === 0) {
+        throw new Error("AI servisi boş aday listesi döndürdü.");
+      }
+      setAiDraftChain([cands[0]]);
+      setAiActiveVersionIdx(0);
+      setAiRevisionText("");
+    } catch (err: unknown) {
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : "AI taslak üretilirken ağ veya sunucu hatası oluştu."
+      );
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const handleAIEdit = async () => {
+    if (!context || !activeAIDraft || readOnly || !aiConfigured || aiBusy) return;
+    const instruction = aiRevisionText.trim();
+    if (!instruction) {
+      setAiError("Lütfen bir revize talimatı yazın.");
+      return;
+    }
+    setAiEditing(true);
+    setAiError(null);
+    try {
+      const res = await fetch("/api/v1/ai/backgrounds/edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          draft_id: activeAIDraft.draft_id,
+          instruction_tr: instruction,
+          concept_code: context.concept.code,
+          layout: activeAIDraft.layout,
+          theme: activeAIDraft.theme,
+        }),
+      });
+      let payload: Record<string, unknown> | null = null;
+      try {
+        payload = (await res.json()) as Record<string, unknown>;
+      } catch {
+        payload = null;
+      }
+      if (!res.ok) {
+        throw new Error(
+          formatApiDetail(payload, `Taslak revize edilemedi (HTTP ${res.status}).`)
+        );
+      }
+      const nextCandidate = payload?.candidate as EditorAICandidate | undefined;
+      if (!nextCandidate) {
+        throw new Error("Revize edilen taslak bilgisi alınamadı.");
+      }
+      const nextIdx = aiDraftChain.length;
+      setAiDraftChain((prev) => [...prev, nextCandidate]);
+      setAiActiveVersionIdx(nextIdx);
+      setAiRevisionText("");
+    } catch (err: unknown) {
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : "Taslak revize edilirken ağ veya sunucu hatası oluştu."
+      );
+    } finally {
+      setAiEditing(false);
+    }
+  };
+
+  const handleAISaveAndApply = async () => {
+    if (!context || !activeAIDraft || readOnly || aiBusy) return;
+    setAiSaving(true);
+    setAiError(null);
+    try {
+      const res = await fetch("/api/v1/ai/backgrounds/save-to-pool", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          draft_id: activeAIDraft.draft_id,
+          concept_code: context.concept.code,
+          layout: activeAIDraft.layout,
+          theme: activeAIDraft.theme,
+          label: aiSaveLabel.trim() || null,
+        }),
+      });
+      let payload: Record<string, unknown> | null = null;
+      try {
+        payload = (await res.json()) as Record<string, unknown>;
+      } catch {
+        payload = null;
+      }
+      if (!res.ok) {
+        throw new Error(
+          formatApiDetail(payload, `Taslak havuza kaydedilemedi (HTTP ${res.status}).`)
+        );
+      }
+      const saved = payload as unknown as EditorAISaveResponse;
+      const appliedCandidate: StockPhotoCandidate = {
+        provider: "local_pool",
+        photo_id: saved.filename,
+        local_filename: saved.filename,
+        preview_url: saved.url,
+        photographer_name: "AI Tasarım",
+        photographer_url: "",
+        source_page_url: "",
+        width: REFERENCE_WIDTH,
+        height: REFERENCE_HEIGHT,
+        orientation: "portrait",
+        is_cached_locally: true,
+        low_resolution_warning: false,
+      };
+      setSelectedCandidate(appliedCandidate);
+      const preset = parseBackgroundPreset(saved.filename);
+      if (preset) {
+        setLayoutOverrides((prev) => ({
+          ...prev,
+          designVariant: preset.designVariant,
+          themeVariant: preset.themeVariant,
+          logoTone: preset.logoTone,
+          overlayMode: "clean",
+        }));
+      }
+      setIsDirty(true);
+      setAiSaveLabel("");
+      setToast({
+        id: Date.now(),
+        kind: "success",
+        message: `"${saved.filename}" havuza kaydedildi ve tuvale uygulandı.`,
+      });
+      void runSearch({
+        conceptCode: context.concept.code,
+        query: searchQuery,
+        provider: providerFilter,
+        forceRefresh: true,
+        selectLocalFilename: saved.filename,
+      });
+    } catch (err: unknown) {
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : "Taslak kaydedilirken ağ veya sunucu hatası oluştu."
+      );
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
   if (contextLoading) {
     return (
       <div className="editor-loading-screen">
@@ -1226,7 +1569,9 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             </div>
             <div className="editor-subtitle">
               <span>İş #{context.job.id}</span>
-              <span className={`badge ${statusBadgeClass}`}>{context.job.status}</span>
+              <span className={`badge ${statusBadgeClass}`}>
+                {STATUS_LABELS[context.job.status] || context.job.status}
+              </span>
               <span>Revizyon {context.job.revision}</span>
             </div>
           </div>
@@ -1633,19 +1978,26 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             {/* TAB 1: TASARIM */}
             {inspectorTab === "design" && (
               <>
-                {context.concept.composition_id === "ScholarshipExamPost" ? (
+                {MULTI_VARIANT_COMPOSITIONS.has(context.concept.composition_id) ? (
                   <div className="editor-panel">
                     <div className="editor-panel-header">
                       <h2 className="editor-panel-title">Tasarım İskeleti</h2>
                     </div>
                     <div
-                      className="editor-segmented"
+                      className="editor-segmented editor-segmented-grid-2"
                       role="group"
                       aria-label="Tasarım İskeleti"
                     >
-                      {DESIGN_VARIANT_OPTIONS.map((option) => {
+                      {(context.concept.composition_id === "ExamSchedulePost"
+                        ? DESIGN_VARIANT_OPTIONS.filter((o) => o.value !== "split_left")
+                        : DESIGN_VARIANT_OPTIONS
+                      ).map((option) => {
+                        const defaultVariant =
+                          context.concept.composition_id === "ExamSchedulePost"
+                            ? "center_stage"
+                            : "top_hero";
                         const active =
-                          (layoutOverrides.designVariant ?? "top_hero") === option.value;
+                          (layoutOverrides.designVariant ?? defaultVariant) === option.value;
                         return (
                           <button
                             key={option.value}
@@ -1736,8 +2088,7 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                   </div>
                 ) : null}
 
-                {context.concept.composition_id === "BrandOverlayPost" ||
-                context.concept.composition_id === "ScholarshipExamPost" ? (
+                {MULTI_VARIANT_COMPOSITIONS.has(context.concept.composition_id) ? (
                   <div className="editor-panel">
                     <div className="editor-panel-header">
                       <h2 className="editor-panel-title">Giydirme Ayarları</h2>
@@ -1750,10 +2101,11 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                           { value: "clean", label: "Saf Giydirme" },
                         ] as const
                       ).map((option) => {
-                        const defaultOverlayMode =
-                          context.concept.composition_id === "ScholarshipExamPost"
-                            ? "clean"
-                            : "themed";
+                        const defaultOverlayMode = MULTI_VARIANT_COMPOSITIONS.has(
+                          context.concept.composition_id
+                        )
+                          ? "clean"
+                          : "themed";
                         const active =
                           (layoutOverrides.overlayMode ?? defaultOverlayMode) ===
                           option.value;
@@ -1951,6 +2303,78 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                           }
                         />
                       </label>
+                      {selectedBlockTextSpec ? (
+                        <div className="editor-range-field">
+                          <div className="editor-range-head">
+                            <span>
+                              {selectedBlockTextSpec.label}
+                              {selectedBlockTextSpec.required ? " *" : ""}
+                            </span>
+                            <span
+                              className={`editor-char-count ${
+                                selectedBlockTextSpec.max_chars -
+                                  (textValues[selectedBlockTextSpec.name] ?? "").length <
+                                0
+                                  ? "is-over"
+                                  : ""
+                              }`}
+                            >
+                              {(textValues[selectedBlockTextSpec.name] ?? "").length}/
+                              {selectedBlockTextSpec.max_chars}
+                            </span>
+                          </div>
+                          {selectedBlockTextSpec.type === "textarea" ? (
+                            <textarea
+                              rows={selectedBlockTextSpec.max_lines ?? 3}
+                              value={textValues[selectedBlockTextSpec.name] ?? ""}
+                              disabled={readOnly}
+                              placeholder={selectedBlockTextSpec.placeholder}
+                              aria-invalid={Boolean(textErrors[selectedBlockTextSpec.name])}
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                setTextValues((prev) => ({
+                                  ...prev,
+                                  [selectedBlockTextSpec.name]: next,
+                                }));
+                                setIsDirty(true);
+                              }}
+                            />
+                          ) : (
+                            <input
+                              type="text"
+                              value={textValues[selectedBlockTextSpec.name] ?? ""}
+                              disabled={readOnly}
+                              placeholder={selectedBlockTextSpec.placeholder}
+                              aria-invalid={Boolean(textErrors[selectedBlockTextSpec.name])}
+                              onChange={(e) => {
+                                const next = e.target.value;
+                                setTextValues((prev) => ({
+                                  ...prev,
+                                  [selectedBlockTextSpec.name]: next,
+                                }));
+                                setIsDirty(true);
+                              }}
+                            />
+                          )}
+                          {textErrors[selectedBlockTextSpec.name] && (
+                            <small className="editor-field-error">
+                              {textErrors[selectedBlockTextSpec.name]}
+                            </small>
+                          )}
+                          <div>
+                            <button
+                              type="button"
+                              className="editor-btn editor-btn-outline editor-btn-sm"
+                              onClick={() => {
+                                setPendingFocusField(selectedBlockTextSpec.name);
+                                setInspectorTab("texts");
+                              }}
+                            >
+                              Metinler Sekmesinde Aç
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
                   ) : (
                     <p className="editor-muted-hint">
@@ -1965,6 +2389,292 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             {/* TAB 2: HAVUZ & FOTOĞRAF */}
             {inspectorTab === "media" && (
               <>
+                <div className="editor-panel editor-ai-panel">
+                  <button
+                    type="button"
+                    className="editor-ai-toggle"
+                    aria-expanded={aiPanelOpen}
+                    onClick={() => setAiPanelOpen((prev) => !prev)}
+                  >
+                    <span className="editor-ai-toggle-title">
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
+                      </svg>
+                      <span>AI ile Yeni Arka Plan Üret</span>
+                    </span>
+                    <span className="editor-ai-toggle-meta">
+                      {aiConfigured && aiStatus?.image_model ? (
+                        <code className="editor-ai-model-tag">
+                          {aiStatus.image_model}
+                        </code>
+                      ) : !aiStatusLoading ? (
+                        <span className="editor-ai-status-off">Yapılandırılmadı</span>
+                      ) : null}
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                        className={`editor-ai-chevron ${aiPanelOpen ? "is-open" : ""}`}
+                      >
+                        <polyline points="6 9 12 15 18 9" />
+                      </svg>
+                    </span>
+                  </button>
+
+                  {aiPanelOpen && (
+                    <div className="editor-ai-body">
+                      {!aiStatusLoading && !aiConfigured && (
+                        <div className="alert alert-warning editor-compact-alert">
+                          Google AI yapılandırılmamış. <code>.env</code> içinde{" "}
+                          <code>GEMINI_API_KEY</code> (veya Vertex AI) ayarını ekleyin.
+                        </div>
+                      )}
+
+                      <div className="editor-ai-field">
+                        <span className="editor-field-label">İskelet</span>
+                        <div
+                          className="editor-segmented editor-segmented-grid-2"
+                          role="group"
+                          aria-label="AI İskelet Seçimi"
+                        >
+                          {DESIGN_VARIANT_OPTIONS.map((opt) => {
+                            const active = aiLayout === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                                disabled={readOnly || !aiConfigured || aiBusy}
+                                aria-pressed={active}
+                                onClick={() => setAiLayout(opt.value)}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="editor-ai-field">
+                        <span className="editor-field-label">Tema</span>
+                        <div
+                          className="editor-segmented"
+                          role="group"
+                          aria-label="AI Tema Seçimi"
+                        >
+                          {THEME_VARIANT_OPTIONS.map((opt) => {
+                            const active = aiTheme === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                                disabled={readOnly || !aiConfigured || aiBusy}
+                                aria-pressed={active}
+                                onClick={() => setAiTheme(opt.value)}
+                              >
+                                <span
+                                  className="editor-theme-dot"
+                                  style={{ background: opt.dotColor }}
+                                  aria-hidden="true"
+                                />
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="editor-ai-field">
+                        <label
+                          htmlFor="editor-ai-idea-input"
+                          className="editor-field-label"
+                        >
+                          Sahne Fikri (Türkçe)
+                        </label>
+                        <textarea
+                          id="editor-ai-idea-input"
+                          rows={2}
+                          value={aiIdea}
+                          disabled={readOnly || !aiConfigured || aiBusy}
+                          onChange={(e) => setAiIdea(e.target.value)}
+                          placeholder="Lise öğrencisi elinde tablet tutuyor, enerjik stüdyo ışığı"
+                        />
+                      </div>
+
+                      <div className="editor-ai-actions-row">
+                        <button
+                          type="button"
+                          className={`editor-btn editor-btn-sm ${
+                            activeAIDraft ? "editor-btn-outline" : "editor-btn-primary"
+                          }`}
+                          disabled={readOnly || !aiConfigured || aiBusy}
+                          onClick={() => void handleAIGenerate()}
+                        >
+                          {aiGenerating && (
+                            <svg
+                              className="editor-spinner"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              aria-hidden="true"
+                            >
+                              <circle cx="12" cy="12" r="9" opacity="0.25" />
+                              <path d="M21 12a9 9 0 0 0-9-9" />
+                            </svg>
+                          )}
+                          4:5 Taslak Üret
+                        </button>
+                      </div>
+
+                      {aiError && (
+                        <div
+                          role="alert"
+                          className="alert alert-error editor-compact-alert editor-ai-error"
+                        >
+                          {aiError}
+                        </div>
+                      )}
+
+                      {aiGenerating && (
+                        <div className="editor-ai-skeleton">
+                          <svg
+                            className="editor-spinner"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            aria-hidden="true"
+                          >
+                            <circle cx="12" cy="12" r="9" opacity="0.25" />
+                            <path d="M21 12a9 9 0 0 0-9-9" />
+                          </svg>
+                          <span>4:5 taslak üretiliyor…</span>
+                        </div>
+                      )}
+
+                      {!aiGenerating && activeAIDraft && (
+                        <div className="editor-ai-preview-wrap">
+                          {aiDraftChain.length > 1 && (
+                            <div className="editor-ai-versions">
+                              {aiDraftChain.map((ver, idx) => (
+                                <button
+                                  key={ver.draft_id}
+                                  type="button"
+                                  disabled={aiBusy}
+                                  className={`editor-seg-btn ${
+                                    idx === aiActiveVersionIdx ? "is-active" : ""
+                                  }`}
+                                  onClick={() => setAiActiveVersionIdx(idx)}
+                                >
+                                  {idx === 0 ? "İlk Taslak" : `Revize ${idx}`}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="editor-ai-preview-box">
+                            <img
+                              src={activeAIDraft.preview_url}
+                              alt="Üretilen AI taslak görseli"
+                            />
+                            {aiEditing && (
+                              <div className="editor-ai-busy-overlay">
+                                <svg
+                                  className="editor-spinner"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="2"
+                                  aria-hidden="true"
+                                >
+                                  <circle cx="12" cy="12" r="9" opacity="0.25" />
+                                  <path d="M21 12a9 9 0 0 0-9-9" />
+                                </svg>
+                                <span>Revize ediliyor…</span>
+                              </div>
+                            )}
+                          </div>
+
+                          <details className="editor-ai-details">
+                            <summary>Kullanılan Prompt</summary>
+                            <div className="editor-ai-prompt-body">
+                              {activeAIDraft.prompt_used}
+                            </div>
+                          </details>
+
+                          <form
+                            className="editor-ai-inline-row"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void handleAIEdit();
+                            }}
+                          >
+                            <input
+                              type="text"
+                              value={aiRevisionText}
+                              disabled={readOnly || !aiConfigured || aiBusy}
+                              onChange={(e) => setAiRevisionText(e.target.value)}
+                              placeholder="Ceketi lacivert yap, sol boşluğu aç..."
+                              aria-label="AI taslak revize talimatı"
+                            />
+                            <button
+                              type="submit"
+                              className="editor-btn editor-btn-outline editor-btn-sm"
+                              disabled={
+                                readOnly ||
+                                !aiConfigured ||
+                                aiBusy ||
+                                !aiRevisionText.trim()
+                              }
+                            >
+                              {aiEditing ? "Revize…" : "Revize Et"}
+                            </button>
+                          </form>
+
+                          <div className="editor-ai-inline-row">
+                            <input
+                              type="text"
+                              value={aiSaveLabel}
+                              disabled={readOnly || aiBusy}
+                              onChange={(e) => setAiSaveLabel(e.target.value)}
+                              placeholder="Etiket (opsiyonel, ör. tablet)"
+                              aria-label="Havuz görsel etiketi"
+                            />
+                            <button
+                              type="button"
+                              className="editor-btn editor-btn-primary editor-btn-sm"
+                              disabled={readOnly || aiBusy}
+                              onClick={() => void handleAISaveAndApply()}
+                            >
+                              {aiSaving
+                                ? "Kaydediliyor…"
+                                : "Havuza Kaydet ve Uygula"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div className="editor-panel">
                   <div className="editor-panel-header">
                     <h2 className="editor-panel-title">Stok Fotoğraf ve Havuz Seçici</h2>
@@ -2371,9 +3081,21 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                         </span>
                       </div>
                       {spec.type === "textarea" ? (
-                        <textarea rows={spec.max_lines ?? 3} {...common} />
+                        <textarea
+                          ref={(el) => {
+                            textInputRefs.current[spec.name] = el;
+                          }}
+                          rows={spec.max_lines ?? 3}
+                          {...common}
+                        />
                       ) : (
-                        <input type="text" {...common} />
+                        <input
+                          ref={(el) => {
+                            textInputRefs.current[spec.name] = el;
+                          }}
+                          type="text"
+                          {...common}
+                        />
                       )}
                       {textErrors[spec.name] && (
                         <small className="editor-field-error">

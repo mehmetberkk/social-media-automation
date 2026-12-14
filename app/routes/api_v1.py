@@ -8,22 +8,26 @@ import re
 import sqlite3
 import tempfile
 import unicodedata
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, ValidationError
+from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from app import config as app_config
 from app.db.models import (
     BranchAccount,
     CampaignBatch,
     ContentJob,
     JobStatus,
+    LayoutOverrides,
     MediaType,
+    parse_layout_overrides,
 )
 from app.routes._uploads import UploadValidationError, has_uploaded_file
 from app.routes.batches import (
@@ -62,8 +66,30 @@ from app.routes.dashboard import (
 )
 from app.services.background_pool import (
     VALID_BACKGROUND_EXTENSIONS,
+    bind_manual_background_for_job,
     list_concept_backgrounds,
     parse_background_preset,
+)
+from app.services.render_worker import RenderError
+from app.services.export_service import (
+    ExportError,
+    ExportJobRecord,
+    build_distribution_zip,
+    cleanup_temp_file,
+    compact_date_str,
+    sanitize_archive_segment,
+)
+from app.services.variation_agent import build_brand_props
+from app.services.google_ai_service import (
+    GoogleAIConfigError,
+    GoogleAIDraftNotFoundError,
+    GoogleAIExternalError,
+    GoogleAIValidationError,
+    edit_background_draft,
+    generate_background_candidates,
+    get_ai_status,
+    resolve_draft_path,
+    save_draft_to_pool,
 )
 from app.services.branch_service import (
     BranchConflictError,
@@ -99,6 +125,9 @@ from app.web_app import (
 router = APIRouter(prefix="/api/v1", tags=["api_v1"])
 
 _MAX_BACKGROUND_BYTES = 15 * 1024 * 1024
+_VALID_PREVIEW_EXTENSIONS: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".webp", ".mp4"}
+)
 _CONCEPT_CODE_RE = re.compile(r"^[a-z0-9_]+$")
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _TR_ASCII_MAP = str.maketrans(
@@ -130,6 +159,24 @@ class BatchEnqueueRequest(BaseModel):
     """Partide seçili veya tüm hazır işleri kuyruğa alma isteği."""
 
     job_ids: list[int] = Field(default_factory=list)
+
+
+class SamplePreviewRequest(BaseModel):
+    """Şablon örnek prova üretim isteği (tümü opsiyonel)."""
+
+    theme: Literal["navy", "yellow", "light"] = "navy"
+    overlay_mode: Literal["themed", "clean"] | None = None
+
+
+class ReelJobSettingsRequest(BaseModel):
+    """Reels/video iş kartı üzerinden tema, giydirme ve havuz görseli güncelleme isteği."""
+
+    theme_variant: Literal["navy", "yellow", "light"] | None = None
+    overlay_mode: Literal["themed", "clean"] | None = None
+    logo_tone: Literal["auto", "light", "dark"] | None = None
+    font_preset: Literal["modern", "poster", "editorial"] | None = None
+    selected_local_filename: str | None = None
+    enqueue: bool = False
 
 
 def _iso_or_none(value: datetime | str | None) -> str | None:
@@ -306,12 +353,86 @@ def _sanitize_background_filename(original_name: str) -> tuple[str, str]:
     return cleaned_stem[:80], ext
 
 
+def _template_aspect_ratio(manifest: ConceptManifest) -> str:
+    if manifest.media_type in (
+        MediaType.REELS,
+        MediaType.VIDEO_STORY,
+        MediaType.STATIC_STORY,
+    ) or (manifest.width > 0 and manifest.height / manifest.width >= 1.5):
+        return "9:16"
+    return "4:5"
+
+
+def _resolve_preview_target(
+    ctx: AppContext,
+    concept_code: str,
+    filename: str,
+) -> Path:
+    clean_code = _validate_concept_code_path(concept_code)
+    raw_name = str(filename or "").strip()
+    if (
+        not raw_name
+        or "\x00" in raw_name
+        or "/" in raw_name
+        or "\\" in raw_name
+        or ".." in raw_name
+        or raw_name in (".", "..")
+    ):
+        raise HTTPException(status_code=403, detail="Geçersiz önizleme dosya yolu.")
+
+    previews_root = ctx.previews_dir.resolve()
+    concept_root = (previews_root / clean_code).resolve()
+    if not concept_root.is_relative_to(previews_root) or concept_root.parent != previews_root:
+        raise HTTPException(status_code=403, detail="Yetkisiz önizleme konsept dizini.")
+
+    candidate = (concept_root / raw_name).resolve()
+    if not candidate.is_relative_to(concept_root) or candidate.parent != concept_root:
+        raise HTTPException(status_code=403, detail="Yetkisiz önizleme dosya yolu.")
+    return candidate
+
+
+def _find_sample_preview_urls(
+    ctx: AppContext,
+    concept_code: str,
+    media_type: MediaType,
+) -> tuple[str | None, str | None]:
+    concept_dir = (ctx.previews_dir / concept_code).resolve()
+    if not concept_dir.is_dir():
+        return None, None
+    is_video_tpl = media_type in (MediaType.REELS, MediaType.VIDEO_STORY)
+    if is_video_tpl:
+        poster = concept_dir / "poster.jpg"
+        video = concept_dir / "sample.mp4"
+        poster_url = (
+            f"/api/v1/previews/{quote(concept_code)}/poster.jpg"
+            if poster.is_file() and poster.stat().st_size > 0
+            else None
+        )
+        video_url = (
+            f"/api/v1/previews/{quote(concept_code)}/sample.mp4"
+            if video.is_file() and video.stat().st_size > 0
+            else None
+        )
+        return poster_url, video_url
+
+    sample_jpg = concept_dir / "sample.jpg"
+    sample_url = (
+        f"/api/v1/previews/{quote(concept_code)}/sample.jpg"
+        if sample_jpg.is_file() and sample_jpg.stat().st_size > 0
+        else None
+    )
+    return sample_url, None
+
+
 def _resolve_template_preview_url(
     conn: sqlite3.Connection,
     ctx: AppContext,
     concept_code: str,
     pool_files: list[Path],
+    sample_preview_url: str | None = None,
 ) -> str | None:
+    if sample_preview_url:
+        return sample_preview_url
     if pool_files:
         return f"/api/v1/backgrounds/{quote(concept_code)}/{quote(pool_files[0].name)}"
 
@@ -341,12 +462,18 @@ def _serialize_template(
     manifest = parse_template_manifest(tpl)
     safe_zone = manifest.safe_zone or get_default_safe_zone(manifest.media_type)
     pool_files = list_concept_backgrounds(tpl.code, backgrounds_dir=ctx.backgrounds_dir)
-    preview_url = _resolve_template_preview_url(conn, ctx, tpl.code, pool_files)
+    sample_preview_url, sample_video_url = _find_sample_preview_urls(
+        ctx, tpl.code, manifest.media_type
+    )
+    preview_url = _resolve_template_preview_url(
+        conn, ctx, tpl.code, pool_files, sample_preview_url=sample_preview_url
+    )
     return {
         "code": tpl.code,
         "name": tpl.name,
         "format": manifest.media_type.value,
         "media_type": manifest.media_type.value,
+        "aspect_ratio": _template_aspect_ratio(manifest),
         "width": manifest.width,
         "height": manifest.height,
         "duration_seconds": tpl.duration_seconds,
@@ -365,6 +492,8 @@ def _serialize_template(
         "required_brand_fields": list(manifest.branch_bindings),
         "pool_count": len(pool_files),
         "preview_url": preview_url,
+        "sample_preview_url": sample_preview_url,
+        "sample_video_url": sample_video_url,
     }
 
 
@@ -390,6 +519,19 @@ def _serialize_batch_job(
             if w_str and w_str not in warnings:
                 warnings.append(w_str)
 
+    try:
+        parsed_overrides = json.loads(job.layout_overrides_json or "{}")
+        if not isinstance(parsed_overrides, dict):
+            parsed_overrides = {}
+    except json.JSONDecodeError:
+        parsed_overrides = {}
+
+    bg_filename = (
+        Path(job.background_image_path).name
+        if isinstance(job.background_image_path, str) and job.background_image_path.strip()
+        else None
+    )
+
     return {
         "id": job.id,
         "batch_id": job.batch_id,
@@ -406,6 +548,8 @@ def _serialize_batch_job(
         "download_url": f"/jobs/{job.id}/media?download=1" if has_media else None,
         "editor_url": f"/jobs/{job.id}/editor" if manifest.is_editor_enabled else None,
         "background_image_path": job.background_image_path,
+        "background_filename": bg_filename,
+        "layout_overrides": parsed_overrides,
         "is_video": is_video_path(job.output_media_path),
         "warnings": warnings,
         "error_message": job.error_message,
@@ -459,16 +603,15 @@ def _build_batch_detail_payload(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/dashboard")
-def api_get_dashboard(
-    date: str | None = Query(default=None),
-    all_dates: bool = Query(default=False),
-    branch_id: str | None = Query(default=None),
-    concept_code: str | None = Query(default=None),
-    status: str = Query(default="all"),
-    ctx: AppContext = Depends(get_ctx),
-) -> JSONResponse:
-    """Dağıtım panosu iş listesini, filtre seçeneklerini ve özet sayaçları JSON döndürür."""
+def _parse_dashboard_filters(
+    *,
+    date: str | None,
+    all_dates: bool,
+    branch_id: str | None,
+    concept_code: str | None,
+    status: str,
+) -> tuple[str | None, int | None, str | None, str, str]:
+    """Dashboard ve dashboard/export.zip için ortak filtre doğrulama yardımcısı."""
     today_iso = date_type_today().isoformat()
     if all_dates:
         effective_date: str | None = None
@@ -495,7 +638,9 @@ def api_get_dashboard(
                 detail=f"Geçersiz şube kimliği (branch_id): '{branch_id}'.",
             ) from exc
 
-    cleaned_concept = concept_code.strip() if concept_code and concept_code.strip() else None
+    cleaned_concept = (
+        concept_code.strip() if concept_code and concept_code.strip() else None
+    )
     raw_status = (status or "all").strip()
     lower_status = raw_status.lower()
     valid_job_statuses = {s.value for s in JobStatus}
@@ -508,6 +653,33 @@ def api_get_dashboard(
             status_code=422,
             detail=f"Geçersiz durum filtresi: '{status}'.",
         )
+
+    return effective_date, parsed_branch_id, cleaned_concept, cleaned_status, today_iso
+
+
+@router.get("/dashboard")
+def api_get_dashboard(
+    date: str | None = Query(default=None),
+    all_dates: bool = Query(default=False),
+    branch_id: str | None = Query(default=None),
+    concept_code: str | None = Query(default=None),
+    status: str = Query(default="all"),
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Dağıtım panosu iş listesini, filtre seçeneklerini ve özet sayaçları JSON döndürür."""
+    (
+        effective_date,
+        parsed_branch_id,
+        cleaned_concept,
+        cleaned_status,
+        today_iso,
+    ) = _parse_dashboard_filters(
+        date=date,
+        all_dates=all_dates,
+        branch_id=branch_id,
+        concept_code=concept_code,
+        status=status,
+    )
 
     with open_db(ctx) as conn:
         cards = query_dashboard_cards(
@@ -589,6 +761,108 @@ def date_type_today() -> date:
 
 def date_from_iso(value: str) -> date:
     return date.fromisoformat(value)
+
+
+@router.get("/dashboard/export.zip")
+def api_export_dashboard_zip(
+    date: str | None = Query(default=None),
+    all_dates: bool = Query(default=False),
+    branch_id: str | None = Query(default=None),
+    concept_code: str | None = Query(default=None),
+    status: str = Query(default="all"),
+    include_rendered: bool = Query(default=False),
+    ctx: AppContext = Depends(get_ctx),
+) -> FileResponse:
+    """Dağıtım panosu aktif filtrelerine uyan içerikleri toplu ZIP paketi olarak indirir."""
+    (
+        effective_date,
+        parsed_branch_id,
+        cleaned_concept,
+        cleaned_status,
+        today_iso,
+    ) = _parse_dashboard_filters(
+        date=date,
+        all_dates=all_dates,
+        branch_id=branch_id,
+        concept_code=concept_code,
+        status=status,
+    )
+
+    allowed_statuses: set[JobStatus] = {JobStatus.ONAYLANDI, JobStatus.PAYLASILDI}
+    if include_rendered or cleaned_status == JobStatus.RENDER_EDILDI.value:
+        allowed_statuses.add(JobStatus.RENDER_EDILDI)
+
+    with open_db(ctx) as conn:
+        cards = query_dashboard_cards(
+            conn,
+            effective_date=effective_date,
+            branch_id=parsed_branch_id,
+            concept_code=cleaned_concept,
+            status=cleaned_status,
+        )
+        branch_slug_for_name: str | None = None
+        if parsed_branch_id is not None:
+            try:
+                branch_slug_for_name = get_branch(conn, parsed_branch_id).slug
+            except BranchNotFoundError:
+                branch_slug_for_name = None
+
+    records: list[ExportJobRecord] = []
+    for item in cards:
+        job: ContentJob = item["job"]
+        if job.status not in allowed_statuses:
+            continue
+        if job.id is None:
+            continue
+        records.append(
+            ExportJobRecord(
+                job_id=job.id,
+                branch_slug=str(item["branch_slug"]),
+                branch_name=str(item["branch_display_name"]),
+                branch_handle=str(item["branch_handle"] or ""),
+                concept_code=str(item["concept_code"]),
+                target_date=str(item["target_date"]),
+                status=job.status.value,
+                media_path=job.output_media_path,
+                caption=job.caption or "",
+                hashtags=list(job.hashtags or []),
+                text_fields=dict(job.text_fields or {}),
+                published_at=_iso_or_none(job.published_at),
+            )
+        )
+
+    ymd = compact_date_str(effective_date or today_iso)
+    if branch_slug_for_name:
+        safe_branch = sanitize_archive_segment(branch_slug_for_name, fallback="sube")
+        archive_filename = f"dagitim-{safe_branch}-{ymd}.zip"
+    else:
+        archive_filename = f"dagitim-paketi-{ymd}.zip"
+
+    empty_msg = (
+        "Aktif filtrelere uyan indirilebilir (Onaylandı, Paylaşıldı veya Render Edildi) iş bulunamadı."
+        if (include_rendered or cleaned_status == JobStatus.RENDER_EDILDI.value)
+        else "Aktif filtrelere uyan onaylanmış veya paylaşılmış iş bulunamadı. Render edilenleri de eklemek için 'Render dahil' seçeneğini kullanabilirsiniz."
+    )
+
+    try:
+        result = build_distribution_zip(
+            records,
+            exports_dir=ctx.exports_dir,
+            base_dir=ctx.base_dir,
+            archive_filename=archive_filename,
+            empty_message=empty_msg,
+        )
+    except ExportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    return FileResponse(
+        path=result.temp_path,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{result.filename}"',
+        },
+        background=BackgroundTask(cleanup_temp_file, result.temp_path),
+    )
 
 
 @router.post("/jobs/{job_id}/approve")
@@ -710,6 +984,226 @@ def api_approve_template(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         serialized = _serialize_template(conn, ctx, updated)
     return JSONResponse(content={"ok": True, "template": serialized})
+
+
+def _build_sample_preview_data(
+    manifest: ConceptManifest,
+    branch: BranchAccount,
+    *,
+    theme: Literal["navy", "yellow", "light"] = "navy",
+    overlay_mode: Literal["themed", "clean"] | None = None,
+    background_image_path: str | None = None,
+) -> dict[str, Any]:
+    """Şablon manifestindeki örnek alanlardan $0 maliyetli gerçekçi örnek render props üretir."""
+    sample_text_fields: dict[str, str] = {}
+    for field in manifest.text_fields:
+        val = (field.placeholder or "").strip()
+        if not val:
+            if field.name == "headline":
+                val = "ÖSYM 2027 SINAV TAKVİMİ"
+            elif field.name == "footer_tagline":
+                val = branch.brand_tagline or "Türkiye’nin eğitim markası"
+            elif field.name == "intro_banner_text":
+                val = "Hayallerine giden yolda seninleyiz!"
+            elif field.name == "mid_quote_text":
+                val = "Bugün attığın her adım yarının büyük başarısını kurar."
+            elif field.name == "mid_quote_author":
+                val = "Eğitim Kadromuz"
+            else:
+                val = f"Örnek {field.label}"
+        sample_text_fields[field.name] = val[: field.max_chars]
+
+    sample_shared_params: dict[str, Any] = {}
+    for sfield in manifest.shared_fields:
+        if sfield.default is not None:
+            sample_shared_params[sfield.name] = sfield.default
+        elif sfield.type == "json" and sfield.placeholder:
+            sample_shared_params[sfield.name] = sfield.placeholder
+        elif sfield.type in ("text", "textarea") and sfield.placeholder:
+            sample_shared_params[sfield.name] = sfield.placeholder
+
+    effective_overlay: Literal["themed", "clean"] = (
+        overlay_mode
+        if overlay_mode is not None
+        else ("clean" if background_image_path else "themed")
+    )
+    layout_overrides: dict[str, Any] = {
+        "version": 1,
+        "themeVariant": theme,
+        "overlayMode": effective_overlay,
+        "logoTone": "light" if theme == "navy" else "dark",
+        "fontPreset": "poster" if manifest.code == "exam_schedule_post" else "modern",
+        "designVariant": (
+            "center_stage" if manifest.code == "exam_schedule_post" else "top_hero"
+        ),
+    }
+
+    brand_props = build_brand_props(branch)
+    props: dict[str, Any] = {
+        "concept_code": manifest.code,
+        "shared_params": sample_shared_params,
+        "text_fields": sample_text_fields,
+        "brand_props": brand_props,
+        "layout_overrides": layout_overrides,
+    }
+    if background_image_path:
+        props["background_image"] = background_image_path
+    return props
+
+
+def _pick_sample_branch(conn: sqlite3.Connection) -> BranchAccount:
+    branches = list_branches(conn, active_only=True)
+    if not branches:
+        branches = list_branches(conn, active_only=False)
+    if branches:
+        return branches[0]
+    now = datetime.now(timezone.utc)
+    return BranchAccount(
+        id=0,
+        slug="ornek-sube",
+        handle="orneksube",
+        display_name="Örnek Eğitim Kurumu Şubesi",
+        city="İstanbul",
+        district="Kadıköy",
+        phone="0216 000 00 00",
+        phone_primary="0216 000 00 00",
+        application_url="www.ornekegitim.com.tr",
+        brand_tagline="Türkiye’nin eğitim markası",
+        primary_color="#071A52",
+        secondary_color="#FFD400",
+        font_family="Inter",
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+@router.get("/previews/{concept_code}/{filename:path}")
+def api_serve_preview_file(
+    concept_code: str,
+    filename: str,
+    ctx: AppContext = Depends(get_ctx),
+) -> FileResponse:
+    """Üretilmiş örnek prova görsel/videosunu path-traversal korumasıyla sunar."""
+    candidate = _resolve_preview_target(ctx, concept_code, filename)
+    if candidate.suffix.lower() not in _VALID_PREVIEW_EXTENSIONS:
+        raise HTTPException(status_code=403, detail="Yetkisiz önizleme dosyası.")
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Örnek önizleme dosyası bulunamadı.")
+
+    return FileResponse(
+        path=candidate,
+        media_type=_guess_media_type(candidate),
+        filename=candidate.name,
+    )
+
+
+@router.post("/templates/{concept_code}/sample-preview")
+async def api_generate_template_sample_preview(
+    concept_code: str,
+    request: Request,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Gerçekçi yerel örnek veriyle Remotion üzerinden örnek JPG veya MP4+poster üretir."""
+    raw_body = await request.body()
+    req_params = SamplePreviewRequest()
+    if raw_body.strip():
+        try:
+            req_params = SamplePreviewRequest.model_validate(json.loads(raw_body))
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Geçersiz örnek prova parametreleri: {exc}",
+            ) from exc
+
+    clean_code = _validate_concept_code_path(concept_code)
+    with open_db(ctx) as conn:
+        try:
+            tpl = get_template(conn, clean_code)
+        except TemplateNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        manifest = parse_template_manifest(tpl)
+        sample_branch = _pick_sample_branch(conn)
+
+    pool_files = list_concept_backgrounds(clean_code, backgrounds_dir=ctx.backgrounds_dir)
+    sample_bg_path = str(pool_files[0]) if pool_files else None
+    props = _build_sample_preview_data(
+        manifest,
+        sample_branch,
+        theme=req_params.theme,
+        overlay_mode=req_params.overlay_mode,
+        background_image_path=sample_bg_path,
+    )
+
+    concept_preview_dir = (ctx.previews_dir / clean_code).resolve()
+    previews_root = ctx.previews_dir.resolve()
+    if not concept_preview_dir.is_relative_to(previews_root):
+        raise HTTPException(status_code=403, detail="Yetkisiz önizleme dizini.")
+    concept_preview_dir.mkdir(parents=True, exist_ok=True)
+
+    dummy_job = ContentJob(
+        id=0,
+        batch_id=0,
+        branch_id=sample_branch.id,
+        status=JobStatus.METIN_HAZIR,
+        text_fields=props["text_fields"],
+        background_image_path=sample_bg_path,
+        layout_overrides_json=json.dumps(props["layout_overrides"], ensure_ascii=False),
+    )
+
+    renderer = ctx.render_worker.renderer
+    is_video_tpl = manifest.media_type in (MediaType.REELS, MediaType.VIDEO_STORY)
+    try:
+        if is_video_tpl:
+            video_out = concept_preview_dir / "sample.mp4"
+            poster_out = concept_preview_dir / "poster.jpg"
+            # 4 saniyelik hızlı örnek Reels (0-119 kare @ 30fps) + 45. kare poster
+            renderer.render(
+                job=dummy_job,
+                template=tpl,
+                props=props,
+                output_path=video_out,
+                frame_range="0-119",
+            )
+            renderer.render_still_frame(
+                job=dummy_job,
+                template=tpl,
+                props=props,
+                output_path=poster_out,
+                frame=45,
+            )
+            primary_size = video_out.stat().st_size if video_out.is_file() else 0
+            poster_size = poster_out.stat().st_size if poster_out.is_file() else 0
+        else:
+            jpg_out = concept_preview_dir / "sample.jpg"
+            renderer.render(
+                job=dummy_job,
+                template=tpl,
+                props=props,
+                output_path=jpg_out,
+            )
+            primary_size = jpg_out.stat().st_size if jpg_out.is_file() else 0
+            poster_size = primary_size
+    except RenderError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    with open_db(ctx) as conn:
+        refreshed_tpl = get_template(conn, clean_code)
+        serialized = _serialize_template(conn, ctx, refreshed_tpl)
+
+    return JSONResponse(
+        content={
+            "ok": True,
+            "concept_code": clean_code,
+            "aspect_ratio": serialized["aspect_ratio"],
+            "preview_url": serialized["preview_url"],
+            "sample_preview_url": serialized["sample_preview_url"],
+            "sample_video_url": serialized["sample_video_url"],
+            "size_bytes": primary_size,
+            "poster_size_bytes": poster_size,
+            "template": serialized,
+        }
+    )
 
 
 @router.get("/templates/{concept_code}/backgrounds")
@@ -1123,6 +1617,129 @@ def api_approve_all_batch_jobs(
     )
 
 
+@router.get("/batches/{batch_id}/export.zip")
+def api_export_batch_zip(
+    batch_id: int,
+    include_rendered: bool = Query(default=False),
+    ctx: AppContext = Depends(get_ctx),
+) -> FileResponse:
+    """Belirli bir partinin onaylı/paylaşılmış (opsiyonel render edilmiş) işlerini ZIP olarak indirir."""
+    allowed_statuses: set[JobStatus] = {JobStatus.ONAYLANDI, JobStatus.PAYLASILDI}
+    if include_rendered:
+        allowed_statuses.add(JobStatus.RENDER_EDILDI)
+
+    with open_db(ctx) as conn:
+        batch, _template, _manifest = _load_batch_and_manifest(conn, batch_id)
+        job_items = _load_batch_jobs(conn, batch_id)
+
+    records: list[ExportJobRecord] = []
+    for item in job_items:
+        job: ContentJob = item["job"]
+        branch: BranchAccount = item["branch"]
+        if job.status not in allowed_statuses or job.id is None:
+            continue
+        records.append(
+            ExportJobRecord(
+                job_id=job.id,
+                branch_slug=branch.slug,
+                branch_name=branch.display_name,
+                branch_handle=branch.handle or "",
+                concept_code=batch.concept_code,
+                target_date=str(batch.target_date),
+                status=job.status.value,
+                media_path=job.output_media_path,
+                caption=job.caption or "",
+                hashtags=list(job.hashtags or []),
+                text_fields=dict(job.text_fields or {}),
+                published_at=_iso_or_none(job.published_at),
+            )
+        )
+
+    safe_concept = sanitize_archive_segment(batch.concept_code, fallback="konsept")
+    ymd = compact_date_str(batch.target_date)
+    archive_filename = f"parti-{batch.id}-{safe_concept}-{ymd}.zip"
+    empty_msg = (
+        "Bu partide indirilebilir (Onaylandı, Paylaşıldı veya Render Edildi) durumunda iş bulunamadı."
+        if include_rendered
+        else "Bu partide henüz onaylanmış veya paylaşılmış iş bulunamadı. Render edilenleri de indirmek için 'Render edilenleri de dahil et' seçeneğini işaretleyebilirsiniz."
+    )
+
+    try:
+        result = build_distribution_zip(
+            records,
+            exports_dir=ctx.exports_dir,
+            base_dir=ctx.base_dir,
+            archive_filename=archive_filename,
+            empty_message=empty_msg,
+        )
+    except ExportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    return FileResponse(
+        path=result.temp_path,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{result.filename}"',
+        },
+        background=BackgroundTask(cleanup_temp_file, result.temp_path),
+    )
+
+
+@router.post("/batches/{batch_id}/mark-published-all")
+def api_mark_published_all_batch_jobs(
+    batch_id: int,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Partideki yalnızca ONAYLANDI durumundaki işleri durum makinesine uyarak PAYLASILDI yapar."""
+    updated_job_ids: list[int] = []
+    skipped_reasons: list[dict[str, Any]] = []
+
+    with open_db(ctx) as conn:
+        _load_batch_and_manifest(conn, batch_id)
+        job_items = _load_batch_jobs(conn, batch_id)
+
+        for item in job_items:
+            job: ContentJob = item["job"]
+            branch: BranchAccount = item["branch"]
+            if job.id is None:
+                continue
+            if job.status == JobStatus.ONAYLANDI:
+                perform_mark_published(conn, ctx, job.id)
+                updated_job_ids.append(job.id)
+            else:
+                if job.status == JobStatus.PAYLASILDI:
+                    reason = "Zaten paylaşıldı durumunda."
+                elif job.status == JobStatus.RENDER_EDILDI:
+                    reason = "Henüz onaylanmadı (ONAYLANDI bekleniyor)."
+                else:
+                    reason = (
+                        f"Mevcut durum ({status_label(job.status)}) paylaşıldı "
+                        "işaretlemeye uygun değil."
+                    )
+                skipped_reasons.append(
+                    {
+                        "job_id": job.id,
+                        "branch_name": branch.display_name,
+                        "status": job.status.value,
+                        "reason": reason,
+                    }
+                )
+
+        payload = _build_batch_detail_payload(conn, ctx, batch_id)
+
+    return JSONResponse(
+        content={
+            "ok": True,
+            "batch_id": batch_id,
+            "updated_count": len(updated_job_ids),
+            "skipped_count": len(skipped_reasons),
+            "updated_job_ids": updated_job_ids,
+            "skipped_reasons": skipped_reasons,
+            **payload,
+        }
+    )
+
+
 @router.post("/batches/{batch_id}/jobs/{job_id}/save")
 def api_save_batch_job_text(
     batch_id: int,
@@ -1233,6 +1850,143 @@ def api_retry_batch_job(
     )
 
 
+@router.post("/batches/{batch_id}/jobs/{job_id}/reel-settings")
+def api_update_reel_job_settings(
+    batch_id: int,
+    job_id: int,
+    payload: ReelJobSettingsRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Reels işinde tema, giydirme, logo tonu, font ve 9:16 havuz görselini günceller."""
+    with open_db(ctx) as conn:
+        batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
+        row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
+            (job_id, batch_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"İş bulunamadı (job_id={job_id}).")
+
+        job = ContentJob.from_row(row)
+        if job.status in (JobStatus.RENDER_KUYRUKTA, JobStatus.PAYLASILDI):
+            raise HTTPException(
+                status_code=409,
+                detail="Render kuyruğundaki veya paylaşılmış iş güncellenemez.",
+            )
+
+        existing_parsed = parse_layout_overrides(job.layout_overrides_json)
+        merged_dict: dict[str, Any] = (
+            existing_parsed.model_dump(mode="json", exclude_none=True)
+            if existing_parsed is not None
+            else {"version": 1}
+        )
+        if payload.theme_variant is not None:
+            merged_dict["themeVariant"] = payload.theme_variant
+        if payload.overlay_mode is not None:
+            merged_dict["overlayMode"] = payload.overlay_mode
+        if payload.logo_tone is not None:
+            merged_dict["logoTone"] = payload.logo_tone
+        if payload.font_preset is not None:
+            merged_dict["fontPreset"] = payload.font_preset
+
+        try:
+            validated = LayoutOverrides.model_validate(merged_dict)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=f"Geçersiz Reels ayarları: {exc}") from exc
+
+        new_overrides_json = json.dumps(
+            validated.model_dump(mode="json", exclude_none=True),
+            ensure_ascii=False,
+        )
+        now = datetime.now(timezone.utc)
+
+        try:
+            if payload.selected_local_filename is not None:
+                cleaned_bg = payload.selected_local_filename.strip()
+                if cleaned_bg:
+                    bind_manual_background_for_job(
+                        conn,
+                        job_id=job_id,
+                        concept_code=batch.concept_code,
+                        image_path=cleaned_bg,
+                        selection_source="manual_pool",
+                        backgrounds_dir=ctx.backgrounds_dir,
+                    )
+                else:
+                    with conn:
+                        conn.execute(
+                            "UPDATE content_jobs SET background_image_path = NULL WHERE id = ?",
+                            (job_id,),
+                        )
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        with conn:
+            conn.execute(
+                """
+                UPDATE content_jobs
+                SET layout_overrides_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_overrides_json, now.isoformat(), job_id),
+            )
+
+        if payload.enqueue:
+            refreshed_row = conn.execute(
+                "SELECT * FROM content_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            working = ContentJob.from_row(refreshed_row)
+            if working.status in (JobStatus.RENDER_EDILDI, JobStatus.ONAYLANDI):
+                working = working.transition_to(
+                    JobStatus.REVIZE_GEREKLI,
+                    by_operator=True,
+                    note="Reels görsel ayarları güncellendi.",
+                    now=now,
+                )
+            if working.status in (JobStatus.REVIZE_GEREKLI, JobStatus.HATA, JobStatus.TASLAK):
+                working = working.transition_to(
+                    JobStatus.METIN_HAZIR,
+                    note="Reels yeniden render için hazırlandı.",
+                    now=now,
+                )
+            history_payload = [e.model_dump(mode="json") for e in working.status_history]
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE content_jobs
+                    SET status = ?, status_history = ?, error_message = NULL,
+                        error_log = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        working.status.value,
+                        json.dumps(history_payload, ensure_ascii=False),
+                        now.isoformat(),
+                        job_id,
+                    ),
+                )
+            ctx.render_worker.enqueue_job(conn, job_id, by_operator=True, now=now)
+
+        final_row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        updated_job = ContentJob.from_row(final_row)
+        branch = get_branch(conn, updated_job.branch_id)
+        job_items = _load_batch_jobs(conn, batch_id)
+        summary = _compute_queue_summary(job_items)
+        serialized = _serialize_batch_job(updated_job, branch, manifest, batch, ctx)
+
+    return JSONResponse(
+        content={
+            "ok": True,
+            "job": serialized,
+            "queue_summary": summary,
+        }
+    )
+
+
 # ---------------------------------------------------------------------------
 # 4. Şubeler CRUD
 # ---------------------------------------------------------------------------
@@ -1326,3 +2080,172 @@ def api_toggle_branch_active(
             "branch": _serialize_branch(updated, ctx),
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. Google AI Görsel Üretim ve Düzenleme (/api/v1/ai/...)
+# ---------------------------------------------------------------------------
+
+
+class AIBackgroundGenerateRequest(BaseModel):
+    """Şablon farkındalıklı 4:5 AI arka plan üretim isteği."""
+
+    concept_code: str
+    layout: str
+    theme: str
+    user_idea_tr: str = ""
+    count: int = Field(default=1, ge=1, le=4)
+    custom_prompt: str | None = None
+
+
+class AIBackgroundEditRequest(BaseModel):
+    """Mevcut AI taslak arka plan görselini Türkçe talimatla revize etme isteği."""
+
+    draft_id: str
+    instruction_tr: str
+    concept_code: str
+    layout: str
+    theme: str
+
+
+class AISaveDraftToPoolRequest(BaseModel):
+    """Onaylanan AI taslağını konsept arka plan havuzuna kaydetme isteği."""
+
+    draft_id: str
+    concept_code: str
+    layout: str
+    theme: str
+    label: str | None = None
+
+
+def _resolve_ai_drafts_dir(ctx: AppContext) -> Path | None:
+    if ctx.settings.ai_drafts_dir != app_config.AI_DRAFTS_DIR:
+        return ctx.settings.ai_drafts_dir
+    if ctx.base_dir != app_config.BASE_DIR:
+        return ctx.base_dir / "data" / "tmp" / "ai_drafts"
+    return None
+
+
+@router.get("/ai/status")
+def api_get_ai_status(
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Google AI yapılandırma durumunu, aktif metin sağlayıcısını ve varsayılan arayüzü döndürür."""
+    return JSONResponse(content=get_ai_status(ctx.settings))
+
+
+@router.post("/ai/backgrounds/generate")
+def api_generate_ai_backgrounds(
+    payload: AIBackgroundGenerateRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """4:5 şablon farkındalıklı arka plan taslak görselleri üretir."""
+    try:
+        candidates = generate_background_candidates(
+            concept_code=payload.concept_code,
+            layout=payload.layout,
+            theme=payload.theme,
+            user_idea_tr=payload.user_idea_tr,
+            count=payload.count,
+            custom_prompt=payload.custom_prompt,
+            settings=ctx.settings,
+            drafts_dir=_resolve_ai_drafts_dir(ctx),
+            templates_dir=ctx.templates_dir,
+        )
+    except GoogleAIConfigError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    except GoogleAIValidationError as exc:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+    except GoogleAIExternalError as exc:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+    return JSONResponse(
+        content={
+            "ok": True,
+            "candidates": candidates,
+        }
+    )
+
+
+@router.post("/ai/backgrounds/edit")
+def api_edit_ai_background(
+    payload: AIBackgroundEditRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Mevcut AI taslak görselini kompozisyonu koruyarak revize eder."""
+    try:
+        candidate = edit_background_draft(
+            draft_id=payload.draft_id,
+            instruction_tr=payload.instruction_tr,
+            concept_code=payload.concept_code,
+            layout=payload.layout,
+            theme=payload.theme,
+            settings=ctx.settings,
+            drafts_dir=_resolve_ai_drafts_dir(ctx),
+            templates_dir=ctx.templates_dir,
+        )
+    except GoogleAIConfigError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    except GoogleAIDraftNotFoundError as exc:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+    except GoogleAIValidationError as exc:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+    except GoogleAIExternalError as exc:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+    return JSONResponse(
+        content={
+            "ok": True,
+            "candidate": candidate,
+        }
+    )
+
+
+@router.get("/ai/drafts/{draft_id:path}")
+def api_get_ai_draft(
+    draft_id: str,
+    ctx: AppContext = Depends(get_ctx),
+) -> FileResponse:
+    """Geçici AI taslak PNG dosyasını path-traversal korumasıyla sunar."""
+    try:
+        draft_path = resolve_draft_path(
+            draft_id,
+            drafts_dir=_resolve_ai_drafts_dir(ctx),
+            settings=ctx.settings,
+            must_exist=True,
+        )
+    except GoogleAIValidationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except GoogleAIDraftNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return FileResponse(
+        path=draft_path,
+        media_type="image/png",
+        filename=draft_path.name,
+    )
+
+
+@router.post("/ai/backgrounds/save-to-pool")
+def api_save_ai_draft_to_pool(
+    payload: AISaveDraftToPoolRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """AI taslağını `parse_background_preset` uyumlu dosya adıyla konsept havuzuna kaydeder."""
+    try:
+        saved = save_draft_to_pool(
+            draft_id=payload.draft_id,
+            concept_code=payload.concept_code,
+            layout=payload.layout,
+            theme=payload.theme,
+            label=payload.label,
+            drafts_dir=_resolve_ai_drafts_dir(ctx),
+            backgrounds_dir=ctx.backgrounds_dir,
+            settings=ctx.settings,
+        )
+    except GoogleAIDraftNotFoundError as exc:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+    except GoogleAIValidationError as exc:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    return JSONResponse(content=saved)

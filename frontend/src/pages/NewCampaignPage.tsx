@@ -661,8 +661,11 @@ export function NewCampaignPage() {
           {selectedTemplate && (
             <div className="space-y-3">
               <div>
-                <h3 className="text-sm font-medium tracking-tight text-foreground">
-                  {selectedTemplate.name}
+                <h3
+                  className="text-sm font-medium tracking-tight text-foreground"
+                  title={selectedTemplate.name}
+                >
+                  {formatTemplateCardTitle(selectedTemplate.name)}
                 </h3>
                 {selectedTemplate.description && (
                   <p className="mt-1 text-xs leading-relaxed text-muted-foreground">

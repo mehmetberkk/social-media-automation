@@ -1220,3 +1220,105 @@ def test_ollama_provider_rejects_placeholder_ana_baslik_and_raw_topic_caption(
     )
     assert saved_fail.status == JobStatus.HATA
     assert saved_fail.error_log is not None and "Ana Başlık" in saved_fail.error_log
+
+
+def test_structured_prompts_include_branch_profile_and_all_five_concepts(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    from app.services.variation_agent import _build_structured_variation_prompts
+
+    sync_templates(db_conn, TEMPLATES_DIR)
+    branch = _create_sample_branches(db_conn, tmp_path, count=1)[0]
+
+    for concept_code in (
+        "brand_overlay_post",
+        "editorial_card_post",
+        "scholarship_exam_post",
+        "exam_schedule_post",
+        "branded_reel_video",
+    ):
+        manifest = ConceptManifest.model_validate(
+            get_template(db_conn, concept_code).manifest
+        )
+        system_prompt, user_prompt = _build_structured_variation_prompts(
+            branch=branch,
+            manifest=manifest,
+            shared_params={"exam_name": "2027 Bursluluk Sınavı"},
+            avoid_texts=(),
+            attempt=1,
+            retry_reason=None,
+        )
+        payload = json.loads(user_prompt)
+        assert concept_code in system_prompt
+        assert payload["branch_context"]["city"] == branch.city
+        assert payload["branch_context"]["district"] == branch.district
+        assert payload["branch_context"]["handle"] == branch.handle
+        assert payload["branch_context"]["has_phone"] is True
+        assert payload["branch_context"]["has_address"] is True
+        assert branch.phone_primary not in user_prompt
+        assert branch.address not in user_prompt
+        assert payload["branch_context"]["tone_notes"] == branch.tone_notes
+        assert "include_contact_block" in payload["caption_rules"]
+        assert len(payload["text_fields"]) >= 1
+        assert all("max_chars" in f for f in payload["text_fields"])
+
+
+def test_validate_variation_output_rejects_broken_turkish_and_leaks(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    from app.services.variation_agent import validate_variation_output
+
+    sync_templates(db_conn, TEMPLATES_DIR)
+    branch = _create_sample_branches(db_conn, tmp_path, count=1)[0]
+    manifest = ConceptManifest.model_validate(
+        get_template(db_conn, "brand_overlay_post").manifest
+    )
+
+    valid_base = VariationOutput(
+        text_fields={
+            "headline": "KADIKÖY'DE BAŞARIYA ODAKLAN!",
+            "subheadline": "Düzenli deneme analizi ve birebir rehberlikle sınav hedeflerine emin adımlarla ilerle.",
+            "caption_hook": "Kadıköy şubemizde erken kayıt dönemini kaçırmayın.",
+        },
+        caption_body=(
+            "Kadıköy şubemizde yeni dönem hazırlık grupları için kayıtlarımız başladı. "
+            "Detaylı bilgi almak ve kontenjan ayırtmak için şubemize başvurun."
+        ),
+        hashtags=["#kadikoy", "#yks2026"],
+        stock_query_en="students studying classroom",
+    )
+    validated = validate_variation_output(
+        valid_base,
+        manifest,
+        shared_params={},
+        branch=branch,
+        strict_turkish_quality=True,
+    )
+    assert validated.text_fields["headline"] == "KADIKÖY'DE BAŞARIYA ODAKLAN!"
+
+    bad_cases = [
+        ("hava suyunu hedef alan", {"headline": "Hava suyunu hedef alan sistem"}, {}),
+        ("ham telefon", {}, {"caption_body": "Detaylar için 0216 111 11 11 arayın. Hemen kayıt olun."}),
+        ("URL sızıntısı", {}, {"caption_body": "Başvurular https://ornek.edu.tr üzerinden alınır. Hemen katılın."}),
+        ("@handle sızıntısı", {}, {"caption_body": "Bizi @kadikoy_sube hesabından takip edin. Hemen bilgi alın."}),
+        ("tek cümle caption", {}, {"caption_body": "Kadıköy şubemizde yeni dönem kayıtları başladı."}),
+        ("yarım kesilmiş başlık", {"headline": "KADIKÖY'DE HEDEFİNE DOĞRU..."}, {}),
+        ("ton sıfatı kopyası", {"headline": branch.tone_notes}, {}),
+    ]
+    for _label, tf_override, top_override in bad_cases:
+        candidate = valid_base.model_copy(
+            update={
+                "text_fields": {**valid_base.text_fields, **tf_override},
+                **top_override,
+            }
+        )
+        with pytest.raises(VariationSchemaError):
+            validate_variation_output(
+                candidate,
+                manifest,
+                shared_params={},
+                branch=branch,
+                strict_turkish_quality=True,
+            )

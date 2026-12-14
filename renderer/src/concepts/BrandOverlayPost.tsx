@@ -1,52 +1,86 @@
 import React from "react";
 import { AbsoluteFill, Img } from "remotion";
 import { BranchLogoLockup } from "../shared/BranchLogoLockup";
-import { SafeZone } from "../shared/SafeZone";
 import {
   CAVEAT_FONT_STACK,
+  LOCAL_FONT_STACK,
   OSWALD_FONT_STACK,
   resolveFontFamily,
 } from "../shared/fonts";
 import {
   computeBlockStyle,
   computePhotoCropStyle,
+  resolveDesignVariant,
   resolveFontPreset,
   resolveThemeVariant,
 } from "../shared/layoutOverrides";
 import { useResolvedAssetSrc } from "../shared/resolveAssetSrc";
 import { getThemePalette } from "../shared/themePalette";
-import {
-  ConceptRenderProps,
-  getStringParam,
-} from "../types";
+import { ConceptRenderProps, getStringParam } from "../types";
 
-function getHeadlineFontSize(len: number): number {
-  if (len <= 28) return 82;
-  if (len <= 52) return 68;
-  return 54;
+const NAVY = "#071A52";
+const YELLOW = "#FFD400";
+const RED = "#D91E2A";
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace("#", "");
+  if (clean.length !== 6) return `rgba(7, 26, 82, ${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-function getSubheadlineFontSize(len: number): number {
-  if (len <= 70) return 30;
-  if (len <= 105) return 26;
-  return 22;
+function getHeadlineFontSize(len: number, compact = false): number {
+  if (compact) {
+    if (len <= 26) return 60;
+    if (len <= 48) return 48;
+    return 40;
+  }
+  if (len <= 28) return 80;
+  if (len <= 52) return 66;
+  return 52;
+}
+
+function getSubheadlineFontSize(len: number, compact = false): number {
+  if (compact) {
+    if (len <= 70) return 24;
+    if (len <= 110) return 21;
+    return 19;
+  }
+  if (len <= 70) return 29;
+  if (len <= 105) return 25;
+  return 21;
 }
 
 function renderHighlightedHeadline(
   text: string,
+  leadColor: string,
   accentColor: string,
 ): React.ReactNode {
   const words = text.trim().split(/\s+/).filter(Boolean);
-  if (words.length < 2) return text;
+  if (words.length < 2) {
+    return <span style={{ color: leadColor }}>{text}</span>;
+  }
   const accentCount = words.length >= 4 ? 2 : 1;
   const lead = words.slice(0, words.length - accentCount).join(" ");
   const tail = words.slice(words.length - accentCount).join(" ");
   return (
     <>
-      {lead}{" "}
+      <span style={{ color: leadColor }}>{lead}</span>{" "}
       <span style={{ color: accentColor }}>{tail}</span>
     </>
   );
+}
+
+function getFallbackGradient(theme: "navy" | "yellow" | "light"): string {
+  if (theme === "yellow") {
+    return "linear-gradient(155deg, #FFD400 0%, #FFE66D 55%, #F2C200 100%)";
+  }
+  if (theme === "light") {
+    return "linear-gradient(155deg, #F6F8FC 0%, #E7ECF5 55%, #DDE5F2 100%)";
+  }
+  return `linear-gradient(155deg, ${NAVY} 0%, #13317B 55%, #071A52 100%)`;
 }
 
 export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
@@ -56,6 +90,21 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
   background_image,
   layout_overrides,
 }) => {
+  const overrides = layout_overrides ?? null;
+  const designVariant = resolveDesignVariant(overrides);
+  const themeVariant = resolveThemeVariant(overrides);
+  const palette = getThemePalette(themeVariant);
+  const fontPreset = resolveFontPreset(overrides);
+  const overlayMode = overrides?.overlayMode ?? "clean";
+
+  const resolvedLogoTone: "light" | "dark" =
+    overrides?.logoTone === "light" || overrides?.logoTone === "dark"
+      ? overrides.logoTone
+      : palette.logoTone;
+
+  const showTextOverlay = overrides?.showTextOverlay !== false;
+  const showContactStrip = overrides?.showContactStrip !== false;
+
   const rawBgPath =
     (typeof background_image === "string" && background_image.trim()
       ? background_image.trim()
@@ -64,24 +113,11 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
     getStringParam(shared_params, "background_image") ||
     getStringParam(shared_params, "background_asset_path");
   const baseImageSrc = useResolvedAssetSrc(rawBgPath || undefined);
-  const photoCropStyle = computePhotoCropStyle(layout_overrides);
+  const cropStyle = computePhotoCropStyle(overrides);
 
-  const themeVariant = resolveThemeVariant(layout_overrides);
-  const palette = getThemePalette(themeVariant);
-  const isNavyTheme = themeVariant === "navy";
-  const isYellowTheme = themeVariant === "yellow";
-
-  const isCleanOverlay = layout_overrides?.overlayMode === "clean";
-  const showTextOverlay = layout_overrides?.showTextOverlay !== false;
-  const showContactStrip = layout_overrides?.showContactStrip !== false;
-  const effectiveLogoTone =
-    layout_overrides?.logoTone === "light"
-      ? "light"
-      : layout_overrides?.logoTone === "dark"
-        ? "dark"
-        : palette.logoTone;
-
-  const headline = (text_fields?.headline || "").trim().slice(0, 80);
+  const headline = (text_fields?.headline || "BAŞARIYA GİDEN YOLDA YERİNİZİ ALIN.")
+    .trim()
+    .slice(0, 80);
   const subheadline = (text_fields?.subheadline || "").trim().slice(0, 140);
 
   const phone = (brand_props.phone_primary || brand_props.phone || "").trim();
@@ -90,70 +126,234 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
     .map((v) => (v || "").trim())
     .filter(Boolean)
     .join(" / ");
-
   const contactItems = [phone, webUrl, locationText].filter(Boolean);
 
-  const fontFamily = resolveFontFamily(brand_props.font_family);
-  const fontPreset = resolveFontPreset(layout_overrides);
+  const baseFont = resolveFontFamily(brand_props.font_family);
   const isPosterOrEditorial =
     fontPreset === "poster" || fontPreset === "editorial";
   const isCaveatSubheadline = fontPreset === "editorial";
-  const headlineFontFamily = isPosterOrEditorial
-    ? OSWALD_FONT_STACK
-    : fontFamily;
+  const headlineFontFamily =
+    fontPreset === "modern" || isPosterOrEditorial ? OSWALD_FONT_STACK : baseFont;
   const subheadlineFontFamily = isCaveatSubheadline
     ? CAVEAT_FONT_STACK
-    : fontFamily;
-  const headlineFontWeight = isPosterOrEditorial ? 700 : 900;
-  const headlineLetterSpacing = isPosterOrEditorial ? 0.5 : -0.8;
-  const subheadlineFontSize =
-    getSubheadlineFontSize(subheadline.length) + (isCaveatSubheadline ? 6 : 0);
+    : fontPreset === "poster"
+      ? OSWALD_FONT_STACK
+      : LOCAL_FONT_STACK;
 
-  const topScrim = isNavyTheme
-    ? "linear-gradient(180deg, rgba(7, 26, 82, 0.88) 0%, rgba(7, 26, 82, 0.52) 34%, rgba(7, 26, 82, 0) 56%)"
-    : isYellowTheme
-      ? "linear-gradient(180deg, rgba(255, 212, 0, 0.72) 0%, rgba(255, 212, 0, 0.24) 24%, rgba(255, 212, 0, 0) 40%)"
-      : "linear-gradient(180deg, rgba(246, 248, 252, 0.74) 0%, rgba(246, 248, 252, 0.26) 24%, rgba(246, 248, 252, 0) 40%)";
+  const isNavyTheme = themeVariant === "navy";
+  const isYellowTheme = themeVariant === "yellow";
 
-  const bottomScrim = isNavyTheme
-    ? "linear-gradient(0deg, rgba(7, 26, 82, 0.94) 0%, rgba(7, 26, 82, 0.68) 28%, rgba(7, 26, 82, 0) 54%)"
-    : isYellowTheme
-      ? "linear-gradient(0deg, rgba(255, 212, 0, 0.78) 0%, rgba(255, 212, 0, 0.28) 20%, rgba(255, 212, 0, 0) 38%)"
-      : "linear-gradient(0deg, rgba(246, 248, 252, 0.80) 0%, rgba(246, 248, 252, 0.30) 20%, rgba(246, 248, 252, 0) 38%)";
+  const headlineLeadColor = isNavyTheme ? "#FFFFFF" : NAVY;
+  const headlineAccentColor = isNavyTheme ? YELLOW : RED;
+  const headlineTextShadow = isNavyTheme
+    ? "0 5px 18px rgba(0, 5, 32, 0.55)"
+    : "none";
 
-  const stripBg = isNavyTheme
-    ? "rgba(255, 255, 255, 0.14)"
+  const subheadlineRibbonBg = isYellowTheme ? NAVY : isNavyTheme ? YELLOW : NAVY;
+  const subheadlineRibbonColor = isYellowTheme
+    ? "#FFFFFF"
+    : isNavyTheme
+      ? NAVY
+      : "#FFFFFF";
+
+  const themedScrimColor = isNavyTheme
+    ? "rgba(7, 26, 82, 0.34)"
     : isYellowTheme
-      ? "rgba(7, 26, 82, 0.10)"
-      : "rgba(7, 26, 82, 0.07)";
-  const stripBorder = isNavyTheme
-    ? "1.5px solid rgba(255, 255, 255, 0.28)"
-    : "1.5px solid rgba(7, 26, 82, 0.22)";
-  const stripTextColor = isNavyTheme ? "#FFFFFF" : "#071A52";
-  const headlineAccentColor = isNavyTheme ? "#FFD400" : "#D91E2A";
-  const subheadlineRibbonBg = isNavyTheme ? "#FFD400" : "#071A52";
-  const subheadlineRibbonColor = isNavyTheme ? "#071A52" : "#FFFFFF";
+      ? "rgba(255, 212, 0, 0.26)"
+      : "rgba(246, 248, 252, 0.32)";
+
+  const scrimBaseRgb = isNavyTheme
+    ? "4, 14, 48"
+    : isYellowTheme
+      ? "255, 212, 0"
+      : "246, 248, 252";
+
+  const renderHeadline = (
+    align: "center" | "left",
+    compact = false,
+    maxWidth = 940,
+  ) => {
+    if (!showTextOverlay || !headline) return null;
+    return (
+      <div
+        data-editor-block="headline"
+        style={{
+          ...computeBlockStyle(overrides, "headline"),
+          width: "100%",
+          maxWidth,
+          textAlign: align,
+          fontFamily: headlineFontFamily,
+          fontSize: getHeadlineFontSize(headline.length, compact),
+          fontWeight: isPosterOrEditorial ? 800 : 900,
+          lineHeight: 1.05,
+          letterSpacing: isPosterOrEditorial ? 0.6 : -0.4,
+          textTransform: "uppercase",
+          textShadow: headlineTextShadow,
+          overflowWrap: "anywhere",
+          wordBreak: "break-word",
+          boxSizing: "border-box",
+        }}
+      >
+        {renderHighlightedHeadline(
+          headline,
+          headlineLeadColor,
+          headlineAccentColor,
+        )}
+      </div>
+    );
+  };
+
+  const renderSubheadline = (
+    align: "center" | "left",
+    compact = false,
+    maxWidth = 860,
+  ) => {
+    if (!showTextOverlay || !subheadline) return null;
+    const size =
+      getSubheadlineFontSize(subheadline.length, compact) +
+      (isCaveatSubheadline ? 6 : 0);
+    return (
+      <div
+        data-editor-block="subheadline"
+        style={{
+          ...computeBlockStyle(overrides, "subheadline"),
+          maxWidth,
+          textAlign: align,
+          backgroundColor: subheadlineRibbonBg,
+          color: subheadlineRibbonColor,
+          fontFamily: subheadlineFontFamily,
+          fontSize: size,
+          fontWeight: 700,
+          lineHeight: isCaveatSubheadline ? 1.18 : 1.28,
+          borderRadius: 12,
+          padding: compact ? "10px 20px" : "12px 26px",
+          boxSizing: "border-box",
+          boxShadow: isNavyTheme
+            ? "0 8px 20px rgba(0, 5, 32, 0.35)"
+            : "0 8px 20px rgba(7, 26, 82, 0.18)",
+          overflowWrap: "anywhere",
+          wordBreak: "break-word",
+        }}
+      >
+        {subheadline}
+      </div>
+    );
+  };
+
+  const renderContactStrip = (
+    align: "center" | "flex-start" = "center",
+    compact = false,
+  ) => {
+    if (!showContactStrip || contactItems.length === 0) return null;
+    return (
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: align,
+          gap: compact ? "6px 12px" : "8px 18px",
+          maxWidth: "100%",
+          padding: compact ? "8px 18px" : "10px 24px",
+          borderRadius: 999,
+          backgroundColor: isNavyTheme
+            ? "rgba(7, 26, 82, 0.90)"
+            : "rgba(7, 26, 82, 0.94)",
+          border: `2px solid ${YELLOW}`,
+          boxShadow: "0 8px 20px rgba(0, 0, 0, 0.25)",
+          boxSizing: "border-box",
+        }}
+      >
+        {contactItems.map((item, idx) => (
+          <React.Fragment key={`${item}-${idx}`}>
+            {idx > 0 ? (
+              <span
+                style={{
+                  color: YELLOW,
+                  fontWeight: 900,
+                  fontSize: compact ? 16 : 18,
+                  lineHeight: 1,
+                }}
+              >
+                •
+              </span>
+            ) : null}
+            <span
+              style={{
+                color: "#FFFFFF",
+                fontFamily: LOCAL_FONT_STACK,
+                fontSize: compact ? 17 : 19,
+                fontWeight: 700,
+                lineHeight: 1.2,
+                letterSpacing: 0.2,
+                overflowWrap: "anywhere",
+                wordBreak: "break-word",
+              }}
+            >
+              {item}
+            </span>
+          </React.Fragment>
+        ))}
+      </div>
+    );
+  };
+
+  const renderFooterLogo = (
+    align: "center" | "flex-start" = "center",
+    includeContact = true,
+    compact = true,
+  ) => (
+    <div
+      data-editor-block="footer_logo"
+      style={{
+        ...computeBlockStyle(overrides, "footer_logo"),
+        width: "100%",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: align,
+        justifyContent: "center",
+        gap: 14,
+        flexShrink: 0,
+      }}
+    >
+      {includeContact ? renderContactStrip(align, compact) : null}
+      <BranchLogoLockup
+        branch={{
+          ...brand_props,
+          name: brand_props.display_name,
+        }}
+        tone={resolvedLogoTone}
+        logoMaxHeight={compact ? 84 : 92}
+        compact={compact}
+        style={{ alignItems: align }}
+      />
+    </div>
+  );
 
   return (
     <AbsoluteFill
       style={{
+        width: 1080,
+        height: 1350,
         backgroundColor: palette.background,
-        fontFamily,
+        fontFamily: baseFont,
         overflow: "hidden",
       }}
     >
-      {/* Full-Canvas Background Photo */}
-      {baseImageSrc ? (
-        <div
-          data-editor-block="media_block"
-          style={{
-            position: "absolute",
-            inset: 0,
-            width: "100%",
-            height: "100%",
-            ...computeBlockStyle(layout_overrides, "media_block"),
-          }}
-        >
+      {/* Full-Canvas Background Photo (zIndex: 0) */}
+      <div
+        data-editor-block="media_block"
+        style={{
+          position: "absolute",
+          inset: 0,
+          width: "100%",
+          height: "100%",
+          overflow: "hidden",
+          zIndex: 0,
+          ...computeBlockStyle(overrides, "media_block"),
+        }}
+      >
+        {baseImageSrc ? (
           <Img
             src={baseImageSrc}
             style={{
@@ -161,177 +361,235 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
               height: "100%",
               objectFit: "cover",
               display: "block",
-              ...photoCropStyle,
+              ...cropStyle,
             }}
           />
-        </div>
+        ) : (
+          <div
+            style={{
+              width: "100%",
+              height: "100%",
+              background: getFallbackGradient(themeVariant),
+            }}
+          />
+        )}
+      </div>
+
+      {/* Optional themed veil and variant-specific readability scrims (zIndex: 1) */}
+      {overlayMode === "themed" ? (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 1,
+            backgroundColor: themedScrimColor,
+            pointerEvents: "none",
+          }}
+        />
       ) : null}
 
-      {/* Top & Bottom Theme-Aware Readability Scrims */}
-      {!isCleanOverlay ? (
+      {overlayMode === "themed" && designVariant === "top_hero" ? (
         <>
-          <AbsoluteFill
+          <div
             style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 460,
+              zIndex: 1,
+              background: `linear-gradient(180deg, rgba(${scrimBaseRgb}, 0.88) 0%, rgba(${scrimBaseRgb}, 0.48) 64%, rgba(${scrimBaseRgb}, 0) 100%)`,
               pointerEvents: "none",
-              background: topScrim,
             }}
           />
-          <AbsoluteFill
+          <div
             style={{
+              position: "absolute",
+              bottom: 0,
+              left: 0,
+              right: 0,
+              height: 360,
+              zIndex: 1,
+              background: `linear-gradient(0deg, rgba(${scrimBaseRgb}, 0.88) 0%, rgba(${scrimBaseRgb}, 0.44) 64%, rgba(${scrimBaseRgb}, 0) 100%)`,
               pointerEvents: "none",
-              background: bottomScrim,
             }}
           />
         </>
       ) : null}
 
-      <SafeZone
-        format="post"
-        style={{
-          justifyContent: "space-between",
-          alignItems: "center",
-          fontFamily,
-          zIndex: 10,
-        }}
-      >
-        {/* Top Corporate Headline & Subheadline */}
+      {overlayMode === "themed" && designVariant === "split_left" ? (
         <div
           style={{
-            width: "100%",
-            paddingTop: 8,
+            position: "absolute",
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: "64%",
+            zIndex: 1,
+            background: `linear-gradient(90deg, rgba(${scrimBaseRgb}, 0.90) 0%, rgba(${scrimBaseRgb}, 0.72) 76%, rgba(${scrimBaseRgb}, 0) 100%)`,
+            pointerEvents: "none",
+          }}
+        />
+      ) : null}
+
+      {overlayMode === "themed" && designVariant === "center_stage" ? (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 1,
+            background: `radial-gradient(circle at 50% 48%, rgba(${scrimBaseRgb}, 0.78) 0%, rgba(${scrimBaseRgb}, 0.45) 58%, rgba(${scrimBaseRgb}, 0.68) 100%)`,
+            pointerEvents: "none",
+          }}
+        />
+      ) : null}
+
+      {/* DESIGN VARIANT 1: TOP HERO (zIndex: 10, 60px SafeZone) */}
+      {designVariant === "top_hero" ? (
+        <div
+          style={{
+            position: "absolute",
+            inset: 60,
+            zIndex: 10,
             display: "flex",
             flexDirection: "column",
+            justifyContent: "space-between",
             alignItems: "center",
-            gap: 18,
-            flexShrink: 0,
           }}
         >
-          {showTextOverlay && headline ? (
+          <div
+            style={{
+              width: "100%",
+              paddingTop: 8,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 18,
+              flexShrink: 0,
+            }}
+          >
+            {renderHeadline("center", false, 940)}
+            {renderSubheadline("center", false, 880)}
+          </div>
+
+          {renderFooterLogo("center", true, true)}
+        </div>
+      ) : null}
+
+      {/* DESIGN VARIANT 2: SPLIT LEFT (Left 55% content, right 45% open photo) */}
+      {designVariant === "split_left" ? (
+        <div
+          style={{
+            position: "absolute",
+            inset: 60,
+            zIndex: 10,
+            display: "flex",
+            flexDirection: "column",
+            justifyContent: "space-between",
+          }}
+        >
+          <div
+            style={{
+              width: "55%",
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "flex-start",
+              justifyContent: "space-between",
+              gap: 20,
+            }}
+          >
             <div
-              data-editor-block="headline"
               style={{
                 width: "100%",
-                textAlign: "center",
-                color: palette.titleColor,
-                fontFamily: headlineFontFamily,
-                fontSize: getHeadlineFontSize(headline.length),
-                fontWeight: headlineFontWeight,
-                lineHeight: 1.06,
-                letterSpacing: headlineLetterSpacing,
-                textTransform: "uppercase",
-                textShadow: isNavyTheme
-                  ? "0 3px 14px rgba(0, 5, 32, 0.55)"
-                  : "none",
-                overflowWrap: "anywhere",
-                wordBreak: "break-word",
-                boxSizing: "border-box",
-                ...computeBlockStyle(layout_overrides, "headline"),
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "flex-start",
+                gap: 20,
+                paddingTop: 18,
               }}
             >
-              {renderHighlightedHeadline(headline, headlineAccentColor)}
+              {renderHeadline("left", true, 520)}
+              {renderSubheadline("left", true, 520)}
             </div>
-          ) : null}
 
-          {showTextOverlay && subheadline ? (
-            <div
-              data-editor-block="subheadline"
-              style={{
-                maxWidth: "100%",
-                textAlign: "center",
-                backgroundColor: subheadlineRibbonBg,
-                color: subheadlineRibbonColor,
-                fontFamily: subheadlineFontFamily,
-                fontSize: subheadlineFontSize,
-                fontWeight: 700,
-                lineHeight: isCaveatSubheadline ? 1.18 : 1.28,
-                borderRadius: 10,
-                padding: "10px 22px",
-                boxSizing: "border-box",
-                boxShadow: isNavyTheme
-                  ? "0 6px 18px rgba(0, 5, 32, 0.35)"
-                  : "0 6px 18px rgba(7, 26, 82, 0.18)",
-                overflowWrap: "anywhere",
-                wordBreak: "break-word",
-                ...computeBlockStyle(layout_overrides, "subheadline"),
-              }}
-            >
-              {subheadline}
-            </div>
-          ) : null}
+            {renderFooterLogo("flex-start", true, true)}
+          </div>
         </div>
+      ) : null}
 
-        {/* Bottom Contact Strip + BranchLogoLockup */}
+      {/* DESIGN VARIANT 3: CENTER STAGE */}
+      {designVariant === "center_stage" ? (
         <div
-          data-editor-block="footer_logo"
           style={{
-            width: "100%",
+            position: "absolute",
+            inset: 60,
+            zIndex: 10,
             display: "flex",
             flexDirection: "column",
+            justifyContent: "space-between",
             alignItems: "center",
-            gap: 16,
-            flexShrink: 0,
-            ...computeBlockStyle(layout_overrides, "footer_logo"),
           }}
         >
-          {showContactStrip && contactItems.length > 0 ? (
-            <div
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: "8px 18px",
-                maxWidth: "100%",
-                padding: "10px 22px",
-                borderRadius: 999,
-                backgroundColor: stripBg,
-                border: stripBorder,
-                boxSizing: "border-box",
-              }}
-            >
-              {contactItems.map((item, idx) => (
-                <React.Fragment key={`${item}-${idx}`}>
-                  {idx > 0 ? (
-                    <span
-                      style={{
-                        color: palette.accentColor,
-                        fontWeight: 900,
-                        fontSize: 18,
-                        lineHeight: 1,
-                      }}
-                    >
-                      •
-                    </span>
-                  ) : null}
-                  <span
-                    style={{
-                      color: stripTextColor,
-                      fontSize: 18,
-                      fontWeight: 700,
-                      lineHeight: 1.2,
-                      letterSpacing: 0.2,
-                      overflowWrap: "anywhere",
-                      wordBreak: "break-word",
-                    }}
-                  >
-                    {item}
-                  </span>
-                </React.Fragment>
-              ))}
-            </div>
-          ) : null}
+          <div style={{ minHeight: 32 }} />
 
-          <BranchLogoLockup
-            branch={{
-              ...brand_props,
-              name: brand_props.display_name,
+          <div
+            style={{
+              width: "100%",
+              maxWidth: 820,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 24,
             }}
-            tone={effectiveLogoTone}
-            logoMaxHeight={92}
-            compact
-          />
+          >
+            {renderHeadline("center", false, 820)}
+            {renderSubheadline("center", false, 780)}
+          </div>
+
+          {renderFooterLogo("center", true, true)}
         </div>
-      </SafeZone>
+      ) : null}
+
+      {/* DESIGN VARIANT 4: BOTTOM BAND */}
+      {designVariant === "bottom_band" ? (
+        <div
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            minHeight: "40%",
+            maxHeight: "48%",
+            zIndex: 10,
+            backgroundColor: hexToRgba(palette.background, 0.94),
+            borderTop: `6px solid ${isYellowTheme ? RED : YELLOW}`,
+            padding: "28px 60px 60px 60px",
+            display: "flex",
+            flexDirection: "column",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 16,
+            boxSizing: "border-box",
+            boxShadow: "0 -12px 32px rgba(0, 0, 0, 0.25)",
+          }}
+        >
+          <div
+            style={{
+              width: "100%",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 14,
+            }}
+          >
+            {renderHeadline("center", true, 920)}
+            {renderSubheadline("center", true, 880)}
+          </div>
+
+          {renderFooterLogo("center", true, true)}
+        </div>
+      ) : null}
     </AbsoluteFill>
   );
 };

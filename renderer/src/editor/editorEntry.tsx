@@ -21,6 +21,7 @@ import { createRoot } from "react-dom/client";
 import { BrandOverlayPost } from "../concepts/BrandOverlayPost";
 import { EditorialCardPost } from "../concepts/EditorialCardPost";
 import { ExamSchedulePost } from "../concepts/ExamSchedulePost";
+import { ScholarshipExamPost } from "../concepts/ScholarshipExamPost";
 import type { ConceptRenderProps } from "../types";
 import { StudioEditorApp } from "./StudioEditorApp";
 
@@ -28,6 +29,7 @@ const EDITOR_COMPOSITIONS: Record<string, React.FC<ConceptRenderProps>> = {
   EditorialCardPost,
   ExamSchedulePost,
   BrandOverlayPost,
+  ScholarshipExamPost,
 };
 
 function mountStudioEditor(): void {

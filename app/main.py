@@ -17,7 +17,8 @@ from pathlib import Path
 
 import uvicorn
 
-from app.web_app import create_app
+from app.config import Settings, get_settings
+from app.web_app import _STUDIO_INDEX_HTML, create_app
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -51,6 +52,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--no-browser",
         action="store_true",
         help="Pencere veya tarayıcı açmadan yalnızca sunucuyu başlat.",
+    )
+    parser.add_argument(
+        "--ui",
+        choices=("studio", "classic"),
+        default=None,
+        help="Açılış arayüzünü seç (varsayılan: DEFAULT_UI / studio).",
     )
     return parser.parse_args(argv)
 
@@ -186,14 +193,41 @@ def open_desktop_window(
     return "webbrowser"
 
 
+def resolve_launch_url(
+    base_url: str,
+    settings: Settings | None = None,
+    *,
+    ui_override: str | None = None,
+    studio_bundle_exists: bool | None = None,
+) -> str:
+    """Varsayılan açılış URL'ini (studio veya klasik /) yapılandırma ve bundle varlığına göre çözer."""
+    active_settings = settings or get_settings()
+    selected_ui = (ui_override or active_settings.default_ui or "studio").strip().lower()
+    has_studio = (
+        _STUDIO_INDEX_HTML.is_file()
+        if studio_bundle_exists is None
+        else studio_bundle_exists
+    )
+    clean_base = base_url.rstrip("/")
+    if selected_ui == "studio" and has_studio:
+        return f"{clean_base}/studio"
+    return f"{clean_base}/"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Uvicorn sunucusunu başlatır, hazır olmasını bekler ve kullanıcı penceresini açar."""
     args = parse_args(argv)
+    active_settings = get_settings()
     port = find_available_port(args.host, args.port)
     base_url = f"http://{args.host}:{port}"
+    launch_url = resolve_launch_url(
+        base_url,
+        active_settings,
+        ui_override=args.ui,
+    )
 
     config = uvicorn.Config(
-        create_app(),
+        create_app(settings=active_settings),
         host=args.host,
         port=port,
         log_level="info",
@@ -211,12 +245,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         server_thread.join(timeout=5.0)
         return 1
 
-    print(f"Yerel İçerik Stüdyosu çalışıyor: {base_url}")
+    print(f"Yerel İçerik Stüdyosu çalışıyor: {launch_url}")
 
     mode = "headless"
     if not args.no_browser:
         mode = open_desktop_window(
-            base_url,
+            launch_url,
             web_mode=args.web,
             native_mode=args.native,
         )

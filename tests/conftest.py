@@ -9,8 +9,21 @@ from pathlib import Path
 
 import pytest
 
+from app.config import get_settings
 from app.db.database import get_connection, init_db
 from app.db.models import JobStatus
+
+
+@pytest.fixture(autouse=True)
+def _isolate_test_llm_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Yerel .env içinde Gemini aktif olsa bile test koşularını varsayılan olarak mock sağlayıcıda izole eder."""
+    monkeypatch.setenv("STUDIO_LLM_PROVIDER", "mock")
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        get_settings.cache_clear()
 
 
 @pytest.fixture

@@ -1,6 +1,9 @@
 data/studio.db
 data/studio.db-wal
 data/studio.db-shm
+data/tmp/
+data/campaign_assets/
+data_backup_*/
 exports/
 .env
 renderer/node_modules/
@@ -13,5 +16,19 @@ screenshots/
 specs/
 plans/
 renderer/.verify_tmp/
-
 image_test/
+
+# Images & media
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.bmp
+*.ico
+*.tiff
+*.tif
+*.psd
+*.mp4
+*.mov
+*.avi

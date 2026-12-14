@@ -100,14 +100,14 @@
   "editor": {
     "enabled": true,
     "editable_blocks": ["headline", "subheadline", "media_block", "pill_tags", "footer_logo"],
-    "photo_orientation": "landscape",
+    "photo_orientation": "portrait",
     "default_stock_queries": [
       "high school student studying desk",
       "university library students studying",
       "teacher helping student classroom"
     ],
-    "target_frame_width": 820,
-    "target_frame_height": 514
+    "target_frame_width": 1080,
+    "target_frame_height": 1350
   },
   "reference_screenshots": [
     "screenshots/Ekran görüntüsü 2026-12-02 211559.png"

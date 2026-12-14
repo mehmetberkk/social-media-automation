@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Image as ImageIcon,
   Loader2,
+  PackageCheck,
   Play,
   RefreshCw,
   RotateCcw,
@@ -15,6 +16,8 @@ import {
 import {
   api,
   ApiError,
+  type AIBackgroundTheme,
+  type BackgroundPoolItem,
   type BatchDetailResponse,
   type BatchJob,
   type TextFieldSpec,
@@ -64,12 +67,53 @@ export function BatchDetailPage() {
   const [error, setError] = useState<string | null>(null)
 
   const [drafts, setDrafts] = useState<Record<number, JobDraft>>({})
-  const [busyBatchAction, setBusyBatchAction] = useState<'enqueue' | 'approve' | null>(null)
+  const [busyBatchAction, setBusyBatchAction] = useState<
+    'enqueue' | 'approve' | 'export' | 'publish-all' | null
+  >(null)
+  const [includeRenderedInZip, setIncludeRenderedInZip] = useState(false)
+  const [confirmBulkPublish, setConfirmBulkPublish] = useState(false)
+  const [batchNotice, setBatchNotice] = useState<{
+    text: string
+    tone: 'emerald' | 'rose'
+  } | null>(null)
   const [busyJobAction, setBusyJobAction] = useState<Record<number, string>>({})
   const [jobNotices, setJobNotices] = useState<Record<number, { text: string; tone: 'emerald' | 'rose' }>>({})
+  const [mediaCacheKeys, setMediaCacheKeys] = useState<Record<number, number>>({})
+  const [poolBackgrounds, setPoolBackgrounds] = useState<BackgroundPoolItem[]>([])
+  const [reelSettingsDrafts, setReelSettingsDrafts] = useState<
+    Record<
+      number,
+      {
+        theme_variant: AIBackgroundTheme
+        overlay_mode: 'themed' | 'clean'
+        selected_local_filename: string
+      }
+    >
+  >({})
 
   const draftsRef = useRef(drafts)
   draftsRef.current = drafts
+  const prevJobStatusRef = useRef<Record<number, string>>({})
+
+  const syncJobMediaCacheKeys = useCallback((jobs: BatchJob[]) => {
+    const updates: Record<number, number> = {}
+    const now = Date.now()
+    for (const job of jobs) {
+      const prevStatus = prevJobStatusRef.current[job.id]
+      if (
+        prevStatus &&
+        isJobInProgressStatus(prevStatus) &&
+        !isJobInProgressStatus(job.status) &&
+        job.media_url
+      ) {
+        updates[job.id] = now
+      }
+      prevJobStatusRef.current[job.id] = job.status
+    }
+    if (Object.keys(updates).length > 0) {
+      setMediaCacheKeys((prev) => ({ ...prev, ...updates }))
+    }
+  }, [])
 
   const syncDraftsFromDetail = useCallback((payload: BatchDetailResponse) => {
     setDrafts((prev) => {
@@ -77,6 +121,23 @@ export function BatchDetailPage() {
       for (const job of payload.jobs) {
         if (!prev[job.id] || !prev[job.id].dirty) {
           next[job.id] = buildDraftFromJob(job, payload.template.text_field_specs)
+        }
+      }
+      return next
+    })
+    setReelSettingsDrafts((prev) => {
+      const next = { ...prev }
+      for (const job of payload.jobs) {
+        if (!prev[job.id]) {
+          const ov = (job.layout_overrides ?? {}) as Record<string, unknown>
+          const themeRaw = String(ov.themeVariant ?? 'navy')
+          const overlayRaw = String(ov.overlayMode ?? 'themed')
+          next[job.id] = {
+            theme_variant:
+              themeRaw === 'yellow' || themeRaw === 'light' ? themeRaw : 'navy',
+            overlay_mode: overlayRaw === 'clean' ? 'clean' : 'themed',
+            selected_local_filename: job.background_filename ?? '',
+          }
         }
       }
       return next
@@ -98,6 +159,7 @@ export function BatchDetailPage() {
         const res = await api.getBatchDetail(numericBatchId)
         setDetail(res)
         syncDraftsFromDetail(res)
+        syncJobMediaCacheKeys(res.jobs)
       } catch (err) {
         if (!silent) {
           setError(err instanceof ApiError ? err.message : 'Parti bilgileri yüklenemedi.')
@@ -106,12 +168,32 @@ export function BatchDetailPage() {
         if (!silent) setLoading(false)
       }
     },
-    [numericBatchId, syncDraftsFromDetail],
+    [numericBatchId, syncDraftsFromDetail, syncJobMediaCacheKeys],
   )
 
   useEffect(() => {
     void fetchBatch(false)
   }, [fetchBatch])
+
+  const conceptCodeForPool = detail?.batch.concept_code ?? null
+  const isReelsBatch =
+    detail?.batch.media_type === 'REELS' || detail?.template.format === 'REELS'
+
+  useEffect(() => {
+    if (!conceptCodeForPool || !isReelsBatch) return
+    let cancelled = false
+    api
+      .listTemplateBackgrounds(conceptCodeForPool)
+      .then((res) => {
+        if (!cancelled) setPoolBackgrounds(res.backgrounds ?? [])
+      })
+      .catch(() => {
+        if (!cancelled) setPoolBackgrounds([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [conceptCodeForPool, isReelsBatch])
 
   const hasActiveRender = useMemo(() => {
     if (!detail) return false
@@ -185,6 +267,7 @@ export function BatchDetailPage() {
         jobs: res.jobs,
       })
       syncDraftsFromDetail(res)
+      syncJobMediaCacheKeys(res.jobs)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Render kuyruğuna alınamadı.')
     } finally {
@@ -204,8 +287,59 @@ export function BatchDetailPage() {
         jobs: res.jobs,
       })
       syncDraftsFromDetail(res)
+      syncJobMediaCacheKeys(res.jobs)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Toplu onay işlemi başarısız.')
+    } finally {
+      setBusyBatchAction(null)
+    }
+  }
+
+  const handleDownloadBatchZip = async () => {
+    if (!detail) return
+    setBusyBatchAction('export')
+    setBatchNotice(null)
+    try {
+      const url = api.buildBatchExportUrl(detail.batch.id, includeRenderedInZip)
+      const fallbackName = `parti-${detail.batch.id}-${detail.batch.concept_code}.zip`
+      const { filename } = await api.downloadZipArchive(url, fallbackName)
+      setBatchNotice({ text: `Dağıtım paketi indirildi: ${filename}`, tone: 'emerald' })
+    } catch (err) {
+      setBatchNotice({
+        text: err instanceof ApiError ? err.message : 'ZIP paketi indirilemedi.',
+        tone: 'rose',
+      })
+    } finally {
+      setBusyBatchAction(null)
+    }
+  }
+
+  const handleConfirmMarkPublishedAll = async () => {
+    if (!detail) return
+    setBusyBatchAction('publish-all')
+    setBatchNotice(null)
+    try {
+      const res = await api.markBatchPublishedAll(detail.batch.id)
+      setDetail({
+        batch: res.batch,
+        template: res.template,
+        queue_summary: res.queue_summary,
+        jobs: res.jobs,
+      })
+      syncDraftsFromDetail(res)
+      syncJobMediaCacheKeys(res.jobs)
+      setConfirmBulkPublish(false)
+      const skippedText =
+        res.skipped_count > 0 ? ` (${res.skipped_count} iş mevcut durumu nedeniyle atlandı.)` : ''
+      setBatchNotice({
+        text: `${res.updated_count} onaylı iş paylaşıldı olarak işaretlendi.${skippedText}`,
+        tone: 'emerald',
+      })
+    } catch (err) {
+      setBatchNotice({
+        text: err instanceof ApiError ? err.message : 'Toplu paylaşıldı işaretleme başarısız.',
+        tone: 'rose',
+      })
     } finally {
       setBusyBatchAction(null)
     }
@@ -235,11 +369,65 @@ export function BatchDetailPage() {
         ...prev,
         [job.id]: buildDraftFromJob(res.job, detail.template.text_field_specs),
       }))
+      syncJobMediaCacheKeys([res.job])
       setJobNotice(job.id, 'Metinler kaydedildi.', 'emerald')
     } catch (err) {
       setJobNotice(
         job.id,
         err instanceof ApiError ? err.message : 'Kaydedilemedi.',
+        'rose',
+      )
+    } finally {
+      setBusyJobAction((prev) => {
+        const copy = { ...prev }
+        delete copy[job.id]
+        return copy
+      })
+    }
+  }
+
+  const handleSaveAndRenderJob = async (job: BatchJob) => {
+    if (!detail) return
+    const draft = draftsRef.current[job.id]
+    if (!draft) return
+
+    setBusyJobAction((prev) => ({ ...prev, [job.id]: 'save-render' }))
+    try {
+      const saveRes = await api.saveBatchJobText(detail.batch.id, job.id, {
+        text_fields: draft.text_fields,
+        caption: draft.caption,
+      })
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              queue_summary: saveRes.queue_summary,
+              jobs: prev.jobs.map((j) => (j.id === job.id ? saveRes.job : j)),
+            }
+          : prev,
+      )
+      setDrafts((prev) => ({
+        ...prev,
+        [job.id]: buildDraftFromJob(saveRes.job, detail.template.text_field_specs),
+      }))
+      syncJobMediaCacheKeys([saveRes.job])
+
+      const retryRes = await api.retryBatchJob(detail.batch.id, job.id)
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              queue_summary: retryRes.queue_summary,
+              jobs: prev.jobs.map((j) => (j.id === job.id ? retryRes.job : j)),
+            }
+          : prev,
+      )
+      syncJobMediaCacheKeys([retryRes.job])
+      setJobNotice(job.id, 'Metinler kaydedildi ve yeniden render kuyruğuna alındı.', 'emerald')
+    } catch (err) {
+      setJobNotice(
+        job.id,
+        err instanceof ApiError ? err.message : 'Kaydetme veya render başlatma başarısız.',
         'rose',
       )
     } finally {
@@ -269,6 +457,7 @@ export function BatchDetailPage() {
         ...prev,
         [job.id]: buildDraftFromJob(res.job, detail.template.text_field_specs),
       }))
+      syncJobMediaCacheKeys([res.job])
       if (res.error) {
         setJobNotice(job.id, res.error, 'rose')
       } else {
@@ -278,6 +467,53 @@ export function BatchDetailPage() {
       setJobNotice(
         job.id,
         err instanceof ApiError ? err.message : 'Varyasyon yenilenemedi.',
+        'rose',
+      )
+    } finally {
+      setBusyJobAction((prev) => {
+        const copy = { ...prev }
+        delete copy[job.id]
+        return copy
+      })
+    }
+  }
+
+  const handleApplyReelSettings = async (job: BatchJob, enqueue: boolean) => {
+    if (!detail) return
+    const cfg = reelSettingsDrafts[job.id] ?? {
+      theme_variant: 'navy' as AIBackgroundTheme,
+      overlay_mode: 'themed' as const,
+      selected_local_filename: job.background_filename ?? '',
+    }
+    setBusyJobAction((prev) => ({ ...prev, [job.id]: 'reel-settings' }))
+    try {
+      const res = await api.updateReelJobSettings(detail.batch.id, job.id, {
+        theme_variant: cfg.theme_variant,
+        overlay_mode: cfg.overlay_mode,
+        selected_local_filename: cfg.selected_local_filename,
+        enqueue,
+      })
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              queue_summary: res.queue_summary,
+              jobs: prev.jobs.map((j) => (j.id === job.id ? res.job : j)),
+            }
+          : prev,
+      )
+      syncJobMediaCacheKeys([res.job])
+      setJobNotice(
+        job.id,
+        enqueue
+          ? 'Reels ayarları kaydedildi ve yeniden render kuyruğuna alındı.'
+          : 'Reels ayarları kaydedildi.',
+        'emerald',
+      )
+    } catch (err) {
+      setJobNotice(
+        job.id,
+        err instanceof ApiError ? err.message : 'Reels ayarları güncellenemedi.',
         'rose',
       )
     } finally {
@@ -304,6 +540,7 @@ export function BatchDetailPage() {
               }
             : prev,
         )
+        syncJobMediaCacheKeys([res.job])
         setJobNotice(job.id, 'Tekrar render kuyruğuna alındı.', 'emerald')
       } else {
         const res = await api.enqueueBatch(detail.batch.id, [job.id])
@@ -313,6 +550,7 @@ export function BatchDetailPage() {
           queue_summary: res.queue_summary,
           jobs: res.jobs,
         })
+        syncJobMediaCacheKeys(res.jobs)
         setJobNotice(job.id, 'Render kuyruğuna eklendi.', 'emerald')
       }
     } catch (err) {
@@ -376,6 +614,8 @@ export function BatchDetailPage() {
 
   const canEnqueue = summary.ready_count > 0
   const canApproveAll = summary.awaiting_approval_count > 0
+  const approvedOnlyCount = jobs.filter((job) => job.status === 'ONAYLANDI').length
+  const canBulkPublish = approvedOnlyCount > 0
 
   return (
     <div className="max-w-5xl space-y-6 overflow-visible pt-1">
@@ -415,54 +655,138 @@ export function BatchDetailPage() {
           </div>
 
           {/* Contextual header actions (strictly at most 1 filled primary button) */}
-          <div className="flex items-center gap-2">
-            {canEnqueue && canApproveAll && (
+          <div className="flex flex-col items-start gap-2 sm:items-end">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 size="md"
                 disabled={busyBatchAction !== null}
-                onClick={() => void handleApproveAll()}
+                onClick={() => void handleDownloadBatchZip()}
               >
-                {busyBatchAction === 'approve' ? (
+                {busyBatchAction === 'export' ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <CheckCheck className="h-4 w-4" />
+                  <Download className="h-4 w-4" />
                 )}
-                Tümünü Onayla
+                ZIP İndir
               </Button>
-            )}
 
-            {canEnqueue ? (
-              <Button
-                variant="primary"
-                size="md"
-                disabled={busyBatchAction !== null}
-                onClick={() => void handleEnqueueAll()}
-              >
-                {busyBatchAction === 'enqueue' ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Play className="h-4 w-4" />
-                )}
-                Render Kuyruğuna Al
-              </Button>
-            ) : canApproveAll ? (
-              <Button
-                variant="primary"
-                size="md"
-                disabled={busyBatchAction !== null}
-                onClick={() => void handleApproveAll()}
-              >
-                {busyBatchAction === 'approve' ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <CheckCheck className="h-4 w-4" />
-                )}
-                Tümünü Onayla
-              </Button>
-            ) : null}
+              {canBulkPublish && (
+                <Button
+                  variant="outline"
+                  size="md"
+                  disabled={busyBatchAction !== null}
+                  onClick={() => setConfirmBulkPublish((prev) => !prev)}
+                >
+                  {busyBatchAction === 'publish-all' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <PackageCheck className="h-4 w-4" />
+                  )}
+                  Onaylıları Paylaşıldı İşaretle
+                </Button>
+              )}
+
+              {canEnqueue && canApproveAll && (
+                <Button
+                  variant="outline"
+                  size="md"
+                  disabled={busyBatchAction !== null}
+                  onClick={() => void handleApproveAll()}
+                >
+                  {busyBatchAction === 'approve' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <CheckCheck className="h-4 w-4" />
+                  )}
+                  Tümünü Onayla
+                </Button>
+              )}
+
+              {canEnqueue ? (
+                <Button
+                  variant="primary"
+                  size="md"
+                  disabled={busyBatchAction !== null}
+                  onClick={() => void handleEnqueueAll()}
+                >
+                  {busyBatchAction === 'enqueue' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Play className="h-4 w-4" />
+                  )}
+                  Render Kuyruğuna Al
+                </Button>
+              ) : canApproveAll ? (
+                <Button
+                  variant="primary"
+                  size="md"
+                  disabled={busyBatchAction !== null}
+                  onClick={() => void handleApproveAll()}
+                >
+                  {busyBatchAction === 'approve' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <CheckCheck className="h-4 w-4" />
+                  )}
+                  Tümünü Onayla
+                </Button>
+              ) : null}
+            </div>
+
+            <label className="inline-flex cursor-pointer select-none items-center gap-1.5 text-[11px] text-muted-foreground hover:text-foreground">
+              <input
+                type="checkbox"
+                checked={includeRenderedInZip}
+                onChange={(e) => setIncludeRenderedInZip(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-border accent-zinc-900 dark:accent-zinc-100"
+              />
+              <span>Render edilenleri de dahil et</span>
+            </label>
           </div>
         </div>
+
+        {confirmBulkPublish && canBulkPublish && (
+          <div
+            role="dialog"
+            aria-label="Toplu paylaşıldı işaretleme onayı"
+            className="flex flex-col gap-3 rounded-lg border border-border-strong bg-surface px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="space-y-0.5">
+              <p className="text-xs font-medium text-foreground">
+                {approvedOnlyCount} onaylı işi paylaşıldı olarak işaretlemek istiyor musunuz?
+              </p>
+              <p className="text-[11px] text-muted-foreground">
+                Yalnızca <span className="font-mono">ONAYLANDI</span> durumundaki işler{' '}
+                <span className="font-mono">PAYLASILDI</span> durumuna geçirilir; diğer{' '}
+                {jobs.length - approvedOnlyCount} iş değiştirilmeden atlanır.
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyBatchAction !== null}
+                onClick={() => setConfirmBulkPublish(false)}
+              >
+                Vazgeç
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busyBatchAction !== null}
+                onClick={() => void handleConfirmMarkPublishedAll()}
+              >
+                {busyBatchAction === 'publish-all' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <PackageCheck className="h-3.5 w-3.5" />
+                )}
+                Onayla ve İşaretle
+              </Button>
+            </div>
+          </div>
+        )}
 
         {/* Thin Progress Bar (scaleX) */}
         <div className="max-w-md space-y-1.5">
@@ -485,6 +809,19 @@ export function BatchDetailPage() {
         </div>
       </div>
 
+      {batchNotice && (
+        <div
+          role="status"
+          className={
+            batchNotice.tone === 'rose'
+              ? 'rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2.5 text-xs text-status-rose'
+              : 'rounded-md border border-status-emerald/30 bg-status-emerald-bg px-3.5 py-2.5 text-xs text-status-emerald'
+          }
+        >
+          {batchNotice.text}
+        </div>
+      )}
+
       {error && (
         <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2.5 text-xs text-status-rose">
           {error}
@@ -499,8 +836,11 @@ export function BatchDetailPage() {
           const busyAction = busyJobAction[job.id]
           const isQueued = isJobInProgressStatus(job.status)
           const notice = jobNotices[job.id]
+          const versionToken = [job.updated_at || String(job.id), mediaCacheKeys[job.id]]
+            .filter(Boolean)
+            .join('-')
           const mediaSrc = job.media_url
-            ? `${job.media_url}?v=${encodeURIComponent(job.updated_at || String(job.id))}`
+            ? `${job.media_url}${job.media_url.includes('?') ? '&' : '?'}v=${encodeURIComponent(versionToken)}`
             : null
 
           return (
@@ -508,19 +848,43 @@ export function BatchDetailPage() {
               key={job.id}
               className="grid grid-cols-1 overflow-hidden rounded-lg border border-border bg-surface lg:grid-cols-[310px_minmax(0,1fr)]"
             >
-              {/* Left: 4:5 Preview */}
+              {/* Left: 4:5 or 9:16 Preview */}
               <div className="border-b border-border bg-elevated/50 lg:border-b-0 lg:border-r">
-                <div className="relative aspect-[4/5] w-full overflow-hidden bg-elevated">
+                <div
+                  className={`relative w-full overflow-hidden bg-elevated ${
+                    isReelsBatch ? 'aspect-[9/16]' : 'aspect-[4/5]'
+                  }`}
+                >
                   {mediaSrc ? (
-                    job.is_video ? (
-                      <video src={mediaSrc} controls className="h-full w-full object-cover" />
-                    ) : (
-                      <img
-                        src={mediaSrc}
-                        alt={`${job.branch_name} önizleme`}
-                        className="h-full w-full object-cover"
-                      />
-                    )
+                    <>
+                      {job.is_video || isReelsBatch ? (
+                        <video
+                          src={mediaSrc}
+                          poster={
+                            job.background_filename
+                              ? `/api/v1/backgrounds/${encodeURIComponent(batch.concept_code)}/${encodeURIComponent(job.background_filename)}`
+                              : `/api/v1/previews/${encodeURIComponent(batch.concept_code)}/poster.jpg`
+                          }
+                          controls
+                          playsInline
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <img
+                          src={mediaSrc}
+                          alt={`${job.branch_name} önizleme`}
+                          className="h-full w-full object-cover"
+                        />
+                      )}
+                      {isQueued && (
+                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background/70 backdrop-blur-[1px]">
+                          <Loader2 className="h-5 w-5 animate-spin text-status-amber" />
+                          <span className="text-xs font-medium text-foreground">
+                            Yeniden render ediliyor...
+                          </span>
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center text-muted-foreground">
                       {isQueued ? (
@@ -652,6 +1016,135 @@ export function BatchDetailPage() {
                     </div>
                   </div>
 
+                  {/* Reels Visual Settings (Theme, Overlay, 9:16 Local Pool) */}
+                  {isReelsBatch && (
+                    <div className="space-y-2.5 rounded-md border border-border bg-elevated/40 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-foreground">
+                          9:16 Reels Görsel &amp; Tema Ayarları
+                        </span>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={isQueued || Boolean(busyAction)}
+                          onClick={() => void handleApplyReelSettings(job, true)}
+                          className="h-7 px-2.5 text-[11px]"
+                        >
+                          {busyAction === 'reel-settings' ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <RotateCcw className="h-3 w-3" />
+                          )}
+                          Uygula &amp; Yeniden Render Al
+                        </Button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                        <div className="space-y-1">
+                          <label
+                            htmlFor={`job-${job.id}-reel-theme`}
+                            className="text-[11px] font-medium text-muted-foreground"
+                          >
+                            Tema
+                          </label>
+                          <select
+                            id={`job-${job.id}-reel-theme`}
+                            disabled={isQueued || Boolean(busyAction)}
+                            value={reelSettingsDrafts[job.id]?.theme_variant ?? 'navy'}
+                            onChange={(e) =>
+                              setReelSettingsDrafts((prev) => ({
+                                ...prev,
+                                [job.id]: {
+                                  ...(prev[job.id] ?? {
+                                    theme_variant: 'navy',
+                                    overlay_mode: 'themed',
+                                    selected_local_filename: job.background_filename ?? '',
+                                  }),
+                                  theme_variant: e.target.value as AIBackgroundTheme,
+                                },
+                              }))
+                            }
+                            className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground"
+                          >
+                            <option value="navy">Lacivert (navy)</option>
+                            <option value="yellow">Sarı (yellow)</option>
+                            <option value="light">Açık (light)</option>
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor={`job-${job.id}-reel-overlay`}
+                            className="text-[11px] font-medium text-muted-foreground"
+                          >
+                            Giydirme
+                          </label>
+                          <select
+                            id={`job-${job.id}-reel-overlay`}
+                            disabled={isQueued || Boolean(busyAction)}
+                            value={reelSettingsDrafts[job.id]?.overlay_mode ?? 'themed'}
+                            onChange={(e) =>
+                              setReelSettingsDrafts((prev) => ({
+                                ...prev,
+                                [job.id]: {
+                                  ...(prev[job.id] ?? {
+                                    theme_variant: 'navy',
+                                    overlay_mode: 'themed',
+                                    selected_local_filename: job.background_filename ?? '',
+                                  }),
+                                  overlay_mode: e.target.value as 'themed' | 'clean',
+                                },
+                              }))
+                            }
+                            className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground"
+                          >
+                            <option value="themed">Temalı</option>
+                            <option value="clean">Saf Giydirme</option>
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor={`job-${job.id}-reel-bg`}
+                            className="text-[11px] font-medium text-muted-foreground"
+                          >
+                            9:16 Havuz Görseli
+                          </label>
+                          <select
+                            id={`job-${job.id}-reel-bg`}
+                            disabled={isQueued || Boolean(busyAction)}
+                            value={
+                              reelSettingsDrafts[job.id]?.selected_local_filename ??
+                              job.background_filename ??
+                              ''
+                            }
+                            onChange={(e) =>
+                              setReelSettingsDrafts((prev) => ({
+                                ...prev,
+                                [job.id]: {
+                                  ...(prev[job.id] ?? {
+                                    theme_variant: 'navy',
+                                    overlay_mode: 'themed',
+                                    selected_local_filename: '',
+                                  }),
+                                  selected_local_filename: e.target.value,
+                                },
+                              }))
+                            }
+                            className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground"
+                          >
+                            <option value="">Otomatik / Tema Zemini</option>
+                            {poolBackgrounds.map((bg) => (
+                              <option key={bg.filename} value={bg.filename}>
+                                {bg.filename}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Card Actions */}
                   <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3.5">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -667,6 +1160,20 @@ export function BatchDetailPage() {
                           <Save className="h-3.5 w-3.5" />
                         )}
                         {draft.dirty ? 'Kaydet *' : 'Kaydet'}
+                      </Button>
+
+                      <Button
+                        variant={draft.dirty ? 'primary' : 'outline'}
+                        size="sm"
+                        disabled={isQueued || Boolean(busyAction)}
+                        onClick={() => void handleSaveAndRenderJob(job)}
+                      >
+                        {busyAction === 'save-render' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        )}
+                        {draft.dirty ? 'Kaydet ve Render Al' : 'Yeniden Render Al'}
                       </Button>
 
                       <Button

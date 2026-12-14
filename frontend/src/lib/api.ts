@@ -92,6 +92,7 @@ export interface StudioTemplate {
   name: string
   format: string
   media_type: string
+  aspect_ratio?: string
   width: number
   height: number
   duration_seconds: number | null
@@ -115,6 +116,20 @@ export interface StudioTemplate {
   required_brand_fields: string[]
   pool_count: number
   preview_url: string | null
+  sample_preview_url?: string | null
+  sample_video_url?: string | null
+}
+
+export interface TemplateSamplePreviewResponse {
+  ok: boolean
+  concept_code: string
+  aspect_ratio: string
+  preview_url: string | null
+  sample_preview_url: string | null
+  sample_video_url: string | null
+  size_bytes: number
+  poster_size_bytes: number
+  template: StudioTemplate
 }
 
 export interface BackgroundPreset {
@@ -150,6 +165,54 @@ export interface BackgroundDeleteResponse {
   concept_code: string
   count: number
   backgrounds: BackgroundPoolItem[]
+}
+
+export type AIBackgroundLayout =
+  | 'top_hero'
+  | 'split_left'
+  | 'center_stage'
+  | 'bottom_band'
+
+export type AIBackgroundTheme = 'navy' | 'yellow' | 'light'
+
+export interface AIStatusResponse {
+  configured: boolean
+  mode: string
+  text_model: string
+  image_model: string
+}
+
+export interface AIBackgroundCandidate {
+  draft_id: string
+  source_draft_id?: string
+  preview_url: string
+  prompt_used: string
+  layout: AIBackgroundLayout | string
+  theme: AIBackgroundTheme | string
+  concept_code: string
+  aspect_ratio?: string
+  model: string
+}
+
+export interface AIBackgroundGenerateResponse {
+  ok: boolean
+  candidates: AIBackgroundCandidate[]
+}
+
+export interface AIBackgroundEditResponse {
+  ok: boolean
+  candidate: AIBackgroundCandidate
+}
+
+export interface AISaveDraftToPoolResponse {
+  ok: boolean
+  draft_id: string
+  concept_code: string
+  filename: string
+  path: string
+  url: string
+  size_bytes: number
+  preset: BackgroundPreset | null
 }
 
 export interface BranchItem {
@@ -222,6 +285,8 @@ export interface BatchJob {
   download_url: string | null
   editor_url: string | null
   background_image_path: string | null
+  background_filename?: string | null
+  layout_overrides?: Record<string, unknown>
   is_video: boolean
   warnings: string[]
   error_message: string | null
@@ -254,6 +319,22 @@ export interface BatchDetailResponse {
   }
   queue_summary: BatchQueueSummary
   jobs: BatchJob[]
+}
+
+export interface BulkPublishSkippedReason {
+  job_id: number
+  branch_name: string
+  status: string
+  reason: string
+}
+
+export interface BatchBulkPublishResponse extends BatchDetailResponse {
+  ok: boolean
+  batch_id: number
+  updated_count: number
+  skipped_count: number
+  updated_job_ids: number[]
+  skipped_reasons: BulkPublishSkippedReason[]
 }
 
 export class ApiError extends Error {
@@ -296,6 +377,18 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
 
   return body as T
+}
+
+function extractFilenameFromDisposition(
+  header: string | null,
+  fallback: string,
+): string {
+  if (!header) return fallback
+  const match = /filename="?([^";\n]+)"?/i.exec(header)
+  if (match && match[1]) {
+    return match[1].trim()
+  }
+  return fallback
 }
 
 export const api = {
@@ -353,6 +446,20 @@ export const api = {
     return requestJson(`/api/v1/templates/${encodeURIComponent(conceptCode)}/approve`, {
       method: 'POST',
     })
+  },
+
+  generateTemplateSamplePreview(
+    conceptCode: string,
+    payload?: { theme?: AIBackgroundTheme; overlay_mode?: 'themed' | 'clean' },
+  ): Promise<TemplateSamplePreviewResponse> {
+    return requestJson(
+      `/api/v1/templates/${encodeURIComponent(conceptCode)}/sample-preview`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+      },
+    )
   },
 
   listTemplateBackgrounds(conceptCode: string): Promise<BackgroundPoolResponse> {
@@ -446,6 +553,95 @@ export const api = {
     })
   },
 
+  markBatchPublishedAll(batchId: number): Promise<BatchBulkPublishResponse> {
+    return requestJson(`/api/v1/batches/${batchId}/mark-published-all`, {
+      method: 'POST',
+    })
+  },
+
+  buildBatchExportUrl(batchId: number, includeRendered = false): string {
+    const query = new URLSearchParams()
+    if (includeRendered) {
+      query.set('include_rendered', 'true')
+    }
+    const qs = query.toString()
+    return `/api/v1/batches/${batchId}/export.zip${qs ? `?${qs}` : ''}`
+  },
+
+  buildDashboardExportUrl(params: {
+    date?: string | null
+    allDates?: boolean
+    branchId?: string | null
+    conceptCode?: string | null
+    status?: string | null
+    includeRendered?: boolean
+  }): string {
+    const query = new URLSearchParams()
+    if (params.allDates) {
+      query.set('all_dates', 'true')
+    } else if (params.date) {
+      query.set('date', params.date)
+    }
+    if (params.branchId) {
+      query.set('branch_id', params.branchId)
+    }
+    if (params.conceptCode) {
+      query.set('concept_code', params.conceptCode)
+    }
+    if (params.status) {
+      query.set('status', params.status)
+    }
+    if (params.includeRendered) {
+      query.set('include_rendered', 'true')
+    }
+    const qs = query.toString()
+    return `/api/v1/dashboard/export.zip${qs ? `?${qs}` : ''}`
+  },
+
+  async downloadZipArchive(
+    url: string,
+    fallbackFilename: string,
+  ): Promise<{ filename: string }> {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/zip, application/json',
+      },
+    })
+
+    if (!res.ok) {
+      let detail = `ZIP paketi indirilemedi (${res.status}).`
+      try {
+        const body = (await res.json()) as Record<string, unknown>
+        if (body && typeof body.detail === 'string' && body.detail.trim()) {
+          detail = body.detail
+        }
+      } catch {
+        // JSON parse fallback
+      }
+      throw new ApiError(detail, res.status)
+    }
+
+    const blob = await res.blob()
+    const filename = extractFilenameFromDisposition(
+      res.headers.get('Content-Disposition'),
+      fallbackFilename,
+    )
+    const objectUrl = window.URL.createObjectURL(blob)
+    try {
+      const anchor = document.createElement('a')
+      anchor.href = objectUrl
+      anchor.download = filename
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+    } finally {
+      window.URL.revokeObjectURL(objectUrl)
+    }
+
+    return { filename }
+  },
+
   saveBatchJobText(
     batchId: number,
     jobId: number,
@@ -479,6 +675,72 @@ export const api = {
   ): Promise<{ ok: boolean; job: BatchJob; queue_summary: BatchQueueSummary }> {
     return requestJson(`/api/v1/batches/${batchId}/jobs/${jobId}/retry`, {
       method: 'POST',
+    })
+  },
+
+  updateReelJobSettings(
+    batchId: number,
+    jobId: number,
+    payload: {
+      theme_variant?: AIBackgroundTheme
+      overlay_mode?: 'themed' | 'clean'
+      logo_tone?: 'auto' | 'light' | 'dark'
+      font_preset?: 'modern' | 'poster' | 'editorial'
+      selected_local_filename?: string
+      enqueue?: boolean
+    },
+  ): Promise<{ ok: boolean; job: BatchJob; queue_summary: BatchQueueSummary }> {
+    return requestJson(`/api/v1/batches/${batchId}/jobs/${jobId}/reel-settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  getAIStatus(): Promise<AIStatusResponse> {
+    return requestJson('/api/v1/ai/status')
+  },
+
+  generateAIBackgrounds(payload: {
+    concept_code: string
+    layout: AIBackgroundLayout
+    theme: AIBackgroundTheme
+    user_idea_tr: string
+    count?: number
+    custom_prompt?: string | null
+  }): Promise<AIBackgroundGenerateResponse> {
+    return requestJson('/api/v1/ai/backgrounds/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  editAIBackground(payload: {
+    draft_id: string
+    instruction_tr: string
+    concept_code: string
+    layout: string
+    theme: string
+  }): Promise<AIBackgroundEditResponse> {
+    return requestJson('/api/v1/ai/backgrounds/edit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  saveAIDraftToPool(payload: {
+    draft_id: string
+    concept_code: string
+    layout: string
+    theme: string
+    label?: string | null
+  }): Promise<AISaveDraftToPoolResponse> {
+    return requestJson('/api/v1/ai/backgrounds/save-to-pool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     })
   },
 }

@@ -42,6 +42,8 @@ export function DashboardPage() {
 
   const [busyJobId, setBusyJobId] = useState<number | null>(null)
   const [copiedJobId, setCopiedJobId] = useState<number | null>(null)
+  const [exportingZip, setExportingZip] = useState(false)
+  const [includeRenderedInZip, setIncludeRenderedInZip] = useState(false)
   const [toast, setToast] = useState<{ text: string; tone: 'neutral' | 'rose' } | null>(null)
 
   const showToast = useCallback((text: string, tone: 'neutral' | 'rose' = 'neutral') => {
@@ -168,6 +170,29 @@ export function DashboardPage() {
     setStatus('all')
   }
 
+  const handleDownloadDashboardZip = async () => {
+    setExportingZip(true)
+    try {
+      const url = api.buildDashboardExportUrl({
+        date: allDates ? null : selectedDate || undefined,
+        allDates,
+        branchId: branchId || null,
+        conceptCode: conceptCode || null,
+        status,
+        includeRendered: includeRenderedInZip,
+      })
+      const { filename } = await api.downloadZipArchive(url, 'dagitim-paketi.zip')
+      showToast(`Dağıtım paketi indirildi: ${filename}`)
+    } catch (err) {
+      showToast(
+        err instanceof ApiError ? err.message : 'ZIP paketi indirilemedi.',
+        'rose',
+      )
+    } finally {
+      setExportingZip(false)
+    }
+  }
+
   const jobs = data?.jobs ?? []
   const summary = data?.summary
 
@@ -287,11 +312,36 @@ export function DashboardPage() {
           </Select>
         </div>
 
-        {hasActiveFilters && (
-          <Button variant="ghost" size="sm" onClick={resetFilters} className="ml-auto h-8">
-            Sıfırla
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {hasActiveFilters && (
+            <Button variant="ghost" size="sm" onClick={resetFilters} className="h-8">
+              Sıfırla
+            </Button>
+          )}
+          <label className="inline-flex cursor-pointer select-none items-center gap-1.5 text-[11px] text-muted-foreground hover:text-foreground">
+            <input
+              type="checkbox"
+              checked={includeRenderedInZip}
+              onChange={(e) => setIncludeRenderedInZip(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-border accent-zinc-900 dark:accent-zinc-100"
+            />
+            <span>Render dahil</span>
+          </label>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={exportingZip}
+            onClick={() => void handleDownloadDashboardZip()}
+            className="h-8"
+          >
+            {exportingZip ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            Paketi İndir (ZIP)
           </Button>
-        )}
+        </div>
       </div>
 
       {/* Inline feedback banner */}

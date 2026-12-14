@@ -1,21 +1,19 @@
 <!--
 SYNC IMPACT REPORT
 ==================
-Version change: 1.0.0 → 1.1.0
-Bump gerekçesi: MINOR — İlke II (Marka Verisi İzolasyonu ve LLM Ajan Sınırı) kapsamına
-marka verisi içermeyen opsiyonel yardımcı stok fotoğraf arama terimi alanı (`stock_query_en`,
-maks. 80 karakter, yalnızca genel İngilizce anahtar kelimeler) eklendi. Marka kimliği ve
-sabit kurumsal alanlara ilişkin yasaklar aynen korundu; başka hiçbir ilke gevşetilmedi.
+Version change: 1.1.0 → 1.2.0
+Bump gerekçesi: MINOR — Gelecekteki `/speckit-specify` ve `/speckit-plan` adımlarının güncel
+uygulama mimarisini doğru bağlamla okuyabilmesi için `Güncel Mimari Temel Çizgisi (Baseline)`
+bölümü eklendi; mevcut 7 çekirdek ilke aynen korundu.
 
-Değiştirilen ilkeler:
-  - II. Marka Verisi İzolasyonu ve LLM Ajan Sınırı (başlık değişmedi; izinli LLM çıktı
-    kapsamına `stock_query_en` eklendi, marka verisi yasağı aynen korundu)
-
-Eklenen bölümler: Yok
+Değiştirilen ilkeler: Yok
+Eklenen bölümler:
+  - Güncel Mimari Temel Çizgisi (Baseline) (hibrit arayüz, `/api/v1` + `/api/v1/ai`,
+    çoklu iskelet & havuz motoru, çevrimdışı bundle kuralı)
 Kaldırılan bölümler: Yok
 
-Şablon uyum durumu (bu komut şablonları değiştirmez; çalışma zamanında okunur):
-  - .specify/templates/plan-template.md      ✅ "Constitution Check" kapısı bu dosyayı okur; ek değişiklik gerekmez
+Şablon uyum durumu:
+  - .specify/templates/plan-template.md      ✅ "Constitution Check" kapısı uyumlu
   - .specify/templates/spec-template.md      ✅ Zorunlu bölüm çakışması yok
   - .specify/templates/tasks-template.md     ✅ Ek değişiklik gerekmez
   - .specify/templates/checklist-template.md ✅ Etkilenmez
@@ -198,6 +196,26 @@ geliştirme maliyetini sıfırda tutar.
 - **Fontlar:** Kullanılan tüm fontlar Türkçe karakter setini eksiksiz desteklemeli ve yerel
   olarak paketlenmelidir; render sırasında ağdan font indirilmez.
 
+## Güncel Mimari Temel Çizgisi (Baseline)
+
+Gelecekteki `/speckit-specify` ve `/speckit-plan` çalışmaları için doğrulanan güncel yapı:
+
+- **Hibrit Arayüz:** Legacy Jinja2 HTML rotaları (`/` ve mevcut 18 HTML testi korunuyor) ile
+  paralel React/Vite/Tailwind/shadcn SPA (`/studio`, kaynak `frontend/` → derleme hedefi
+  `app/web/static/studio/`) birlikte çalışır.
+- **Tam JSON API Katmanı (`app/routes/api_v1.py`):**
+  - Çekirdek uçlar (`/api/v1/...`): `dashboard`, `jobs` aksiyonları, `batches`, `branches`,
+    `templates` ve yerel arka plan havuzu yükleme/silme (`POST`/`DELETE /api/v1/templates/{concept_code}/backgrounds`).
+  - AI stüdyo uçları (`/api/v1/ai/...`): `app/services/google_ai_service.py` (`google-genai` SDK)
+    üzerinden şablon farkındalıklı 4:5 metinsiz/logosuz görsel üretimi (`/ai/backgrounds/generate`),
+    sohbet tarzı revize (`/ai/backgrounds/edit`) ve kalıcı havuza kaydetme (`/ai/backgrounds/save-to-pool`).
+- **Çoklu İskelet & Havuz Motoru:** `scholarship_exam_post`, `editorial_card_post` ve
+  `brand_overlay_post` şablonları ortak 4 iskelet (`top_hero`, `split_left`, `center_stage`,
+  `bottom_band`) × 3 tema (`navy`, `yellow`, `light`) × 2 giydirme (`themed`, `clean`)
+  sözleşmesini paylaşır; mevcut test tabanı `176 passed` durumundadır.
+- **Çevrimdışı Derleme Kuralı:** Üretim arayüzü (`/studio` bundle'ı, `@fontsource/geist-sans` /
+  `geist-mono` dahil) ve editör bundle'ları (`/static/editor`) harici CDN içermez.
+
 ## Geliştirme İş Akışı ve Kalite Kapıları
 
 1. **Plan kapısı:** Her `/speckit-plan` çıktısı "Constitution Check" bölümünde yedi ilkeyi tek tek
@@ -263,4 +281,4 @@ plan, görev listesi veya kod bu anayasayla çelişirse anayasa geçerlidir.
 - [ ] Yeni/değişen şablon en uzun şube adı + maksimum uzunlukta Türkçe metinle taşma ve güvenli
       alan testinden geçti. (VII)
 
-**Version**: 1.1.0 | **Ratified**: 2026-12-02 | **Last Amended**: 2026-12-09
+**Version**: 1.2.0 | **Ratified**: 2026-12-02 | **Last Amended**: 2026-12-14

@@ -465,3 +465,26 @@ def test_studio_spa_routes_serve_offline_html(tmp_path: Path) -> None:
             assert "https://" not in html.lower()
 
 
+def test_studio_missing_bundle_returns_html_fallback_with_root_link(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from app import web_app
+
+    app, _ = _setup_test_app(tmp_path)
+    monkeypatch.setattr(web_app, "_STUDIO_INDEX_HTML", tmp_path / "missing" / "index.html")
+    with TestClient(app) as client:
+        html_resp = client.get("/studio", headers={"Accept": "text/html"})
+        assert html_resp.status_code == 503
+        assert "text/html" in html_resp.headers.get("content-type", "")
+        assert "href='/'" in html_resp.text or 'href="/"' in html_resp.text
+
+        json_resp = client.get("/studio", headers={"Accept": "application/json"})
+        assert json_resp.status_code == 503
+        assert "detail" in json_resp.json()
+
+        root_resp = client.get("/")
+        assert root_resp.status_code == 200
+        assert "/studio" in root_resp.text
+
+
