@@ -339,12 +339,25 @@ def approve_render(
             caption=payload.caption,
             layout_overrides=payload.layout_overrides,
         )
-        if payload.out_of_safe_zone_blocks and payload.confirm_safe_zone_overflow is not True:
+        full_canvas_compositions = {
+            "BrandOverlayPost",
+            "EditorialCardPost",
+            "ScholarshipExamPost",
+        }
+        effective_out_of_safe_zone = [
+            block_id
+            for block_id in payload.out_of_safe_zone_blocks
+            if not (
+                block_id == "media_block"
+                and manifest.renderer_composition_id in full_canvas_compositions
+            )
+        ]
+        if effective_out_of_safe_zone and payload.confirm_safe_zone_overflow is not True:
             return JSONResponse(
                 status_code=409,
                 content={
                     "detail": "Güvenli alan dışında bloklar var; açık onay gerekiyor.",
-                    "out_of_safe_zone_blocks": payload.out_of_safe_zone_blocks,
+                    "out_of_safe_zone_blocks": effective_out_of_safe_zone,
                 },
             )
 

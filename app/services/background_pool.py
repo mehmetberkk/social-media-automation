@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import re
 import sqlite3
@@ -64,6 +65,46 @@ def parse_background_preset(filename: str | Path | None) -> BackgroundPreset | N
         "themeVariant": theme_variant,
         "logoTone": logo_tone,
     }
+
+
+def is_background_compatible_with_variant(
+    filename: str | Path | None,
+    design_variant: DesignVariant | None,
+) -> bool:
+    """Arka plan dosya önayarının hedef designVariant ile uyumlu olup olmadığını döndürür."""
+    if design_variant is None:
+        return True
+    preset = parse_background_preset(filename)
+    if preset is None:
+        return True
+    return preset["designVariant"] == design_variant
+
+
+def sync_layout_overrides_with_background(
+    existing_overrides_json: str | None,
+    background_path: str | Path | None,
+) -> str | None:
+    """Seçilen arka plan önayarına göre layout_overrides_json değerini senkronize eder."""
+    preset = parse_background_preset(background_path)
+    if preset is None:
+        return None
+    base: dict[str, Any] = {}
+    if isinstance(existing_overrides_json, str) and existing_overrides_json.strip():
+        try:
+            loaded = json.loads(existing_overrides_json)
+            if isinstance(loaded, dict):
+                base = loaded
+        except json.JSONDecodeError:
+            base = {}
+    merged: dict[str, Any] = {
+        **base,
+        "version": 1,
+        "designVariant": preset["designVariant"],
+        "themeVariant": preset["themeVariant"],
+        "logoTone": preset["logoTone"],
+        "overlayMode": base.get("overlayMode") or "clean",
+    }
+    return json.dumps(merged, ensure_ascii=False)
 
 
 def order_pool_for_batch(paths: list[Path]) -> list[Path]:
@@ -274,6 +315,7 @@ def pick_next_background(
     rng: random.Random | None = None,
     *,
     backgrounds_dir: Path | None = None,
+    design_variant: DesignVariant | None = None,
 ) -> Path | None:
     """Konsept havuzundan mevcut döngüde kullanılmamış rastgele bir arka plan seçer."""
     concept_dir = _concept_background_dir(concept_code, backgrounds_dir)
@@ -286,6 +328,21 @@ def pick_next_background(
             files_by_name[entry.name] = entry
 
     all_filenames = list(files_by_name.keys())
+    if design_variant is not None:
+        exact_prefixed = [
+            name
+            for name in all_filenames
+            if (preset := parse_background_preset(name)) is not None
+            and preset["designVariant"] == design_variant
+        ]
+        if exact_prefixed:
+            all_filenames = exact_prefixed
+        else:
+            all_filenames = [
+                name
+                for name in all_filenames
+                if is_background_compatible_with_variant(name, design_variant)
+            ]
     if not all_filenames:
         return None
 
@@ -354,6 +411,23 @@ def pick_next_background(
     return chosen_path
 
 
+def _extract_explicit_design_variant(
+    layout_overrides_json: str | None,
+) -> DesignVariant | None:
+    if not isinstance(layout_overrides_json, str) or not layout_overrides_json.strip():
+        return None
+    try:
+        parsed = json.loads(layout_overrides_json)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    val = parsed.get("designVariant")
+    if val in ("top_hero", "split_left", "center_stage", "bottom_band"):
+        return val  # type: ignore[return-value]
+    return None
+
+
 def assign_background_for_job(
     conn: sqlite3.Connection,
     *,
@@ -364,34 +438,51 @@ def assign_background_for_job(
     rng: random.Random | None = None,
     backgrounds_dir: Path | None = None,
 ) -> str | None:
-    """İşin mevcut arka planını korur; yoksa ve manuel verilmediyse havuzdan atar."""
+    """İşin mevcut arka planını korur; yoksa ve manuel verilmediyse havuzdan uyumlu olanı atar."""
     existing_row = conn.execute(
-        "SELECT background_image_path FROM content_jobs WHERE id = ?",
+        "SELECT background_image_path, layout_overrides_json FROM content_jobs WHERE id = ?",
         (job_id,),
     ).fetchone()
+    existing_overrides_json: str | None = None
     if existing_row is not None:
         existing_val = existing_row[0]
+        existing_overrides_json = (
+            existing_row[1] if len(existing_row) > 1 and isinstance(existing_row[1], str) else None
+        )
         if isinstance(existing_val, str) and existing_val.strip():
             return existing_val.strip()
 
     if has_manual_background_image(shared_params, generated_props):
         return None
 
+    explicit_variant = _extract_explicit_design_variant(existing_overrides_json)
     picked = pick_next_background(
         conn,
         concept_code,
         job_id=job_id,
         rng=rng,
         backgrounds_dir=backgrounds_dir,
+        design_variant=explicit_variant,
     )
     if picked is None:
         return None
 
     picked_str = str(picked)
-    update_sql = "UPDATE content_jobs SET background_image_path = ? WHERE id = ?"
+    synced_overrides = sync_layout_overrides_with_background(
+        existing_overrides_json, picked
+    )
+    if synced_overrides is not None:
+        update_sql = (
+            "UPDATE content_jobs SET background_image_path = ?, layout_overrides_json = ? WHERE id = ?"
+        )
+        update_params: tuple[Any, ...] = (picked_str, synced_overrides, job_id)
+    else:
+        update_sql = "UPDATE content_jobs SET background_image_path = ? WHERE id = ?"
+        update_params = (picked_str, job_id)
+
     if conn.in_transaction:
-        conn.execute(update_sql, (picked_str, job_id))
+        conn.execute(update_sql, update_params)
     else:
         with conn:
-            conn.execute(update_sql, (picked_str, job_id))
+            conn.execute(update_sql, update_params)
     return picked_str

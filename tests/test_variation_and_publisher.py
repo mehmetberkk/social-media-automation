@@ -30,6 +30,7 @@ from app.services.template_registry import (
     sync_templates,
 )
 from app.services.variation_agent import (
+    GeminiVariationProvider,
     HttpLLMVariationProvider,
     MockVariationProvider,
     OllamaVariationProvider,
@@ -1322,3 +1323,101 @@ def test_validate_variation_output_rejects_broken_turkish_and_leaks(
                 branch=branch,
                 strict_turkish_quality=True,
             )
+
+
+def _contains_schema_key(node: object, forbidden_keys: set[str]) -> bool:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in forbidden_keys or _contains_schema_key(value, forbidden_keys):
+                return True
+    elif isinstance(node, list):
+        return any(_contains_schema_key(item, forbidden_keys) for item in node)
+    return False
+
+
+def test_gemini_provider_ignores_ollama_llm_model_and_uses_gemini_text_model() -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        llm_model="qwen2.5:3b",
+        gemini_text_model="gemini-2.5-flash",
+    )
+    provider = create_variation_provider(settings)
+    assert isinstance(provider, GeminiVariationProvider)
+    assert provider.model == "gemini-2.5-flash"
+
+    direct_fallback = GeminiVariationProvider(settings=settings, model="qwen2.5:3b")
+    assert direct_fallback.model == "gemini-2.5-flash"
+
+    empty_fallback = GeminiVariationProvider(settings=settings, model="")
+    assert empty_fallback.model == "gemini-2.5-flash"
+
+
+def test_gemini_provider_sanitizes_response_schema_against_additional_properties(
+    db_conn: sqlite3.Connection,
+    tmp_path: Path,
+) -> None:
+    from google.genai import _transformers
+
+    sync_templates(db_conn, TEMPLATES_DIR)
+    branch = _create_sample_branches(db_conn, tmp_path, count=1)[0]
+    manifest = ConceptManifest.model_validate(
+        get_template(db_conn, "scholarship_exam_post").manifest
+    )
+
+    captured_calls: list[dict[str, object]] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured_calls.append(
+                {
+                    "model": model,
+                    "contents": contents,
+                    "config": config,
+                }
+            )
+            payload = {
+                "text_fields": {
+                    "headline": "KADIKÖY BURSLULUK SINAVI",
+                    "exam_date": "18-19 Ocak",
+                    "exam_days": "Cumartesi - Pazar",
+                    "target_grades": "4-11. Sınıflar",
+                    "badge_text": "%100'e Varan Burs",
+                    "cta_text": "Hemen Başvur",
+                    "caption_hook": "Kadıköy şubemizde bursluluk sınavı başvuruları başladı.",
+                },
+                "caption_body": (
+                    "Kadıköy şubemizde düzenlenecek bursluluk sınavı ile eğitim fırsatlarını keşfedin. "
+                    "Kontenjan dolmadan bilgi alın ve hemen başvurun."
+                ),
+                "hashtags": ["#kadikoy", "#bursluluk"],
+                "stock_query_en": "students exam classroom",
+            }
+            return type("_Resp", (), {"text": json.dumps(payload, ensure_ascii=False)})()
+
+    fake_client = type("_FakeClient", (), {"models": _FakeModels()})()
+    provider = GeminiVariationProvider(
+        settings=Settings(_env_file=None, llm_provider="gemini", gemini_text_model="gemini-2.5-flash"),
+        model="gemini-2.5-flash",
+        client=fake_client,
+    )
+
+    result = provider.generate(
+        branch=branch,
+        manifest=manifest,
+        shared_params={"exam_name": "2027 Bursluluk Sınavı"},
+    )
+    assert result.text_fields["headline"] == "KADIKÖY BURSLULUK SINAVI"
+    assert len(captured_calls) == 1
+
+    config = captured_calls[0]["config"]
+    sent_schema = config.response_schema
+    assert isinstance(sent_schema, dict)
+    forbidden = {"additionalProperties", "additional_properties", "$defs", "$ref"}
+    assert not _contains_schema_key(sent_schema, forbidden)
+
+    sdk_schema = _transformers.t_schema(None, sent_schema)
+    sdk_dumped = sdk_schema.model_dump(exclude_none=True)
+    assert not _contains_schema_key(
+        sdk_dumped, {"additionalProperties", "additional_properties"}
+    )

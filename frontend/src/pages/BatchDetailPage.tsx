@@ -12,10 +12,14 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  ScanEye,
+  Wrench,
 } from 'lucide-react'
 import {
   api,
   ApiError,
+  type VisualQAIssue,
+  type VisualQAReport,
   type AIBackgroundTheme,
   type BackgroundPoolItem,
   type BatchDetailResponse,
@@ -56,6 +60,200 @@ function buildDraftFromJob(job: BatchJob, specs: TextFieldSpec[]): JobDraft {
     caption: job.caption ?? '',
     dirty: false,
   }
+}
+
+const QA_LABELS: Record<string, { label: string; tone: 'emerald' | 'amber' | 'rose' | 'neutral' }> = {
+  PASS: { label: 'QA Geçti', tone: 'emerald' },
+  WARN: { label: 'QA Uyarı', tone: 'amber' },
+  FAIL: { label: 'QA Sorunlu', tone: 'rose' },
+  SKIPPED: { label: 'QA Atlandı', tone: 'neutral' },
+}
+
+const QA_METRIC_LABELS: Record<string, string> = {
+  center_luma_stddev: 'Orta alan doluluğu',
+  center_contrast_ratio: 'Orta alan kontrastı',
+  logo_band_luma_stddev: 'Logo bandı doluluğu',
+  logo_band_contrast_ratio: 'Logo bandı kontrastı',
+  design_variant: 'İskelet',
+  score_10: 'AI puanı',
+}
+
+const QA_ISSUE_LABELS_TR: Record<string, string> = {
+  DEAD_CENTER_VOID: 'Orta alan boş veya tekdüze görünüyor.',
+  EMPTY_LOGO_BAND: 'Alt logo bandı boş veya okunaksız görünüyor.',
+  OUTDATED_YEAR: 'Afiş metninde geçmiş yıl tespit edildi.',
+  INVALID_RESOLUTION: 'Çözünürlük standart 4:5 (1080×1350) ölçüsüne uymuyor.',
+  EDGE_CLIP: 'Metin veya rozet güvenli kenar boşluğuna taşıyor.',
+  SAFE_ZONE_VIOLATION: 'Metin veya rozet güvenli kenar boşluğuna taşıyor.',
+  EDGE_OVERFLOW: 'Metin veya rozet güvenli kenar boşluğuna taşıyor.',
+  BACKGROUND_MISMATCH: 'Seçili iskelet ile arka plan kompozisyonu uyumsuz.',
+  BACKGROUND_VARIANT_MISMATCH: 'Seçili iskelet ile arka plan kompozisyonu uyumsuz.',
+  MISSING_INSTITUTION_TYPE: 'Logo alanında kurum türü (KURS) veya marka bilgisi eksik.',
+  MISSING_LOGO_TEXT: 'Logo alanında kurum türü (KURS) veya marka bilgisi eksik.',
+  LOW_CONTRAST: 'Metin ve arka plan arasındaki kontrast yetersiz.',
+  TEXT_OVERFLOW: 'Başlık veya rozet kenarlarla çakışıyor.',
+  BADGE_CLIP: 'Başlık veya rozet kenarlarla çakışıyor.',
+  CORRUPT_IMAGE: 'Görsel dosyası okunamadı veya bozuk.',
+  UNKNOWN_VARIANT: 'Bilinmeyen iskelet; iskelete özgü kontroller atlandı.',
+}
+
+function resolveQaIssueDisplay(issue: VisualQAIssue): { code: string; label: string } {
+  const code = String(issue.code ?? '').trim().toUpperCase()
+  if (code && QA_ISSUE_LABELS_TR[code]) {
+    return { code, label: QA_ISSUE_LABELS_TR[code] }
+  }
+  const msgTr = String(issue.message_tr ?? '').trim()
+  if (msgTr && msgTr.toUpperCase() !== code) {
+    return { code, label: msgTr }
+  }
+  const msg = String(issue.message ?? '').trim()
+  if (msg && msg.toUpperCase() !== code) {
+    return { code, label: msg }
+  }
+  return { code: code || msg, label: '' }
+}
+
+function QaPanel({
+  job,
+  busy,
+  autoFixBusy,
+  disabled,
+  onVision,
+  onAutoFix,
+}: {
+  job: BatchJob
+  busy: boolean
+  autoFixBusy: boolean
+  disabled: boolean
+  onVision: () => void
+  onAutoFix: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const status = job.visual_qa_status ?? null
+  const report: VisualQAReport | null = job.visual_qa_report ?? null
+  const meta = status ? QA_LABELS[status] : null
+  const isActionableQa = status === 'FAIL' || status === 'WARN'
+  const isPublished = job.status === 'PAYLASILDI'
+  const metricRows = report
+    ? Object.entries(report.metrics ?? {}).filter(
+        ([key, val]) => key in QA_METRIC_LABELS && val !== null && val !== '',
+      )
+    : []
+
+  return (
+    <div className="space-y-2 rounded-md border border-border bg-elevated/40 px-3 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          {meta ? (
+            <button
+              type="button"
+              onClick={() => setOpen((v) => !v)}
+              aria-expanded={open}
+              className="cursor-pointer"
+            >
+              <Badge tone={meta.tone} dot>
+                {meta.label}
+              </Badge>
+            </button>
+          ) : (
+            <span className="text-[11px] text-muted-foreground">Görsel QA henüz çalışmadı</span>
+          )}
+          {report && (
+            <span className="text-[10px] text-muted-foreground">
+              {report.source === 'vision' ? 'AI Vision' : 'Piksel denetimi'}
+              {typeof report.score_10 === 'number' ? ` · ${report.score_10}/10` : ''}
+              {(job.visual_qa_retry_count ?? 0) > 0 ? ' · otomatik düzeltme denendi' : ''}
+            </span>
+          )}
+        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={disabled}
+          onClick={onVision}
+          className="h-7 px-2 text-[11px]"
+        >
+          {busy ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <ScanEye className="h-3.5 w-3.5" />
+          )}
+          {busy ? 'Denetleniyor...' : 'AI Gözüyle Denetle'}
+        </Button>
+      </div>
+
+      {report && (open || report.source === 'vision') && (
+        <div className="space-y-1.5 text-[11px] leading-relaxed text-muted-foreground">
+          {report.issues.length === 0 && report.status !== 'SKIPPED' && (
+            <p>Sorun bulunmadı.</p>
+          )}
+          {report.issues.map((issue, idx) => {
+            const { code, label } = resolveQaIssueDisplay(issue)
+            return (
+              <div key={`${code || 'issue'}-${idx}`}>
+                <p className="text-foreground">
+                  {code && (
+                    <span className="font-mono text-[10px] text-muted-foreground">{code}</span>
+                  )}
+                  {code && label ? ' ' : ''}
+                  {label}
+                </p>
+                {issue.suggestion_tr && <p>Öneri: {issue.suggestion_tr}</p>}
+              </div>
+            )
+          })}
+          {(report.suggestions_tr ?? []).map((tip, idx) => (
+            <p key={`tip-${idx}`}>Öneri: {tip}</p>
+          ))}
+          {metricRows.length > 0 && (
+            <p className="font-mono text-[10px] tabular-nums">
+              {metricRows.map(([key, val]) => `${QA_METRIC_LABELS[key]}: ${String(val)}`).join(' · ')}
+            </p>
+          )}
+        </div>
+      )}
+
+      {isActionableQa && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-2">
+          {isPublished ? (
+            <p className="text-[11px] text-muted-foreground">
+              Paylaşıldı durumundaki işler kilitlidir; düzeltmek için yeni kampanya açın.
+            </p>
+          ) : (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={disabled}
+                onClick={onAutoFix}
+                className="h-7 px-2.5 text-[11px]"
+              >
+                {autoFixBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wrench className="h-3.5 w-3.5" />
+                )}
+                {autoFixBusy ? 'Düzeltiliyor...' : 'Otomatik Düzelt ve Yeniden Render Al'}
+              </Button>
+              {job.editor_url && (
+                <a
+                  href={`${job.editor_url}?from=studio&batch=${job.batch_id}`}
+                  className={buttonVariants({
+                    variant: 'ghost',
+                    size: 'sm',
+                    className: 'h-7 px-2 text-[11px]',
+                  })}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Editörde Düzelt
+                </a>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function BatchDetailPage() {
@@ -210,7 +408,12 @@ export function BatchDetailPage() {
     return () => window.clearInterval(interval)
   }, [hasActiveRender, fetchBatch])
 
-  const setJobNotice = (jobId: number, text: string, tone: 'emerald' | 'rose' = 'emerald') => {
+  const setJobNotice = (
+    jobId: number,
+    text: string,
+    tone: 'emerald' | 'rose' = 'emerald',
+    durationMs = 3200,
+  ) => {
     setJobNotices((prev) => ({ ...prev, [jobId]: { text, tone } }))
     window.setTimeout(() => {
       setJobNotices((prev) => {
@@ -219,7 +422,7 @@ export function BatchDetailPage() {
         delete copy[jobId]
         return copy
       })
-    }, 3200)
+    }, durationMs)
   }
 
   const updateDraftField = (jobId: number, fieldName: string, value: string) => {
@@ -288,6 +491,17 @@ export function BatchDetailPage() {
       })
       syncDraftsFromDetail(res)
       syncJobMediaCacheKeys(res.jobs)
+      const skipped = res.skipped_qa_failed_job_ids ?? []
+      if (skipped.length > 0) {
+        const names = res.jobs
+          .filter((j) => skipped.includes(j.id))
+          .map((j) => j.branch_name)
+          .join(', ')
+        setBatchNotice({
+          text: `${skipped.length} iş "QA Sorunlu" olduğu için toplu onaydan atlandı (${names}). Kartından veya Editörden bilinçli olarak onaylayabilirsiniz.`,
+          tone: 'rose',
+        })
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Toplu onay işlemi başarısız.')
     } finally {
@@ -428,6 +642,71 @@ export function BatchDetailPage() {
       setJobNotice(
         job.id,
         err instanceof ApiError ? err.message : 'Kaydetme veya render başlatma başarısız.',
+        'rose',
+      )
+    } finally {
+      setBusyJobAction((prev) => {
+        const copy = { ...prev }
+        delete copy[job.id]
+        return copy
+      })
+    }
+  }
+
+  const handleVisionQa = async (job: BatchJob) => {
+    setBusyJobAction((prev) => ({ ...prev, [job.id]: 'vision-qa' }))
+    try {
+      const res = await api.runJobVisualQa(job.id, 'vision')
+      setDetail((prev) =>
+        prev
+          ? { ...prev, jobs: prev.jobs.map((j) => (j.id === job.id ? res.job : j)) }
+          : prev,
+      )
+      setJobNotice(job.id, 'AI görsel denetimi tamamlandı.', 'emerald')
+    } catch (err) {
+      setJobNotice(
+        job.id,
+        err instanceof ApiError ? err.message : 'AI görsel denetimi başarısız oldu.',
+        'rose',
+      )
+    } finally {
+      setBusyJobAction((prev) => {
+        const copy = { ...prev }
+        delete copy[job.id]
+        return copy
+      })
+    }
+  }
+
+  const handleAutoFixQa = async (job: BatchJob) => {
+    if (!detail) return
+    setBusyJobAction((prev) => ({ ...prev, [job.id]: 'auto-fix' }))
+    try {
+      const res = await api.autoFixJobVisualQa(job.id)
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              queue_summary: res.queue_summary ?? prev.queue_summary,
+              jobs: prev.jobs.map((j) => (j.id === job.id ? res.job : j)),
+            }
+          : prev,
+      )
+      setDrafts((prev) => ({
+        ...prev,
+        [job.id]: buildDraftFromJob(res.job, detail.template.text_field_specs),
+      }))
+      syncJobMediaCacheKeys([res.job])
+      const summaryText =
+        res.fixed_actions_tr.length > 0
+          ? `Otomatik düzeltme uygulandı ve yeniden render başlatıldı: ${res.fixed_actions_tr.join(' · ')}`
+          : 'İş otomatik kontrol sonrası yeniden render kuyruğuna alındı.'
+      setJobNotice(job.id, summaryText, 'emerald', 6000)
+      void fetchBatch(true)
+    } catch (err) {
+      setJobNotice(
+        job.id,
+        err instanceof ApiError ? err.message : 'Otomatik düzeltme başarısız oldu.',
         'rose',
       )
     } finally {
@@ -934,6 +1213,17 @@ export function BatchDetailPage() {
                     <div className="rounded border border-status-rose/25 bg-status-rose-bg px-3 py-2 text-[11px] leading-relaxed text-status-rose">
                       {job.error_message}
                     </div>
+                  )}
+
+                  {job.media_url && !job.is_video && !isQueued && (
+                    <QaPanel
+                      job={job}
+                      busy={busyAction === 'vision-qa'}
+                      autoFixBusy={busyAction === 'auto-fix'}
+                      disabled={Boolean(busyAction)}
+                      onVision={() => void handleVisionQa(job)}
+                      onAutoFix={() => void handleAutoFixQa(job)}
+                    />
                   )}
 
                   {notice && (

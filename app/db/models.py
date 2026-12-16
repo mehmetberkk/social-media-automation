@@ -619,6 +619,9 @@ class ContentJob(BaseModel):
     background_image_path: str | None = None
     layout_overrides_json: str = "{}"
     stock_photo_query: str | None = None
+    visual_qa_status: str | None = None
+    visual_qa_report_json: str | None = None
+    visual_qa_retry_count: int = Field(0, ge=0)
     revision: int = Field(0, ge=0)
     error_message: str | None = None
     error_log: str | None = None
@@ -710,6 +713,17 @@ class ContentJob(BaseModel):
             ),
             stock_photo_query=(
                 row["stock_photo_query"] if "stock_photo_query" in keys else None
+            ),
+            visual_qa_status=(
+                row["visual_qa_status"] if "visual_qa_status" in keys else None
+            ),
+            visual_qa_report_json=(
+                row["visual_qa_report_json"] if "visual_qa_report_json" in keys else None
+            ),
+            visual_qa_retry_count=(
+                int(row["visual_qa_retry_count"] or 0)
+                if "visual_qa_retry_count" in keys
+                else 0
             ),
             revision=row["revision"],
             error_message=row["error_message"],

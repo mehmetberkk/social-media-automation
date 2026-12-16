@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS content_jobs (
     background_image_path TEXT,
     layout_overrides_json TEXT NOT NULL DEFAULT '{}',
     stock_photo_query TEXT,
+    visual_qa_status TEXT DEFAULT NULL,
+    visual_qa_report_json TEXT DEFAULT NULL,
+    visual_qa_retry_count INTEGER NOT NULL DEFAULT 0,
     revision INTEGER NOT NULL DEFAULT 0,
     error_message TEXT,
     error_log TEXT,
@@ -218,6 +221,9 @@ CONTENT_JOB_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("render_started_at", "TEXT"),
     ("layout_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("stock_photo_query", "TEXT"),
+    ("visual_qa_status", "TEXT DEFAULT NULL"),
+    ("visual_qa_report_json", "TEXT DEFAULT NULL"),
+    ("visual_qa_retry_count", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 BACKGROUND_ASSET_USAGE_MIGRATIONS: tuple[tuple[str, str], ...] = (

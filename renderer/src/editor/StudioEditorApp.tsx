@@ -178,6 +178,7 @@ export interface StudioEditorAppProps {
 const REFERENCE_WIDTH = 1080;
 const REFERENCE_HEIGHT = 1350;
 const DEFAULT_SAFE_ZONE = { top: 60, bottom: 60, left: 60, right: 60 };
+const SAFE_ZONE_TOLERANCE_PX = 2.0;
 const MULTI_VARIANT_COMPOSITIONS = new Set([
   "ScholarshipExamPost",
   "EditorialCardPost",
@@ -843,10 +844,10 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
 
         const outOfSafeZone =
           !isFullCanvasMediaBlock &&
-          (left < safeZone.left - 0.5 ||
-            top < safeZone.top - 0.5 ||
-            right > REFERENCE_WIDTH - safeZone.right + 0.5 ||
-            bottom > REFERENCE_HEIGHT - safeZone.bottom + 0.5);
+          (left < safeZone.left - SAFE_ZONE_TOLERANCE_PX ||
+            top < safeZone.top - SAFE_ZONE_TOLERANCE_PX ||
+            right > REFERENCE_WIDTH - safeZone.right + SAFE_ZONE_TOLERANCE_PX ||
+            bottom > REFERENCE_HEIGHT - safeZone.bottom + SAFE_ZONE_TOLERANCE_PX);
 
         nextBounds.push({
           blockId: rawId,
@@ -943,6 +944,26 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   }, [context?.render_props.background_image, selectedCandidate]);
 
   const activeCompositionId = context?.concept.composition_id ?? "";
+  const defaultDesignVariantForComp: DesignVariant =
+    activeCompositionId === "ExamSchedulePost" ? "center_stage" : "top_hero";
+  const activeDesignVariant: DesignVariant =
+    layoutOverrides.designVariant ?? defaultDesignVariantForComp;
+
+  const activeBackgroundFilename = useMemo(() => {
+    if (selectedCandidate) {
+      return selectedCandidate.local_filename || selectedCandidate.photo_id || null;
+    }
+    return context?.job.background_image_path ?? null;
+  }, [context?.job.background_image_path, selectedCandidate]);
+
+  const activeBgPreset = useMemo(
+    () => parseBackgroundPreset(activeBackgroundFilename),
+    [activeBackgroundFilename]
+  );
+
+  const bgVariantMismatch = Boolean(
+    activeBgPreset && activeBgPreset.designVariant !== activeDesignVariant
+  );
   const ActiveComposition = compositions[activeCompositionId];
 
   const PlayerComponent = useMemo(() => {
@@ -2006,9 +2027,53 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                             disabled={readOnly}
                             aria-pressed={active}
                             onClick={() => {
+                              const targetVariant = option.value;
+                              const currentBgPreset = parseBackgroundPreset(activeBackgroundFilename);
+                              if (currentBgPreset && currentBgPreset.designVariant !== targetVariant) {
+                                const activeTheme = layoutOverrides.themeVariant ?? "navy";
+                                const poolCandidates = candidates
+                                  .map((c, idx) => ({
+                                    candidate: c,
+                                    idx,
+                                    preset:
+                                      c.provider === "local_pool"
+                                        ? parseBackgroundPreset(c.local_filename || c.photo_id)
+                                        : null,
+                                  }))
+                                  .filter(
+                                    (entry) =>
+                                      entry.preset &&
+                                      entry.preset.designVariant === targetVariant
+                                  );
+                                const exactMatch =
+                                  poolCandidates.find(
+                                    (entry) => entry.preset?.themeVariant === activeTheme
+                                  ) ?? poolCandidates[0];
+                                if (exactMatch && exactMatch.preset) {
+                                  setActiveCandidateIdx(exactMatch.idx);
+                                  setSelectedCandidate(exactMatch.candidate);
+                                  setLayoutOverrides((prev) => ({
+                                    ...prev,
+                                    designVariant: exactMatch.preset!.designVariant,
+                                    themeVariant: exactMatch.preset!.themeVariant,
+                                    logoTone: exactMatch.preset!.logoTone,
+                                    overlayMode: "clean",
+                                  }));
+                                  setToast({
+                                    id: Date.now(),
+                                    kind: "success",
+                                    message: `İskelete uyumlu havuz görseli uygulandı: ${
+                                      exactMatch.candidate.local_filename ||
+                                      exactMatch.candidate.photo_id
+                                    }`,
+                                  });
+                                  setIsDirty(true);
+                                  return;
+                                }
+                              }
                               setLayoutOverrides((prev) => ({
                                 ...prev,
-                                designVariant: option.value,
+                                designVariant: targetVariant,
                               }));
                               setIsDirty(true);
                             }}
@@ -2018,6 +2083,39 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                         );
                       })}
                     </div>
+                    {bgVariantMismatch && activeBgPreset ? (
+                      <div
+                        className="alert alert-warning editor-compact-alert"
+                        role="alert"
+                        style={{ marginTop: 10 }}
+                      >
+                        <strong>İskelet–Zemin Uyumsuzluğu:</strong> Seçili arka plan (
+                        <code>{activeBackgroundFilename?.split(/[\\/]/).pop()}</code>){" "}
+                        <strong>
+                          {DESIGN_VARIANT_OPTIONS.find(
+                            (o) => o.value === activeBgPreset.designVariant
+                          )?.label ?? activeBgPreset.designVariant}
+                        </strong>{" "}
+                        kompozisyonu için tasarlanmış. Lütfen{" "}
+                        <button
+                          type="button"
+                          className="editor-link-btn"
+                          onClick={() => setInspectorTab("media")}
+                          style={{
+                            background: "none",
+                            border: "none",
+                            padding: 0,
+                            color: "inherit",
+                            textDecoration: "underline",
+                            fontWeight: 700,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Medya sekmesinden
+                        </button>{" "}
+                        uyumlu bir zemin seçin.
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
 

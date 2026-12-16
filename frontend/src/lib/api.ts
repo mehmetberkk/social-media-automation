@@ -269,8 +269,38 @@ export interface BatchQueueSummary {
   has_queued: boolean
 }
 
+export interface VisualQAIssue {
+  code: string
+  severity: 'FAIL' | 'WARN' | string
+  message?: string
+  message_tr?: string
+  suggestion_tr?: string
+}
+
+export interface VisualQAReport {
+  status: 'PASS' | 'WARN' | 'FAIL' | 'SKIPPED'
+  issues: VisualQAIssue[]
+  metrics: Record<string, unknown>
+  checked_at: string
+  source: 'pixel' | 'vision'
+  score_10?: number
+  red_flags?: string[]
+  suggestions_tr?: string[]
+}
+
+export interface VisualQAAutoFixResponse {
+  ok: boolean
+  fixed_actions_tr: string[]
+  requeued: boolean
+  job: BatchJob
+  queue_summary?: BatchQueueSummary
+}
+
 export interface BatchJob {
   id: number
+  visual_qa_status?: 'PASS' | 'WARN' | 'FAIL' | 'SKIPPED' | null
+  visual_qa_report?: VisualQAReport | null
+  visual_qa_retry_count?: number
   batch_id: number
   branch_id: number
   branch_name: string
@@ -547,8 +577,28 @@ export const api = {
 
   approveAllBatchJobs(
     batchId: number,
-  ): Promise<{ ok: boolean; batch_id: number; approved_count: number } & BatchDetailResponse> {
+  ): Promise<{
+    ok: boolean
+    batch_id: number
+    approved_count: number
+    skipped_qa_failed_job_ids?: number[]
+  } & BatchDetailResponse> {
     return requestJson(`/api/v1/batches/${batchId}/approve-all`, {
+      method: 'POST',
+    })
+  },
+
+  runJobVisualQa(
+    jobId: number,
+    mode: 'pixel' | 'vision' = 'pixel',
+  ): Promise<{ ok: boolean; mode: string; job: BatchJob; report: VisualQAReport }> {
+    return requestJson(`/api/v1/jobs/${jobId}/visual-qa?mode=${mode}`, {
+      method: 'POST',
+    })
+  },
+
+  autoFixJobVisualQa(jobId: number): Promise<VisualQAAutoFixResponse> {
+    return requestJson(`/api/v1/jobs/${jobId}/visual-qa/auto-fix`, {
       method: 'POST',
     })
   },

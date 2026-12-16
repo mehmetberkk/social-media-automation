@@ -16,6 +16,46 @@
       "type": "asset_path",
       "required": false,
       "placeholder": "data/assets/backgrounds/scholarship_exam_post/ornek.jpg"
+    },
+    {
+      "name": "campaign_topic",
+      "label": "Ortak Kampanya Konusu / Sınav Adı (Opsiyonel)",
+      "type": "text",
+      "max_chars": 120,
+      "required": false,
+      "placeholder": "2027 Bursluluk ve Kabul Sınavı"
+    },
+    {
+      "name": "shared_exam_date",
+      "label": "Sınav Tarihi (Tüm şubelerde sabit, opsiyonel)",
+      "type": "text",
+      "max_chars": 32,
+      "required": false,
+      "placeholder": "16 - 17 OCAK"
+    },
+    {
+      "name": "shared_exam_days",
+      "label": "Sınav Günleri (Tüm şubelerde sabit, opsiyonel)",
+      "type": "text",
+      "max_chars": 32,
+      "required": false,
+      "placeholder": "Cumartesi - Pazar"
+    },
+    {
+      "name": "shared_target_grades",
+      "label": "Hedef Sınıflar (Tüm şubelerde sabit, opsiyonel)",
+      "type": "text",
+      "max_chars": 50,
+      "required": false,
+      "placeholder": "4, 5, 6, 7, 9, 10 ve 11. Sınıflar"
+    },
+    {
+      "name": "shared_cta_text",
+      "label": "Başvuru Çağrı Metni (Tüm şubelerde sabit, opsiyonel)",
+      "type": "text",
+      "max_chars": 40,
+      "required": false,
+      "placeholder": "Başvuru için Hemen Bizi Arayın!"
     }
   ],
   "text_fields": [

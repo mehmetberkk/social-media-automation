@@ -40,6 +40,7 @@ from app.routes.batches import (
     create_batch_and_generate,
     parse_batch_shared_params,
     perform_approve_all_batch_jobs,
+    perform_approve_all_batch_jobs_detailed,
     perform_enqueue_batch_jobs,
     perform_regenerate_job,
     perform_retry_batch_job,
@@ -64,9 +65,11 @@ from app.routes.dashboard import (
     query_dashboard_cards,
     resolve_job_folder_target,
 )
+from app.services import background_pool, visual_qa_service
 from app.services.background_pool import (
     VALID_BACKGROUND_EXTENSIONS,
     bind_manual_background_for_job,
+    is_background_compatible_with_variant,
     list_concept_backgrounds,
     parse_background_preset,
 )
@@ -497,6 +500,16 @@ def _serialize_template(
     }
 
 
+def _parse_qa_report(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return visual_qa_service.normalize_report_issues(parsed) if isinstance(parsed, dict) else None
+
+
 def _serialize_batch_job(
     job: ContentJob,
     branch: BranchAccount,
@@ -553,6 +566,9 @@ def _serialize_batch_job(
         "is_video": is_video_path(job.output_media_path),
         "warnings": warnings,
         "error_message": job.error_message,
+        "visual_qa_status": job.visual_qa_status,
+        "visual_qa_report": _parse_qa_report(job.visual_qa_report_json),
+        "visual_qa_retry_count": job.visual_qa_retry_count,
         "published_at": _iso_or_none(job.published_at),
         "created_at": _iso_or_none(job.created_at),
         "updated_at": _iso_or_none(job.updated_at),
@@ -882,6 +898,170 @@ def api_approve_job(
     )
 
 
+@router.post("/jobs/{job_id}/visual-qa")
+def api_run_job_visual_qa(
+    job_id: int,
+    mode: Literal["pixel", "vision"] = Query(default="pixel"),
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Görsel QA'yı yeniden çalıştırır (pixel: ücretsiz Pillow, vision: Gemini/mock) ve DB'yi günceller."""
+    with open_db(ctx) as conn:
+        row = conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="İş bulunamadı.")
+        job = ContentJob.from_row(row)
+        batch, _template, manifest = _load_batch_and_manifest(conn, job.batch_id)
+        media_path = (job.output_media_path or "").strip()
+        if not media_path:
+            raise HTTPException(
+                status_code=409, detail="İş henüz render edilmedi; görsel QA çalıştırılamaz."
+            )
+        media_type = manifest.media_type.value
+        variant = None
+        try:
+            variant = (json.loads(job.layout_overrides_json or "{}") or {}).get("designVariant")
+        except (json.JSONDecodeError, AttributeError):
+            variant = None
+
+        if media_type != "POST":
+            report = visual_qa_service.check_job_media(media_path, media_type, variant)
+        elif mode == "vision":
+            try:
+                report = visual_qa_service.run_vision_check(media_path, variant)
+            except visual_qa_service.VisualQAVisionError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        else:
+            report = visual_qa_service.check_job_media(
+                media_path,
+                media_type,
+                variant,
+                background_path=job.background_image_path,
+            )
+        visual_qa_service.persist_report(conn, job_id, report)
+
+        job_items = _load_batch_jobs(conn, job.batch_id)
+        item = next(i for i in job_items if i["job"].id == job_id)
+        serialized = _serialize_batch_job(item["job"], item["branch"], manifest, batch, ctx)
+    return JSONResponse(content={"ok": True, "mode": mode, "job": serialized, "report": report})
+
+
+@router.post("/jobs/{job_id}/visual-qa/auto-fix")
+def api_auto_fix_job_visual_qa(
+    job_id: int,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Visual QA bulgularını $0 deterministik onarımlarla düzeltip işi yeniden render kuyruğuna alır."""
+    with open_db(ctx) as conn:
+        row = conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="İş bulunamadı.")
+        job = ContentJob.from_row(row)
+
+        if job.status == JobStatus.PAYLASILDI:
+            raise HTTPException(
+                status_code=409,
+                detail="Paylaşılmış işler otomatik değiştirilemez; yeni bir kampanya başlatın veya kopya oluşturun.",
+            )
+        if job.status == JobStatus.RENDER_KUYRUKTA:
+            raise HTTPException(
+                status_code=409,
+                detail="Render kuyruğundaki iş otomatik düzeltilemez; mevcut render tamamlanmasını bekleyin.",
+            )
+
+        batch, _template, manifest = _load_batch_and_manifest(conn, job.batch_id)
+        if manifest.media_type != MediaType.POST:
+            raise HTTPException(
+                status_code=400,
+                detail="Otomatik görsel QA düzeltmesi yalnızca 4:5 Post işleri için desteklenir.",
+            )
+
+        effective_bg_dir = (
+            background_pool.BACKGROUNDS_DIR
+            if background_pool.BACKGROUNDS_DIR != background_pool._DEFAULT_BACKGROUNDS_DIR
+            else ctx.backgrounds_dir
+        )
+
+        (
+            updated_text_fields,
+            updated_generated_props,
+            new_bg_path,
+            updated_overrides_json,
+            fixed_actions_tr,
+        ) = visual_qa_service.apply_deterministic_auto_fix(
+            conn,
+            job,
+            batch.concept_code,
+            backgrounds_dir=effective_bg_dir,
+        )
+
+        now = datetime.now(timezone.utc)
+        working = job
+        if working.status in (JobStatus.RENDER_EDILDI, JobStatus.ONAYLANDI):
+            working = working.transition_to(
+                JobStatus.REVIZE_GEREKLI,
+                by_operator=True,
+                note="Görsel QA otomatik düzeltme uygulandı.",
+                now=now,
+            )
+        if working.status in (JobStatus.REVIZE_GEREKLI, JobStatus.HATA, JobStatus.TASLAK):
+            working = working.transition_to(
+                JobStatus.METIN_HAZIR,
+                note="Otomatik düzeltme sonrası yeniden render için hazırlandı.",
+                now=now,
+            )
+
+        history_payload = [e.model_dump(mode="json") for e in working.status_history]
+        with conn:
+            conn.execute(
+                """
+                UPDATE content_jobs
+                SET text_fields = ?,
+                    generated_props_json = ?,
+                    background_image_path = ?,
+                    layout_overrides_json = ?,
+                    visual_qa_retry_count = 0,
+                    status = ?,
+                    status_history = ?,
+                    error_message = NULL,
+                    error_log = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(updated_text_fields, ensure_ascii=False),
+                    json.dumps(updated_generated_props, ensure_ascii=False),
+                    new_bg_path,
+                    updated_overrides_json,
+                    working.status.value,
+                    json.dumps(history_payload, ensure_ascii=False),
+                    now.isoformat(),
+                    job_id,
+                ),
+            )
+
+        ctx.render_worker.enqueue_job(conn, job_id, by_operator=True, now=now)
+
+        refreshed_row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        updated_job = ContentJob.from_row(refreshed_row)
+        branch = get_branch(conn, updated_job.branch_id)
+        job_items = _load_batch_jobs(conn, job.batch_id)
+        summary = _compute_queue_summary(job_items)
+        serialized = _serialize_batch_job(updated_job, branch, manifest, batch, ctx)
+
+    return JSONResponse(
+        content={
+            "ok": True,
+            "fixed_actions_tr": fixed_actions_tr,
+            "requeued": True,
+            "job": serialized,
+            "queue_summary": summary,
+        }
+    )
+
+
 @router.post("/jobs/{job_id}/mark-published")
 def api_mark_job_published(
     job_id: int,
@@ -1027,14 +1207,22 @@ def _build_sample_preview_data(
         if overlay_mode is not None
         else ("clean" if background_image_path else "themed")
     )
+    bg_preset = parse_background_preset(background_image_path)
+    default_design_variant = (
+        "center_stage" if manifest.code == "exam_schedule_post" else "top_hero"
+    )
     layout_overrides: dict[str, Any] = {
         "version": 1,
-        "themeVariant": theme,
+        "themeVariant": bg_preset["themeVariant"] if bg_preset else theme,
         "overlayMode": effective_overlay,
-        "logoTone": "light" if theme == "navy" else "dark",
+        "logoTone": (
+            bg_preset["logoTone"]
+            if bg_preset
+            else ("light" if theme == "navy" else "dark")
+        ),
         "fontPreset": "poster" if manifest.code == "exam_schedule_post" else "modern",
         "designVariant": (
-            "center_stage" if manifest.code == "exam_schedule_post" else "top_hero"
+            bg_preset["designVariant"] if bg_preset else default_design_variant
         ),
     }
 
@@ -1126,7 +1314,24 @@ async def api_generate_template_sample_preview(
         sample_branch = _pick_sample_branch(conn)
 
     pool_files = list_concept_backgrounds(clean_code, backgrounds_dir=ctx.backgrounds_dir)
-    sample_bg_path = str(pool_files[0]) if pool_files else None
+    target_variant = "center_stage" if manifest.code == "exam_schedule_post" else "top_hero"
+    matching_pool = [
+        p
+        for p in pool_files
+        if (preset := parse_background_preset(p.name)) is not None
+        and preset["designVariant"] == target_variant
+    ]
+    themed_pool = [
+        p
+        for p in matching_pool
+        if (preset := parse_background_preset(p.name)) is not None
+        and preset["themeVariant"] == req_params.theme
+    ]
+    compatible_pool = themed_pool or matching_pool or [
+        p for p in pool_files if is_background_compatible_with_variant(p.name, target_variant)
+    ]
+    chosen_pool = compatible_pool or pool_files
+    sample_bg_path = str(chosen_pool[0]) if chosen_pool else None
     props = _build_sample_preview_data(
         manifest,
         sample_branch,
@@ -1605,13 +1810,16 @@ def api_approve_all_batch_jobs(
 ) -> JSONResponse:
     """Partideki tüm RENDER_EDILDI işleri toplu onaylar."""
     with open_db(ctx) as conn:
-        approved_count = perform_approve_all_batch_jobs(conn, batch_id)
+        approved_count, skipped_qa_failed = perform_approve_all_batch_jobs_detailed(
+            conn, batch_id
+        )
         payload = _build_batch_detail_payload(conn, ctx, batch_id)
     return JSONResponse(
         content={
             "ok": True,
             "batch_id": batch_id,
             "approved_count": approved_count,
+            "skipped_qa_failed_job_ids": skipped_qa_failed,
             **payload,
         }
     )

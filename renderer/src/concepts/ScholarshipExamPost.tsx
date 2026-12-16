@@ -207,6 +207,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
     compact = true,
     align: "center" | "flex-start" = "center",
     includeContactPill = true,
+    footerGap = 10,
   ) => (
     <div
       data-editor-block="footer_logo"
@@ -216,7 +217,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
         flexDirection: "column",
         alignItems: align,
         justifyContent: "center",
-        gap: 10,
+        gap: footerGap,
         width: "100%",
       }}
     >
@@ -288,8 +289,8 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
         />
       ) : null}
 
-      {/* Variant-specific readability scrims only when overlayMode is themed on navy */}
-      {overlayMode === "themed" && themeVariant === "navy" && designVariant === "top_hero" ? (
+      {/* Soft edge readability scrims for top_hero (keeps middle scene clear) */}
+      {designVariant === "top_hero" ? (
         <>
           <div
             style={{
@@ -297,9 +298,13 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
               top: 0,
               left: 0,
               right: 0,
-              height: 410,
+              height: overlayMode === "themed" ? 410 : 350,
               background:
-                "linear-gradient(180deg, rgba(4, 14, 48, 0.78) 0%, rgba(4, 14, 48, 0.38) 65%, rgba(4, 14, 48, 0) 100%)",
+                themeVariant === "navy"
+                  ? `linear-gradient(180deg, rgba(4, 14, 48, ${overlayMode === "themed" ? 0.78 : 0.62}) 0%, rgba(4, 14, 48, ${overlayMode === "themed" ? 0.38 : 0.24}) 65%, rgba(4, 14, 48, 0) 100%)`
+                  : themeVariant === "yellow"
+                    ? "linear-gradient(180deg, rgba(255, 212, 0, 0.42) 0%, rgba(255, 212, 0, 0.14) 65%, rgba(255, 212, 0, 0) 100%)"
+                    : "linear-gradient(180deg, rgba(246, 248, 252, 0.62) 0%, rgba(246, 248, 252, 0.22) 65%, rgba(246, 248, 252, 0) 100%)",
               pointerEvents: "none",
             }}
           />
@@ -309,11 +314,11 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
               bottom: 0,
               left: 0,
               right: 0,
-              height: 390,
+              height: overlayMode === "themed" ? 390 : 340,
               background:
                 resolvedLogoTone === "dark"
-                  ? "linear-gradient(0deg, rgba(246, 248, 252, 0.88) 0%, rgba(246, 248, 252, 0.48) 65%, rgba(246, 248, 252, 0) 100%)"
-                  : "linear-gradient(0deg, rgba(4, 14, 48, 0.86) 0%, rgba(4, 14, 48, 0.44) 65%, rgba(4, 14, 48, 0) 100%)",
+                  ? `linear-gradient(0deg, rgba(246, 248, 252, ${overlayMode === "themed" ? 0.88 : 0.72}) 0%, rgba(246, 248, 252, ${overlayMode === "themed" ? 0.48 : 0.28}) 65%, rgba(246, 248, 252, 0) 100%)`
+                  : `linear-gradient(0deg, rgba(4, 14, 48, ${overlayMode === "themed" ? 0.86 : 0.7}) 0%, rgba(4, 14, 48, ${overlayMode === "themed" ? 0.44 : 0.26}) 65%, rgba(4, 14, 48, 0) 100%)`,
               pointerEvents: "none",
             }}
           />
@@ -384,6 +389,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
               textAlign: "center",
               gap: 14,
               width: "100%",
+              paddingTop: 12,
             }}
           >
             {renderBadge({
@@ -631,35 +637,41 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
             flexDirection: "column",
             justifyContent: "space-between",
             alignItems: "center",
+            paddingTop: 105,
+            paddingBottom: 6,
+            gap: 20,
           }}
         >
-          <div style={{ width: "100%", display: "flex", justifyContent: "flex-end", minHeight: 54 }}>
-            {renderBadge({
-              transform: `${computeBlockStyle(overrides, "badge_text").transform || ""} rotate(3deg)`.trim(),
-            })}
-          </div>
-
           <div
             style={{
+              flex: 1,
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
+              justifyContent: "center",
               textAlign: "center",
-              gap: 24,
+              gap: 34,
               width: "100%",
-              maxWidth: 760,
-              paddingInline: 20,
+              maxWidth: 800,
+              paddingInline: 24,
             }}
           >
+            {renderBadge({
+              fontSize: fontPreset === "editorial" ? 28 : 23,
+              padding: "9px 24px",
+              maxWidth: 480,
+              transform: `${computeBlockStyle(overrides, "badge_text").transform || ""} rotate(-1.5deg)`.trim(),
+            })}
+
             {showTextOverlay ? (
               <div
                 data-editor-block="headline"
                 style={{
                   ...computeBlockStyle(overrides, "headline"),
                   fontFamily: headlineFont,
-                  fontSize: headline.length > 26 ? 66 : headline.length > 14 ? 76 : 84,
+                  fontSize: headline.length > 26 ? 68 : headline.length > 14 ? 82 : 88,
                   fontWeight: 900,
-                  lineHeight: 1.04,
+                  lineHeight: 1.03,
                   textTransform: "uppercase",
                   textShadow: headlineTextShadow,
                   textAlign: "center",
@@ -684,19 +696,19 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
                   display: "flex",
                   flexDirection: "column",
                   alignItems: "center",
-                  gap: 6,
+                  gap: 8,
                   backgroundColor: RED,
                   color: "#FFFFFF",
-                  padding: "20px 48px",
+                  padding: "24px 56px",
                   borderRadius: 20,
                   border: `4px solid ${YELLOW}`,
-                  boxShadow: "0 14px 32px rgba(0, 0, 0, 0.36)",
+                  boxShadow: "0 14px 32px rgba(0, 0, 0, 0.32)",
                 }}
               >
                 <span
                   style={{
                     fontFamily: OSWALD_FONT_STACK,
-                    fontSize: 64,
+                    fontSize: 66,
                     fontWeight: 900,
                     lineHeight: 1.02,
                     letterSpacing: 1,
@@ -724,14 +736,15 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
                 data-editor-block="target_grades"
                 style={{
                   ...computeBlockStyle(overrides, "target_grades"),
-                  backgroundColor: "rgba(255, 255, 255, 0.95)",
+                  backgroundColor: "rgba(255, 255, 255, 0.96)",
                   color: NAVY,
                   fontFamily: bodyFont,
                   fontSize: 28,
                   fontWeight: 800,
-                  padding: "14px 36px",
+                  padding: "15px 42px",
                   borderRadius: 999,
-                  boxShadow: "0 8px 22px rgba(0, 0, 0, 0.25)",
+                  border: `2px solid ${hexToRgba(NAVY, 0.14)}`,
+                  boxShadow: "0 8px 22px rgba(0, 0, 0, 0.22)",
                 }}
               >
                 {targetGrades}
@@ -739,7 +752,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
             ) : null}
           </div>
 
-          {renderFooterLogo(true, "center")}
+          {renderFooterLogo(true, "center", true, 16)}
         </div>
       ) : null}
 
@@ -753,6 +766,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
               top: 60,
               left: 60,
               right: 60,
+              paddingTop: 12,
               zIndex: 10,
               display: "flex",
               justifyContent: "flex-end",
@@ -774,7 +788,7 @@ export const ScholarshipExamPost: React.FC<ConceptRenderProps> = ({
               zIndex: 10,
               backgroundColor: hexToRgba(palette.background, 0.94),
               borderTop: `6px solid ${themeVariant === "yellow" ? RED : YELLOW}`,
-              padding: "32px 60px 40px 60px",
+              padding: "28px 60px 60px 60px",
               display: "flex",
               flexDirection: "column",
               justifyContent: "space-between",

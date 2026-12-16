@@ -37,7 +37,16 @@ from app.db.models import (
     get_output_profile,
     parse_layout_overrides,
 )
-from app.services.background_pool import assign_background_for_job
+import logging
+
+from app.services.background_pool import (
+    _extract_explicit_design_variant,
+    assign_background_for_job,
+    is_background_compatible_with_variant,
+    pick_next_background,
+    sync_layout_overrides_with_background,
+)
+from app.services.visual_qa_service import check_job_media, persist_report
 from app.services.branch_service import get_branch
 from app.services.publisher import LocalPanelPublisher, build_job_export_dir
 from app.services.template_registry import (
@@ -46,6 +55,9 @@ from app.services.template_registry import (
     validate_job_text_fit,
 )
 from app.services.variation_agent import build_brand_props
+
+
+logger = logging.getLogger(__name__)
 
 
 class RenderError(Exception):
@@ -249,6 +261,9 @@ class RenderResult(BaseModel):
 class RendererBackend(ABC):
     """Deterministik medya render motoru soyut arayüzü."""
 
+    # False ise çıktı yer tutucudur (ör. MockRenderer); piksel QA kapısı atlanır.
+    produces_real_media: bool = True
+
     @abstractmethod
     def render(
         self,
@@ -285,6 +300,8 @@ class RendererBackend(ABC):
 
 class MockRenderer(RendererBackend):
     """Çevrimdışı testler için geçici dosya + atomik taşıma kullanan sahte renderer."""
+
+    produces_real_media = False
 
     def __init__(
         self,
@@ -839,6 +856,13 @@ class RenderWorker:
                     "render_started_at": None,
                 }
             )
+            # Yeni (operatör tetikli) render döngüsü: QA kurtarma hakkı sıfırlanır.
+            with conn:
+                conn.execute(
+                    "UPDATE content_jobs SET visual_qa_status = NULL,"
+                    " visual_qa_report_json = NULL, visual_qa_retry_count = 0 WHERE id = ?",
+                    (job_id,),
+                )
             _persist_render_job(
                 conn,
                 updated,
@@ -851,6 +875,89 @@ class RenderWorker:
 
         self._queue.put(job_id)
         return updated
+
+    def _run_visual_qa_gate(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        job_id: int,
+        batch: CampaignBatch,
+        branch: BranchAccount,
+        template: ConceptTemplateRecord,
+        manifest: Any,
+        profile_extension: str,
+        target_path: Path,
+    ) -> None:
+        """Render sonrası piksel QA çalıştırır; uyumsuz zeminde en fazla 1 kez kurtarma render'ı yapar."""
+        row = conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            return
+        job = ContentJob.from_row(row)
+        variant = _extract_explicit_design_variant(job.layout_overrides_json)
+
+        report = check_job_media(
+            target_path,
+            template.media_type.value,
+            variant,
+            background_path=job.background_image_path,
+        )
+        persist_report(conn, job_id, report)
+
+        if report["status"] != "FAIL" or job.visual_qa_retry_count != 0:
+            return
+        mismatch = any(i.get("code") == "BACKGROUND_VARIANT_MISMATCH" for i in report["issues"])
+        if not mismatch or variant is None:
+            return
+
+        new_bg = pick_next_background(
+            conn, batch.concept_code, job_id=job_id, design_variant=variant
+        )
+        if new_bg is None or not is_background_compatible_with_variant(new_bg, variant):
+            return
+
+        synced = sync_layout_overrides_with_background(job.layout_overrides_json, new_bg)
+        with conn:
+            conn.execute(
+                "UPDATE content_jobs SET background_image_path = ?, layout_overrides_json = ?,"
+                " visual_qa_retry_count = 1 WHERE id = ?",
+                (str(new_bg), synced or job.layout_overrides_json, job_id),
+            )
+
+        # Tek seferlik yeniden render (döngü yok: retry_count artık 1).
+        row = conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
+        job = ContentJob.from_row(row)
+        try:
+            overrides = parse_layout_overrides(job.layout_overrides_json)
+            props = _build_render_props(
+                job,
+                batch,
+                branch,
+                background_image_path=str(new_bg),
+                layout_overrides=overrides,
+            )
+            staged = target_path.parent / (
+                f".tmp_qa_{job_id}_{uuid4().hex[:8]}.{profile_extension}"
+            )
+            try:
+                self.renderer.render(
+                    job=job, template=template, props=props, output_path=staged
+                )
+                self._validate_output(staged, template.media_type)
+                os.replace(staged, target_path)
+            finally:
+                if staged.exists():
+                    staged.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001 - kurtarma hatası işi çökertmez
+            logger.warning("Visual QA kurtarma render'ı başarısız (job_id=%s): %s", job_id, exc)
+            return
+
+        second = check_job_media(
+            target_path,
+            template.media_type.value,
+            variant,
+            background_path=str(new_bg),
+        )
+        persist_report(conn, job_id, second, retry_count=1)
 
     def process_job(
         self,
@@ -994,6 +1101,22 @@ class RenderWorker:
                     conn=conn,
                     now=timestamp,
                 )
+                if template.media_type == MediaType.POST and getattr(
+                    self.renderer, "produces_real_media", True
+                ):
+                    try:
+                        self._run_visual_qa_gate(
+                            conn,
+                            job_id=job_id,
+                            batch=batch,
+                            branch=branch,
+                            template=template,
+                            manifest=manifest,
+                            profile_extension=profile.extension,
+                            target_path=target_path,
+                        )
+                    except Exception as qa_exc:  # noqa: BLE001 - QA asla işi çökertmez
+                        logger.warning("Visual QA kapısı atlandı (job_id=%s): %s", job_id, qa_exc)
                 refreshed = conn.execute(
                     "SELECT * FROM content_jobs WHERE id = ?",
                     (job_id,),

@@ -43,6 +43,7 @@ _APP_DIR = Path(__file__).resolve().parent
 _WEB_DIR = _APP_DIR / "web"
 _TEMPLATES_HTML_DIR = _WEB_DIR / "templates"
 _STATIC_DIR = _WEB_DIR / "static"
+_FAVICON_SVG = _STATIC_DIR / "img" / "favicon.svg"
 _STUDIO_INDEX_HTML = _STATIC_DIR / "studio" / "index.html"
 _EDITOR_STATIC_DIR = _APP_DIR / "static" / "editor"
 
@@ -344,6 +345,13 @@ def create_app(
         """Yerel sunucu hazırlık kontrolü uç noktası."""
         return {"status": "ok"}
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def serve_favicon() -> Response:
+        """Tarayıcıların otomatik /favicon.ico isteğini yerel SVG ikonu ile yanıtlar."""
+        if _FAVICON_SVG.is_file():
+            return FileResponse(path=_FAVICON_SVG, media_type="image/svg+xml")
+        return Response(status_code=204)
+
     @app.get("/studio")
     @app.get("/studio/{path:path}")
     def serve_studio_spa(request: Request, path: str = "") -> Response:
@@ -456,3 +464,10 @@ def create_app(
     app.include_router(api_v1.router)
 
     return app
+
+
+def __getattr__(name: str) -> Any:
+    """`uvicorn app.web_app:app` çağrısı için uygulamayı import yan etkisi olmadan üretir."""
+    if name == "app":
+        return create_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

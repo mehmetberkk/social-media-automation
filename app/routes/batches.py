@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -59,6 +60,7 @@ from app.services.variation_agent import (
     VariationError,
     VariationOutput,
     build_generated_props,
+    is_cross_branch_unique_field,
 )
 from app.web_app import AppContext, get_ctx, open_db
 
@@ -78,6 +80,48 @@ def _normalize_turkish_text(text: str) -> str:
 normalize_turkish_text = _normalize_turkish_text
 
 
+def check_cross_branch_duplicate_error(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: int,
+    job_id: int,
+    manifest: ConceptManifest,
+    cleaned_fields: Mapping[str, str],
+    caption_text: str,
+) -> str | None:
+    """Yalnızca şubeye özgü yaratıcı alanlar ve caption üzerinde Türkçe normalize kopya kontrolü yapar."""
+    other_rows = conn.execute(
+        """
+        SELECT cj.text_fields, cj.caption, ba.display_name AS branch_display_name
+        FROM content_jobs cj
+        JOIN branch_accounts ba ON ba.id = cj.branch_id
+        WHERE cj.batch_id = ? AND cj.id != ?
+        """,
+        (batch_id, job_id),
+    ).fetchall()
+    norm_caption = _normalize_turkish_text(caption_text)
+    for other_row in other_rows:
+        other_name = str(other_row["branch_display_name"])
+        other_fields = json.loads(other_row["text_fields"] or "{}")
+        for spec in manifest.text_fields:
+            if spec.name in FORBIDDEN_TEXT_FIELD_NAMES:
+                continue
+            if not is_cross_branch_unique_field(spec.name, manifest):
+                continue
+            norm_val = _normalize_turkish_text(cleaned_fields.get(spec.name, ""))
+            if norm_val and norm_val == _normalize_turkish_text(str(other_fields.get(spec.name, ""))):
+                return (
+                    f"'{spec.label}' alanı aynı partideki '{other_name}' şubesiyle aynı "
+                    "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir metin girin."
+                )
+        if norm_caption and norm_caption == _normalize_turkish_text(str(other_row["caption"] or "")):
+            return (
+                f"Instagram açıklaması (caption) aynı partideki '{other_name}' şubesiyle aynı "
+                "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir açıklama girin."
+            )
+    return None
+
+
 def validate_editor_text_edit(
     conn: sqlite3.Connection,
     *,
@@ -89,9 +133,11 @@ def validate_editor_text_edit(
     existing_text_fields: dict[str, Any] | None = None,
     existing_caption: str = "",
 ) -> tuple[dict[str, str], str, str | None]:
-    """Editör metin doğrulaması: max_chars, zorunlu alan, kampanya içi Türkçe benzersizlik.
+    """Editör metin doğrulaması: max_chars, zorunlu alan, yaratıcı alanlarda Türkçe benzersizlik.
 
     Şube/marka alanları (FORBIDDEN_TEXT_FIELD_NAMES) ve manifest dışı alanlar değiştirilemez.
+    Ortak olgusal/yapısal alanlar (exam_date, exam_days, target_grades, cta_text vb.)
+    çapraz-şube kopya reddinden muaftır.
     Dönüş: (temizlenmiş alanlar, caption, hata mesajı | None).
     """
     spec_names = {spec.name for spec in manifest.text_fields}
@@ -131,37 +177,16 @@ def validate_editor_text_edit(
             f"(girilen: {len(caption_text)}).",
         )
 
-    other_rows = conn.execute(
-        """
-        SELECT cj.text_fields, cj.caption, ba.display_name AS branch_display_name
-        FROM content_jobs cj
-        JOIN branch_accounts ba ON ba.id = cj.branch_id
-        WHERE cj.batch_id = ? AND cj.id != ?
-        """,
-        (batch_id, job_id),
-    ).fetchall()
-    norm_caption = _normalize_turkish_text(caption_text)
-    for other_row in other_rows:
-        other_name = str(other_row["branch_display_name"])
-        other_fields = json.loads(other_row["text_fields"] or "{}")
-        for spec in manifest.text_fields:
-            if spec.name in FORBIDDEN_TEXT_FIELD_NAMES:
-                continue
-            norm_val = _normalize_turkish_text(cleaned.get(spec.name, ""))
-            if norm_val and norm_val == _normalize_turkish_text(str(other_fields.get(spec.name, ""))):
-                return (
-                    {},
-                    caption_text,
-                    f"'{spec.label}' alanı aynı partideki '{other_name}' şubesiyle aynı "
-                    "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir metin girin.",
-                )
-        if norm_caption and norm_caption == _normalize_turkish_text(str(other_row["caption"] or "")):
-            return (
-                {},
-                caption_text,
-                f"Instagram açıklaması (caption) aynı partideki '{other_name}' şubesiyle aynı "
-                "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir açıklama girin.",
-            )
+    dup_error = check_cross_branch_duplicate_error(
+        conn,
+        batch_id=batch_id,
+        job_id=job_id,
+        manifest=manifest,
+        cleaned_fields=cleaned,
+        caption_text=caption_text,
+    )
+    if dup_error is not None:
+        return {}, caption_text, dup_error
     return cleaned, caption_text, None
 
 
@@ -590,6 +615,20 @@ async def parse_batch_shared_params(
                 str(exc),
                 field_errors={text_key: str(exc)},
             ) from exc
+
+    for extra_key in (
+        "campaign_topic",
+        "exam_name",
+        "occasion_name",
+        "exam_date",
+        "exam_days",
+        "target_grades",
+        "cta_text",
+    ):
+        if extra_key not in shared_params:
+            raw_extra = form.get(f"shared__{extra_key}")
+            if isinstance(raw_extra, str) and raw_extra.strip():
+                shared_params[extra_key] = raw_extra.strip()
 
     return shared_params
 
@@ -1038,7 +1077,18 @@ def perform_regenerate_job(
 
 
 def perform_approve_all_batch_jobs(conn: sqlite3.Connection, batch_id: int) -> int:
-    """Partideki tüm RENDER_EDILDI işleri ONAYLANDI durumuna geçirir ve onaylanan sayıyı döndürür."""
+    """Partideki tüm RENDER_EDILDI işleri ONAYLANDI durumuna geçirir ve onaylanan sayıyı döndürür.
+
+    `visual_qa_status == "FAIL"` olan işler atlanır (bkz. `perform_approve_all_batch_jobs_detailed`).
+    """
+    approved_count, _skipped = perform_approve_all_batch_jobs_detailed(conn, batch_id)
+    return approved_count
+
+
+def perform_approve_all_batch_jobs_detailed(
+    conn: sqlite3.Connection, batch_id: int
+) -> tuple[int, list[int]]:
+    """Toplu onay: QA `FAIL` işleri atlar; (onaylanan sayı, atlanan iş kimlikleri) döndürür."""
     _load_batch_and_manifest(conn, batch_id)
     rows = conn.execute(
         "SELECT * FROM content_jobs WHERE batch_id = ? AND status = ? ORDER BY id ASC",
@@ -1046,8 +1096,12 @@ def perform_approve_all_batch_jobs(conn: sqlite3.Connection, batch_id: int) -> i
     ).fetchall()
     timestamp = datetime.now(timezone.utc)
     approved_count = 0
+    skipped_qa_failed: list[int] = []
     for row in rows:
         job = ContentJob.from_row(row)
+        if job.visual_qa_status == "FAIL":
+            skipped_qa_failed.append(int(job.id))
+            continue
         try:
             updated = job.transition_to(
                 JobStatus.ONAYLANDI,
@@ -1070,7 +1124,7 @@ def perform_approve_all_batch_jobs(conn: sqlite3.Connection, batch_id: int) -> i
             actor="operator",
         )
         approved_count += 1
-    return approved_count
+    return approved_count, skipped_qa_failed
 
 
 def perform_retry_batch_job(
@@ -1202,39 +1256,14 @@ async def save_job_text_fields(
             )
 
         if validation_error is None:
-            other_rows = conn.execute(
-                """
-                SELECT cj.id, cj.text_fields, cj.caption, ba.display_name AS branch_display_name
-                FROM content_jobs cj
-                JOIN branch_accounts ba ON ba.id = cj.branch_id
-                WHERE cj.batch_id = ? AND cj.id != ?
-                """,
-                (batch_id, job_id),
-            ).fetchall()
-            norm_caption = _normalize_turkish_text(caption_text)
-            for other_row in other_rows:
-                other_branch_name = str(other_row["branch_display_name"])
-                other_fields = json.loads(other_row["text_fields"] or "{}")
-                for spec in manifest.text_fields:
-                    if spec.name in FORBIDDEN_TEXT_FIELD_NAMES:
-                        continue
-                    norm_val = _normalize_turkish_text(cleaned_fields.get(spec.name, ""))
-                    norm_other = _normalize_turkish_text(str(other_fields.get(spec.name, "")))
-                    if norm_val and norm_val == norm_other:
-                        validation_error = (
-                            f"'{spec.label}' alanı aynı partideki '{other_branch_name}' şubesiyle aynı "
-                            "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir metin girin."
-                        )
-                        break
-                if validation_error is not None:
-                    break
-                norm_other_caption = _normalize_turkish_text(str(other_row["caption"] or ""))
-                if norm_caption and norm_caption == norm_other_caption:
-                    validation_error = (
-                        f"Instagram açıklaması (caption) aynı partideki '{other_branch_name}' şubesiyle aynı "
-                        "(normalize kopya tespit edildi). Lütfen bu şube için özgün bir açıklama girin."
-                    )
-                    break
+            validation_error = check_cross_branch_duplicate_error(
+                conn,
+                batch_id=batch_id,
+                job_id=job_id,
+                manifest=manifest,
+                cleaned_fields=cleaned_fields,
+                caption_text=caption_text,
+            )
 
         if validation_error is not None:
             if request.headers.get("HX-Request") == "true":

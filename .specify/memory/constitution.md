@@ -1,13 +1,13 @@
 <!--
 SYNC IMPACT REPORT
 ==================
-Version change: 1.1.0 → 1.2.0
-Bump gerekçesi: MINOR — Gelecekteki `/speckit-specify` ve `/speckit-plan` adımlarının güncel
-uygulama mimarisini doğru bağlamla okuyabilmesi için `Güncel Mimari Temel Çizgisi (Baseline)`
-bölümü eklendi; mevcut 7 çekirdek ilke aynen korundu.
+Version change: 1.2.0 → 1.3.0
+Bump gerekçesi: MINOR — Kalıcı görsel kalite kapısı olarak `.specify/memory/visual_qa_rubric.md`
+ve `scripts/visual_qa_check.py` zorunlu referansları İlke VII, Kalite Kapıları ve Uyum Kontrol
+Listesine eklendi.
 
-Değiştirilen ilkeler: Yok
-Eklenen bölümler:
+Değiştirilen ilkeler: İlke VII (görsel kalite rubriği referansı)
+Eklenen bölümler: Yok
   - Güncel Mimari Temel Çizgisi (Baseline) (hibrit arayüz, `/api/v1` + `/api/v1/ai`,
     çoklu iskelet & havuz motoru, çevrimdışı bundle kuralı)
 Kaldırılan bölümler: Yok
@@ -173,6 +173,10 @@ alınmaz.
   tuval): üstten 250 px, alttan 340 px (Reels için alttan 420 px), yanlardan 60 px. Bu değerler
   tek bir yapılandırmada tutulur.
 - Taşma veya güvenli alan testi başarısız olan şablon aktif edilMEMELİDİR (MUST NOT).
+- Tüm afiş şablonları ve görsel yerleşim değişiklikleri `.specify/memory/visual_qa_rubric.md`
+  içindeki 4 kırmızı bayrak (ölü boşluk, iskelet–zemin çelişkisi, logo/kurum kimliği,
+  kenar çakışması/dikey ritim) kurallarına ve `scripts/visual_qa_check.py` otomatik denetimine
+  uymak ZORUNDADIR (MUST).
 - Durum makinesi geçişleri, kampanya içi caption/başlık benzersizliği ve LLM JSON şema
   doğrulaması için otomatik testler bulunMALIDIR (MUST).
 
@@ -224,8 +228,9 @@ Gelecekteki `/speckit-specify` ve `/speckit-plan` çalışmaları için doğrula
    uygulama kodundan önce tanımlanır ve sürümlenir.
 3. **Test kapısı:** Birleştirme öncesi çevrimdışı test paketi (mock fixture'lar, durum makinesi,
    benzersizlik, şema doğrulama) yeşil olmalıdır.
-4. **Şablon aktivasyon kapısı:** Konsept şablonu, İlke VII taşma ve güvenli alan doğrulamasını
-   geçmeden ve örnek render görsel olarak operatör tarafından incelenmeden aktif edilmez.
+4. **Şablon aktivasyon kapısı:** Konsept şablonu, İlke VII taşma ve güvenli alan doğrulamasını,
+   `.specify/memory/visual_qa_rubric.md` görsel kalite rubriğini (`scripts/visual_qa_check.py`
+   otomatik denetimi dahil) geçmeden ve örnek render görsel olarak incelenmeden aktif edilmez.
 5. **Render kapısı:** Toplu render yalnızca operatör onaylı metinlerle başlatılır (İlke IV).
 6. **Sözleşme kararlılığı:** `ContentJob` sözleşmesini bozan her değişiklik, Faz 2 geçişine
    etkisi açıklanarak gerekçelendirilir.
@@ -280,5 +285,8 @@ plan, görev listesi veya kod bu anayasayla çelişirse anayasa geçerlidir.
 - [ ] LLM ve render katmanları mock JSON fixture'larıyla ağsız test edilebiliyor. (VII)
 - [ ] Yeni/değişen şablon en uzun şube adı + maksimum uzunlukta Türkçe metinle taşma ve güvenli
       alan testinden geçti. (VII)
+- [ ] Üretilen afişler `.specify/memory/visual_qa_rubric.md` kurallarını ve
+      `scripts/visual_qa_check.py` denetimini geçti (ölü boşluk yok, iskelet–zemin uyumlu,
+      kurum türü/KURS ibaresi okunaklı). (VII)
 
-**Version**: 1.2.0 | **Ratified**: 2026-12-02 | **Last Amended**: 2026-12-14
+**Version**: 1.3.0 | **Ratified**: 2026-12-02 | **Last Amended**: 2026-12-16

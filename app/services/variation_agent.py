@@ -8,7 +8,7 @@ import re
 import sqlite3
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 import httpx
@@ -112,8 +112,11 @@ _CONCEPT_WRITING_GUIDES: dict[str, str] = {
     ),
     "scholarship_exam_post": (
         "`scholarship_exam_post` şablonu için kurallar: "
-        "1) `headline` kısa ve net sınav/bursluluk başlığı olmalıdır (maks. 42 karakter). "
-        "2) `exam_date`, `exam_days`, `target_grades`, `badge_text`, `cta_text` alanları `shared_params` ile tutarlı ve kısa olmalıdır. "
+        "1) `headline` (maks. 42 krk), `caption_hook`, `caption_body` ve `badge_text` alanları şube adı/ilçesi "
+        "ve iletişim ton notuna göre doğal ve özgün biçimde farklılaşmalıdır. "
+        "2) `exam_date`, `exam_days`, `target_grades` ve `cta_text` tüm şubelerde ortak olan olgusal/yapısal "
+        "alanlardır; `shared_params` veya `locked_factual_fields` içindeki değerlerle birebir sabit kalmalıdır "
+        "(şubeler için farklı sınav ayı veya günü uydurma). "
         "3) Görsel metinlere telefon veya adres yazma; şube iletişim bloğu şablonda otomatik eklenir."
     ),
     "exam_schedule_post": (
@@ -332,6 +335,143 @@ _CAPTION_PLACEHOLDER_NORMS: frozenset[str] = frozenset(
 _NON_TOPIC_SHARED_PARAM_KEYS: frozenset[str] = frozenset(
     {"background_tone", "aspect_ratio", "media_type", "layout_variant"}
 )
+_YEAR_4DIGIT_RE = re.compile(r"\b(20\d{2})\b")
+
+# Çapraz-şube kopya kontrolüne tabi yaratıcı metin alanları (plus caption_body/caption)
+CREATIVE_UNIQUE_TEXT_FIELDS: frozenset[str] = frozenset(
+    {
+        "headline",
+        "caption_hook",
+        "badge_text",
+        "intro_banner_text",
+    }
+)
+
+# Tüm şubelerde ortak olması beklenen olgusal/yapısal metin alanları (kopya reddinden muaf)
+FACTUAL_SHARED_TEXT_FIELDS: frozenset[str] = frozenset(
+    {
+        "exam_date",
+        "exam_days",
+        "target_grades",
+        "cta_text",
+        "schedule_rows",
+        "sections_json",
+        "date_badge",
+    }
+)
+
+# Çok şubeli partide tüm şubelere birebir sabit kilitlenen olgusal alanlar
+FACTUAL_LOCKABLE_TEXT_FIELDS: tuple[str, ...] = (
+    "exam_date",
+    "exam_days",
+    "target_grades",
+    "cta_text",
+)
+
+# Ortak kampanya konusu / brief anahtarları
+_CAMPAIGN_TOPIC_KEYS: tuple[str, ...] = (
+    "campaign_topic",
+    "exam_name",
+    "occasion_name",
+    "campaign_title",
+    "card_mode",
+)
+
+
+def is_cross_branch_unique_field(
+    field_name: str,
+    manifest: ConceptManifest | None = None,
+) -> bool:
+    """Alan adının şubeler arası kopya kontrolüne tabi yaratıcı bir alan olup olmadığını döndürür."""
+    if field_name in FACTUAL_SHARED_TEXT_FIELDS:
+        return False
+    if field_name in CREATIVE_UNIQUE_TEXT_FIELDS:
+        return True
+    if manifest is not None and field_name == get_primary_text_field_name(manifest):
+        return True
+    return False
+
+
+_SHARED_TO_FACTUAL_ALIASES: dict[str, str] = {
+    "exam_date": "exam_date",
+    "shared_exam_date": "exam_date",
+    "exam_days": "exam_days",
+    "shared_exam_days": "exam_days",
+    "target_grades": "target_grades",
+    "shared_target_grades": "target_grades",
+    "cta_text": "cta_text",
+    "shared_cta_text": "cta_text",
+}
+
+
+def extract_factual_shared_fields(
+    shared_params: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """shared_params içindeki dolu ortak olgusal alanları ayıklar."""
+    if not shared_params:
+        return {}
+    locked: dict[str, str] = {}
+    for source_key, target_key in _SHARED_TO_FACTUAL_ALIASES.items():
+        raw = shared_params.get(source_key)
+        if isinstance(raw, str):
+            cleaned = re.sub(r"\s+", " ", raw).strip()
+            if cleaned and target_key not in locked:
+                locked[target_key] = cleaned
+    raw_badge = shared_params.get("date_badge")
+    if isinstance(raw_badge, str) and raw_badge.strip():
+        locked["date_badge"] = re.sub(r"\s+", " ", raw_badge).strip()
+    for topic_key in _CAMPAIGN_TOPIC_KEYS:
+        raw_topic = shared_params.get(topic_key)
+        if isinstance(raw_topic, str):
+            cleaned_topic = re.sub(r"\s+", " ", raw_topic).strip()
+            if cleaned_topic and topic_key != "card_mode":
+                locked[topic_key] = cleaned_topic
+    return locked
+
+
+def _extract_explicit_years(
+    shared_params: Mapping[str, Any] | None,
+    branch: BranchAccount | None = None,
+) -> set[str]:
+    """Kampanya brief'inde veya şube marka sloganında açıkça geçen 4 haneli yılları toplar."""
+    allowed: set[str] = set()
+
+    def _scan(obj: Any) -> None:
+        if isinstance(obj, str):
+            for match in _YEAR_4DIGIT_RE.finditer(obj):
+                allowed.add(match.group(1))
+        elif isinstance(obj, Mapping):
+            for val in obj.values():
+                _scan(val)
+        elif isinstance(obj, Sequence) and not isinstance(obj, (bytes, bytearray)):
+            for item in obj:
+                _scan(item)
+
+    if shared_params:
+        _scan(shared_params)
+    if branch is not None and branch.brand_tagline:
+        _scan(branch.brand_tagline)
+    return allowed
+
+
+def _check_past_years(
+    field_label: str,
+    value: str,
+    *,
+    active_year: int,
+    allowed_explicit_years: set[str],
+) -> None:
+    if not value:
+        return
+    for match in _YEAR_4DIGIT_RE.finditer(value):
+        year_str = match.group(1)
+        year_num = int(year_str)
+        if year_num < active_year and year_str not in allowed_explicit_years:
+            raise VariationSchemaError(
+                f"'{field_label}' alanında geçmiş yıl ({year_str}) tespit edildi; "
+                f"aktif yıl {active_year} olup kampanya brief'inde açıkça belirtilmedikçe "
+                "geçmiş yıl yazılamaz."
+            )
 
 
 def _to_ascii_lower(text: str) -> str:
@@ -469,20 +609,30 @@ def validate_variation_output(
     shared_params: Mapping[str, Any] | None = None,
     branch: BranchAccount | None = None,
     strict_turkish_quality: bool = False,
+    current_year: int | None = None,
 ) -> VariationOutput:
     """Sağlayıcı çıktısını manifest kurallarına göre doğrular; marka alanlarını yok sayar."""
+    active_year = current_year if current_year is not None else date.today().year
+    allowed_explicit_years = _extract_explicit_years(shared_params, branch)
+    locked_factual = extract_factual_shared_fields(shared_params)
+
     allowed_names = {field.name for field in manifest.text_fields} - FORBIDDEN_TEXT_FIELD_NAMES
     cleaned_fields: dict[str, str] = {}
 
     for spec in manifest.text_fields:
         if spec.name not in allowed_names:
             continue
-        raw_value = output.text_fields.get(spec.name, "")
+        if spec.name in FACTUAL_LOCKABLE_TEXT_FIELDS and spec.name in locked_factual:
+            raw_value: Any = locked_factual[spec.name]
+        else:
+            raw_value = output.text_fields.get(spec.name, "")
         if not isinstance(raw_value, str):
             raise VariationSchemaError(
                 f"'{spec.name}' alanı metin olmalıdır (alınan: {type(raw_value).__name__})."
             )
         value = re.sub(r"\s+", " ", raw_value).strip()
+        if spec.name in FACTUAL_LOCKABLE_TEXT_FIELDS and spec.name in locked_factual:
+            value = value[: spec.max_chars].strip()
         if spec.required and not value:
             raise VariationSchemaError(
                 f"Zorunlu metin alanı '{spec.name}' boş olamaz."
@@ -503,6 +653,12 @@ def validate_variation_output(
                     f"'{spec.name}' alanı kendi manifest etiketi veya alan adıyla ('{value}') "
                     "birebir aynı olamaz; şubeye ve kampanyaya uygun özgün Türkçe metin üretin."
                 )
+            _check_past_years(
+                spec.name,
+                value,
+                active_year=active_year,
+                allowed_explicit_years=allowed_explicit_years,
+            )
             _check_turkish_text_quality(
                 spec.name,
                 value,
@@ -551,6 +707,12 @@ def validate_variation_output(
                     "olamaz; bilgilendirme ve harekete geçirici çağrı içeren en az 2 anlamlı "
                     "Türkçe cümle üretin."
                 )
+        _check_past_years(
+            "caption_body",
+            caption_body,
+            active_year=active_year,
+            allowed_explicit_years=allowed_explicit_years,
+        )
         _check_turkish_text_quality(
             "caption_body",
             caption_body,
@@ -575,6 +737,13 @@ def validate_variation_output(
         output.hashtags,
         max_hashtags=max(manifest.caption_rules.max_hashtags, 0),
     )
+    for tag in cleaned_hashtags:
+        _check_past_years(
+            "hashtags",
+            tag,
+            active_year=active_year,
+            allowed_explicit_years=allowed_explicit_years,
+        )
     cleaned_stock_query = sanitize_stock_query_en(
         output.stock_query_en,
         branch=branch,
@@ -748,6 +917,14 @@ class MockVariationProvider(VariationProvider):
         "planlı soru çözüm seanslarıyla",
     )
 
+    _BADGE_PHRASES: tuple[str, ...] = (
+        "Sınırlı Kontenjan",
+        "Erken Kayıt Avantajı",
+        "Burs Fırsatı",
+        "Özel Sınav Programı",
+        "Hemen Başvur",
+    )
+
     def generate(
         self,
         *,
@@ -764,20 +941,35 @@ class MockVariationProvider(VariationProvider):
         variant_idx = (branch.id + attempt + len(avoid_texts)) % len(self._ANGLE_PHRASES)
         angle = self._ANGLE_PHRASES[variant_idx]
         retry_tag = f" [V{attempt}.{len(avoid_texts) + 1}]" if attempt > 1 or avoid_texts else ""
+        active_year = date.today().year
 
         topic = str(
-            shared_params.get("occasion_name")
+            shared_params.get("campaign_topic")
+            or shared_params.get("occasion_name")
             or shared_params.get("exam_name")
+            or shared_params.get("campaign_title")
             or shared_params.get("card_mode")
             or manifest.name
         ).strip()
+        locked_factual = extract_factual_shared_fields(shared_params)
+        factual_defaults = {
+            "exam_date": "16 - 17 OCAK",
+            "exam_days": "Cumartesi - Pazar",
+            "target_grades": "4, 5, 6, 7, 9, 10 ve 11. Sınıflar",
+            "cta_text": "Başvuru için Hemen Bizi Arayın!",
+        }
 
         text_fields: dict[str, str] = {}
         for spec in manifest.text_fields:
-            if spec.name in ("headline", "intro_banner_text"):
+            if spec.name in FACTUAL_LOCKABLE_TEXT_FIELDS:
+                candidate = locked_factual.get(spec.name) or factual_defaults[spec.name]
+            elif spec.name in ("headline", "intro_banner_text"):
                 candidate = f"{district}: {topic}{retry_tag}"
             elif spec.name == "caption_hook":
                 candidate = f"{district} şubemizde {angle} yeni döneme hazırız.{retry_tag}"
+            elif spec.name == "badge_text":
+                badge_phrase = self._BADGE_PHRASES[variant_idx % len(self._BADGE_PHRASES)]
+                candidate = f"{district} {badge_phrase}{retry_tag}"
             elif spec.name == "subheadline":
                 candidate = f"{city} / {district} öğrencileri için özel program"
             elif spec.name in ("body_or_quote", "mid_quote_text"):
@@ -802,7 +994,7 @@ class MockVariationProvider(VariationProvider):
         )
 
         district_tag = re.sub(r"[^a-z0-9]", "", branch.slug.split("-")[0]) or "sube"
-        hashtags = [f"#{district_tag}egitim", "#yks2026", "#basari"]
+        hashtags = [f"#{district_tag}egitim", f"#yks{active_year}", "#basari"]
 
         return VariationOutput(
             text_fields=text_fields,
@@ -997,7 +1189,11 @@ def _build_structured_variation_prompts(
     avoid_texts: Sequence[str],
     attempt: int,
     retry_reason: str | None,
+    today: date | None = None,
 ) -> tuple[str, str]:
+    active_date = today or date.today()
+    active_year = active_date.year
+    locked_factual = extract_factual_shared_fields(shared_params)
     one_shot_example = json.dumps(
         {
             "text_fields": {
@@ -1015,7 +1211,7 @@ def _build_structured_variation_prompts(
                 "için erken kayıt dönemi başladı. Sınırlı kontenjan fırsatlarından "
                 "yararlanmak için şubemizden bilgi alın ve hemen kayıt olun."
             ),
-            "hashtags": ["#erkenkayit", "#dershane", "#yks2026"],
+            "hashtags": ["#erkenkayit", "#dershane", f"#yks{active_year}"],
             "stock_query_en": "students studying classroom desk",
         },
         ensure_ascii=False,
@@ -1025,6 +1221,10 @@ def _build_structured_variation_prompts(
         "Instagram içerikleri hazırlayan deneyimli bir Türkçe sosyal medya metin yazarısın. "
         "İçerik her zaman Türkiye'deki bir eğitim kurumu / kurs / sınav hazırlık şubesi "
         "(YKS, LGS, bursluluk, rehberlik, kayıt) içindir.",
+        f"TARİH VE YIL KURALI: Bugünün tarihi: {active_date.isoformat()}, aktif yıl: {active_year}. "
+        f"Kampanya brief'inde / `shared_params` içinde açıkça belirtilmedikçe geçmiş yıl "
+        f"(ör. {active_year - 1} veya daha eski yıllar) yazmak KESİNLİKLE YASAKTIR; her zaman aktif "
+        f"yıl ({active_year}) veya yaklaşan dönem ({active_year}/{active_year + 1}) tarihlerini kullan.",
         "Yalnızca manifestte tanımlanan dinamik metin alanlarını (`text_fields`), "
         "`caption_body`, `hashtags` ve opsiyonel `stock_query_en` (marka/şube bilgisi içermeyen "
         "2-5 kelimelik İngilizce stok arama terimi, en fazla 80 karakter; her zaman "
@@ -1056,14 +1256,27 @@ def _build_structured_variation_prompts(
         "`caption_rules.include_contact_block` veya `include_address` doğruysa telefon/adres "
         "zaten otomatik eklenir; metin içinde ham telefon, URL veya `@handle` yazma.",
         "6) `hashtags` alanına yalnızca kısa, okunaklı ve anlamlı Türkçe eğitim etiketleri yaz "
-        "(örn. '#erkenkayit', '#dershane', '#yks2026'); harf hatası veya bitişik anlamsız kelimeler üretme.",
+        f"(örn. '#erkenkayit', '#dershane', '#yks{active_year}'); harf hatası veya bitişik anlamsız kelimeler üretme.",
         "7) Her alan için manifestteki `max_chars` maksimum karakter sınırına (boşluklar "
         "ve noktalama işaretleri dahil) kesinlikle uy ve sonuna '...' koyarak kelime kesme.",
+        "8) ŞUBE ÖZGÜNLÜĞÜ VE OLGUSAL SABİTLİK: `headline`, `caption_hook`, `caption_body` ve "
+        "`badge_text` alanlarını şubenin `branch_context.district` ilçesine ve `branch_context.tone_notes` "
+        "üslubuna göre her şube için doğal ve özgün biçimde farklılaştır. Buna karşın kampanya formundan "
+        "gelen ortak olgusal/yapısal alanlar (`exam_date`, `exam_days`, `target_grades`, `cta_text`, "
+        "ortak kampanya konusu) tüm şubelerde BİREBİR AYNI kalmalıdır; şubeye göre farklı sınav ayı, "
+        "farklı gün veya farklı sınıf seviyesi ASLA uydurma.",
         f"ÖRNEK ÇIKTI STİLİ (buradaki ilçe ve kampanya adını kopyalama; yalnızca mevcut "
         f"şemada istenen `text_fields` anahtarlarını doldur): {one_shot_example}",
         "Yalnızca verilen JSON şemasına birebir uyan geçerli JSON döndür; açıklama "
         "veya markdown kod çiti ekleme.",
     ]
+    if locked_factual:
+        system_parts.append(
+            "KİLİTLİ KAMPANYA BİLGİLERİ: `locked_factual_fields` içindeki alanlar "
+            "(sınav tarihi, günler, hedef sınıflar, ortak kampanya konusu vb.) partideki TÜM "
+            "şubeler için sabitlenmiştir; ilgili `text_fields` alanlarında ve `caption_body` içinde "
+            "bu bilgilere birebir sadık kal."
+        )
     concept_guide = _CONCEPT_WRITING_GUIDES.get(manifest.code)
     if concept_guide:
         system_parts.append(concept_guide)
@@ -1071,8 +1284,8 @@ def _build_structured_variation_prompts(
         system_parts.append(
             "YENİDEN DENEME KURALI: Verilen `retry_reason` sorununu mutlaka düzelt; "
             "alan etiketlerini ('Ana Başlık' vb.), ton sıfatlarını veya ham kampanya adını "
-            "aynen yazma, karakter sınırını aşma ve `forbidden_texts` listesindeki önceki "
-            "metinlerden belirgin biçimde farklı bir ifade kullan."
+            "aynen yazma, geçmiş yıl kullanma, karakter sınırını aşma ve `forbidden_texts` "
+            "listesindeki önceki metinlerden belirgin biçimde farklı bir ifade kullan."
         )
     system_prompt = " ".join(system_parts)
 
@@ -1089,6 +1302,8 @@ def _build_structured_variation_prompts(
     ]
     primary_phone = (branch.phone_primary or branch.phone or "").strip()
     user_payload: dict[str, Any] = {
+        "current_date": active_date.isoformat(),
+        "current_year": active_year,
         "concept_code": manifest.code,
         "concept_name": manifest.name,
         "branch_context": {
@@ -1100,6 +1315,7 @@ def _build_structured_variation_prompts(
             "tone_notes": branch.tone_notes,
         },
         "shared_params": dict(shared_params),
+        **({"locked_factual_fields": locked_factual} if locked_factual else {}),
         "text_fields": fields_desc,
         "caption_rules": {
             "required": manifest.caption_rules.required,
@@ -1305,6 +1521,71 @@ class OllamaVariationProvider(VariationProvider):
         )
 
 
+_GEMINI_UNSUPPORTED_SCHEMA_KEYS: frozenset[str] = frozenset(
+    {
+        "additionalProperties",
+        "additional_properties",
+        "$schema",
+        "$defs",
+        "definitions",
+        "$ref",
+        "default",
+        "title",
+    }
+)
+
+
+def _sanitize_gemini_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Gemini `response_schema` için Pydantic JSON şemasındaki desteklenmeyen anahtarları temizler."""
+    defs = schema.get("$defs")
+    if not isinstance(defs, Mapping):
+        defs = schema.get("definitions")
+    defs_map: Mapping[str, Any] = defs if isinstance(defs, Mapping) else {}
+
+    def _resolve_node(node: Any, seen_refs: frozenset[str] = frozenset()) -> Any:
+        if isinstance(node, Mapping):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref not in seen_refs:
+                ref_name = ref.split("/")[-1]
+                target = defs_map.get(ref_name)
+                if isinstance(target, Mapping):
+                    merged = dict(target)
+                    for k, v in node.items():
+                        if k != "$ref":
+                            merged[k] = v
+                    return _resolve_node(merged, seen_refs | {ref})
+
+            cleaned: dict[str, Any] = {}
+            for key, value in node.items():
+                if key in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
+                    continue
+                if key == "properties" and isinstance(value, Mapping):
+                    cleaned[key] = {
+                        str(prop_name): _resolve_node(prop_schema, seen_refs)
+                        for prop_name, prop_schema in value.items()
+                    }
+                elif key in ("items", "prefixItems"):
+                    if isinstance(value, Mapping):
+                        cleaned[key] = _resolve_node(value, seen_refs)
+                    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+                        cleaned[key] = [_resolve_node(item, seen_refs) for item in value]
+                    else:
+                        cleaned[key] = value
+                elif key in ("anyOf", "any_of", "oneOf", "allOf") and isinstance(
+                    value, Sequence
+                ) and not isinstance(value, (str, bytes)):
+                    cleaned[key] = [_resolve_node(item, seen_refs) for item in value]
+                else:
+                    cleaned[key] = _resolve_node(value, seen_refs)
+            return cleaned
+        if isinstance(node, Sequence) and not isinstance(node, (str, bytes)):
+            return [_resolve_node(item, seen_refs) for item in node]
+        return node
+
+    sanitized = _resolve_node(schema)
+    return sanitized if isinstance(sanitized, dict) else {}
+
+
 class GeminiVariationProvider(VariationProvider):
     """Resmi `google-genai` SDK'sı ile Gemini metin varyasyonu üreten sağlayıcı."""
 
@@ -1319,7 +1600,16 @@ class GeminiVariationProvider(VariationProvider):
         client: Any | None = None,
     ) -> None:
         self.settings = settings
-        self.model = model.strip() or self.DEFAULT_MODEL
+        candidate_model = (model or "").strip()
+        if not candidate_model or "gemini" not in candidate_model.lower():
+            fallback_model = (
+                (settings.gemini_text_model if settings is not None else "") or ""
+            ).strip()
+            if fallback_model and "gemini" in fallback_model.lower():
+                candidate_model = fallback_model
+            else:
+                candidate_model = self.DEFAULT_MODEL
+        self.model = candidate_model
         self.temperature = temperature
         self._client = client
 
@@ -1329,11 +1619,16 @@ class GeminiVariationProvider(VariationProvider):
         *,
         system_prompt: str,
         user_prompt: str,
-        response_schema: type[BaseModel],
+        response_schema: Mapping[str, Any] | type[BaseModel],
     ) -> str:
         from google.genai import types
 
         from app.services.google_ai_service import GoogleAIError
+
+        if isinstance(response_schema, type) and issubclass(response_schema, BaseModel):
+            sanitized_schema = _sanitize_gemini_schema(response_schema.model_json_schema())
+        else:
+            sanitized_schema = _sanitize_gemini_schema(response_schema)
 
         try:
             response = active_client.models.generate_content(
@@ -1342,7 +1637,7 @@ class GeminiVariationProvider(VariationProvider):
                 config=types.GenerateContentConfig(
                     system_instruction=system_prompt,
                     response_mime_type="application/json",
-                    response_schema=response_schema,
+                    response_schema=sanitized_schema,
                     temperature=self.temperature,
                 ),
             )
@@ -1421,7 +1716,7 @@ class GeminiVariationProvider(VariationProvider):
         user_prompt: str,
         previous_raw: str,
         error_reason: str,
-        response_schema: type[BaseModel],
+        response_schema: Mapping[str, Any] | type[BaseModel],
     ) -> str:
         repair_payload = {
             "task": "Önceki JSON çıktısındaki şema/kalite hatasını yalnızca bozuk alanları düzelterek onar.",
@@ -1456,7 +1751,8 @@ class GeminiVariationProvider(VariationProvider):
             attempt=attempt,
             retry_reason=retry_reason,
         )
-        response_schema = build_variation_response_model(manifest)
+        raw_schema = build_variation_response_model(manifest).model_json_schema()
+        response_schema = _sanitize_gemini_schema(raw_schema)
 
         try:
             active_client = self._client or create_genai_client(self.settings)
@@ -1510,8 +1806,7 @@ def create_variation_provider(settings: Settings | None = None) -> VariationProv
         return GeminiVariationProvider(
             settings=effective_settings,
             model=(
-                active.llm_model
-                or active.gemini_text_model
+                active.gemini_text_model
                 or GeminiVariationProvider.DEFAULT_MODEL
             ).strip(),
         )
@@ -1597,8 +1892,15 @@ class VariationService:
         ).fetchall()
         jobs = [ContentJob.from_row(row) for row in job_rows]
 
-        seen_primary: set[str] = set()
+        seen_fields: dict[str, set[str]] = {
+            spec.name: set()
+            for spec in manifest.text_fields
+            if is_cross_branch_unique_field(spec.name, manifest)
+        }
         seen_captions: set[str] = set()
+        locked_factual_fields: dict[str, str] = extract_factual_shared_fields(
+            batch.shared_params
+        )
         target_statuses = {
             JobStatus.TASLAK,
             JobStatus.REVIZE_GEREKLI,
@@ -1607,15 +1909,21 @@ class VariationService:
 
         for existing_job in jobs:
             if existing_job.status not in target_statuses:
-                p_val = existing_job.text_fields.get(primary_field, "")
-                if p_val:
-                    seen_primary.add(normalize_for_dedup(p_val))
+                for fname, seen_set in seen_fields.items():
+                    f_val = existing_job.text_fields.get(fname, "")
+                    if f_val:
+                        seen_set.add(normalize_for_dedup(f_val))
                 c_val = str(
                     existing_job.generated_props.get("caption_body")
                     or existing_job.caption
                 )
                 if c_val:
                     seen_captions.add(normalize_for_dedup(c_val))
+                for fkey in FACTUAL_LOCKABLE_TEXT_FIELDS:
+                    if fkey not in locked_factual_fields:
+                        locked_val = str(existing_job.text_fields.get(fkey, "")).strip()
+                        if locked_val:
+                            locked_factual_fields[fkey] = locked_val
 
         results: list[BranchVariationResult] = []
         for job in jobs:
@@ -1628,8 +1936,9 @@ class VariationService:
                 batch=batch,
                 manifest=manifest,
                 primary_field=primary_field,
-                seen_primary=seen_primary,
+                seen_fields=seen_fields,
                 seen_captions=seen_captions,
+                locked_factual_fields=locked_factual_fields,
                 initial_avoid_texts=(),
                 now=now,
             )
@@ -1718,18 +2027,31 @@ class VariationService:
             "SELECT * FROM content_jobs WHERE batch_id = ? AND id != ? ORDER BY id ASC",
             (batch.id, job_id),
         ).fetchall()
-        seen_primary: set[str] = set()
+        seen_fields: dict[str, set[str]] = {
+            spec.name: set()
+            for spec in manifest.text_fields
+            if is_cross_branch_unique_field(spec.name, manifest)
+        }
         seen_captions: set[str] = set()
+        locked_factual_fields: dict[str, str] = extract_factual_shared_fields(
+            batch.shared_params
+        )
         for sib_row in sibling_rows:
             sib = ContentJob.from_row(sib_row)
             if sib.status in (JobStatus.TASLAK, JobStatus.HATA):
                 continue
-            p_val = sib.text_fields.get(primary_field, "")
-            if p_val:
-                seen_primary.add(normalize_for_dedup(p_val))
+            for fname, seen_set in seen_fields.items():
+                f_val = sib.text_fields.get(fname, "")
+                if f_val:
+                    seen_set.add(normalize_for_dedup(f_val))
             c_val = str(sib.generated_props.get("caption_body") or sib.caption)
             if c_val:
                 seen_captions.add(normalize_for_dedup(c_val))
+            for fkey in FACTUAL_LOCKABLE_TEXT_FIELDS:
+                if fkey not in locked_factual_fields:
+                    locked_val = str(sib.text_fields.get(fkey, "")).strip()
+                    if locked_val:
+                        locked_factual_fields[fkey] = locked_val
 
         return self._generate_for_single_job(
             conn,
@@ -1737,8 +2059,9 @@ class VariationService:
             batch=batch,
             manifest=manifest,
             primary_field=primary_field,
-            seen_primary=seen_primary,
+            seen_fields=seen_fields,
             seen_captions=seen_captions,
+            locked_factual_fields=locked_factual_fields,
             initial_avoid_texts=initial_avoid_texts,
             now=timestamp,
         )
@@ -1751,8 +2074,9 @@ class VariationService:
         batch: CampaignBatch,
         manifest: ConceptManifest,
         primary_field: str,
-        seen_primary: set[str],
+        seen_fields: dict[str, set[str]],
         seen_captions: set[str],
+        locked_factual_fields: dict[str, str],
         initial_avoid_texts: Sequence[str],
         now: datetime | None,
     ) -> BranchVariationResult:
@@ -1767,12 +2091,16 @@ class VariationService:
 
         while True:
             attempt += 1
+            effective_shared_params: dict[str, Any] = dict(batch.shared_params)
+            for fkey, fval in locked_factual_fields.items():
+                if fval and not str(effective_shared_params.get(fkey) or "").strip():
+                    effective_shared_params[fkey] = fval
             try:
                 raw_output = _invoke_provider_generate(
                     self.provider,
                     branch=branch,
                     manifest=manifest,
-                    shared_params=batch.shared_params,
+                    shared_params=effective_shared_params,
                     avoid_texts=tuple(avoid_texts),
                     attempt=attempt,
                     retry_reason=retry_reason,
@@ -1780,7 +2108,7 @@ class VariationService:
                 validated = validate_variation_output(
                     raw_output,
                     manifest,
-                    shared_params=batch.shared_params,
+                    shared_params=effective_shared_params,
                     branch=branch,
                 )
             except VariationSchemaError as exc:
@@ -1789,8 +2117,8 @@ class VariationService:
                     retry_reason = (
                         f"Önceki çıktı doğrulama veya karakter sınırı kuralını ihlal etti: {exc} "
                         "Alan etiketlerini ('Ana Başlık' vb.) veya yalnızca ham kampanya adını "
-                        "aynen yazma; tüm alan kurallarına, en az 2 cümlelik caption şartına ve "
-                        "max_chars sınırlarına uy."
+                        "aynen yazma; geçmiş yıl kullanma; tüm alan kurallarına, en az 2 cümlelik "
+                        "caption şartına ve max_chars sınırlarına uy."
                     )
                     continue
                 err_msg = str(exc)
@@ -1827,31 +2155,40 @@ class VariationService:
                     error=err_msg,
                 )
 
-            primary_text = validated.text_fields.get(primary_field, "")
-            norm_primary = normalize_for_dedup(primary_text)
+            colliding_fields: list[str] = []
+            for fname, seen_set in seen_fields.items():
+                f_val = validated.text_fields.get(fname, "")
+                norm_f = normalize_for_dedup(f_val)
+                if norm_f and norm_f in seen_set:
+                    colliding_fields.append(fname)
+
             norm_caption = normalize_for_dedup(validated.caption_body)
-
-            is_primary_dup = bool(norm_primary) and norm_primary in seen_primary
             is_caption_dup = bool(norm_caption) and norm_caption in seen_captions
+            if is_caption_dup:
+                colliding_fields.append("caption_body")
 
-            if is_primary_dup or is_caption_dup:
+            if colliding_fields:
                 duplicate_seen = True
-                for candidate in (primary_text, validated.caption_body):
+                for fname in seen_fields:
+                    candidate = validated.text_fields.get(fname, "")
                     if candidate and candidate not in avoid_texts:
                         avoid_texts.append(candidate)
+                if validated.caption_body and validated.caption_body not in avoid_texts:
+                    avoid_texts.append(validated.caption_body)
 
+                dup_labels = ", ".join(colliding_fields)
                 if duplicate_retries_used < self.max_duplicate_retries:
                     duplicate_retries_used += 1
                     retry_reason = (
                         f"Önceki üretim kampanya içindeki başka bir şubeyle çakıştı "
-                        f"('{primary_field}' veya caption_body). Yasaklı metinlerden belirgin "
-                        "biçimde farklı yeni bir açı ve ifade kullan."
+                        f"({dup_labels}). Yasaklı metinlerden belirgin biçimde farklı, "
+                        "şubenin ilçesine ve tonuna uygun yeni bir ifade kullan."
                     )
                     continue
 
                 dup_reason = (
                     f"Kampanya içi kopya metin çakışması {1 + self.max_duplicate_retries} "
-                    f"denemede çözülemedi ('{primary_field}' veya caption_body benzersiz değil)."
+                    f"denemede çözülemedi ({dup_labels} benzersiz değil)."
                 )
                 updated_job = _mark_job_revision_required(
                     conn,
@@ -1911,10 +2248,18 @@ class VariationService:
                 note=transition_note,
             )
 
-            if norm_primary:
-                seen_primary.add(norm_primary)
+            for fname, seen_set in seen_fields.items():
+                f_val = validated.text_fields.get(fname, "")
+                norm_f = normalize_for_dedup(f_val)
+                if norm_f:
+                    seen_set.add(norm_f)
             if norm_caption:
                 seen_captions.add(norm_caption)
+            for fkey in FACTUAL_LOCKABLE_TEXT_FIELDS:
+                if fkey not in locked_factual_fields:
+                    locked_val = str(validated.text_fields.get(fkey, "")).strip()
+                    if locked_val:
+                        locked_factual_fields[fkey] = locked_val
 
             return BranchVariationResult(
                 job=updated_job,

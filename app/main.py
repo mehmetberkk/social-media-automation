@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -216,7 +217,13 @@ def resolve_launch_url(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Uvicorn sunucusunu başlatır, hazır olmasını bekler ve kullanıcı penceresini açar."""
-    args = parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in {"start", "stop", "status"}:
+        from app.launcher import main as launcher_main
+
+        return launcher_main(raw_argv)
+
+    args = parse_args(raw_argv)
     active_settings = get_settings()
     port = find_available_port(args.host, args.port)
     base_url = f"http://{args.host}:{port}"

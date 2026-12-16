@@ -18,6 +18,7 @@ export interface BrandProps {
   address?: string;
   application_url?: string;
   brand_tagline?: string;
+  institution_label?: string | null;
   logo_path?: string | null;
   logo_dark_path?: string | null;
   effective_logo_path?: string | null;

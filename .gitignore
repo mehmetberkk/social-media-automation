@@ -2,8 +2,11 @@ data/studio.db
 data/studio.db-wal
 data/studio.db-shm
 data/tmp/
+data/logs/
 data/campaign_assets/
 data_backup_*/
+_backups/
+kurtarilan_logolar/
 exports/
 .env
 renderer/node_modules/
@@ -26,6 +29,7 @@ image_test/
 *.gif
 *.bmp
 *.ico
+!app/web/static/img/studio.ico
 *.tiff
 *.tif
 *.psd

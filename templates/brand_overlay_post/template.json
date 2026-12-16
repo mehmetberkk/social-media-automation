@@ -11,6 +11,14 @@
   "duration_frames": 1,
   "shared_fields": [
     {
+      "name": "campaign_topic",
+      "label": "Ortak Kampanya Konusu (Opsiyonel)",
+      "type": "text",
+      "max_chars": 120,
+      "required": false,
+      "placeholder": "Erken Kayıt Avantajları"
+    },
+    {
       "name": "base_image_path",
       "label": "Hazır Tasarım Görseli (Opsiyonel — boşsa editörden seçilir)",
       "type": "asset_path",

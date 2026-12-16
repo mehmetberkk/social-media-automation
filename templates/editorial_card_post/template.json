@@ -11,6 +11,14 @@
   "duration_frames": 1,
   "shared_fields": [
     {
+      "name": "campaign_topic",
+      "label": "Ortak Kampanya Konusu (Opsiyonel)",
+      "type": "text",
+      "max_chars": 120,
+      "required": false,
+      "placeholder": "Haftalık Çalışma Planı ve Motivasyon"
+    },
+    {
       "name": "card_mode",
       "label": "Kart Modu",
       "type": "select",

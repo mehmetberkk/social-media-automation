@@ -7,6 +7,7 @@ import { useResolvedAssetSrc } from "./resolveAssetSrc";
 export type BranchLockupBrand = Partial<BrandProps> & {
   name?: string | null;
   corporate_title?: string | null;
+  institution_label?: string | null;
 };
 
 export interface BranchLogoLockupProps {
@@ -35,19 +36,44 @@ const DARK_NAVY = "#071A52";
 const DARK_RED = "#E30613";
 
 function getBranchNameFontSize(len: number, compact: boolean): number {
-  if (len > 50) return compact ? 16 : 18.5;
-  if (len > 38) return compact ? 17.5 : 20.5;
-  if (len > 28) return compact ? 19.5 : 23.5;
-  return compact ? 22 : 27;
+  if (len > 50) return compact ? 16.5 : 18.5;
+  if (len > 38) return compact ? 18.5 : 20.5;
+  if (len > 28) return compact ? 21 : 23.5;
+  return compact ? 24 : 27;
 }
 
-function containsFinalWord(raw: string): boolean {
-  const folded = raw
+function foldTurkish(raw: string): string {
+  return raw
     .replace(/İ/g, "i")
     .replace(/I/g, "i")
     .replace(/ı/g, "i")
     .toLowerCase();
-  return /\bfinal\b/.test(folded);
+}
+
+function containsFinalWord(raw: string): boolean {
+  return /\bfinal\b/.test(foldTurkish(raw));
+}
+
+function containsInstitutionWord(raw: string): boolean {
+  return /\b(kurs\w*|kolej\w*|okul\w*|lise\w*|akademi\w*)\b/.test(foldTurkish(raw));
+}
+
+function appendInstitutionLabel(rawName: string, institutionLabel?: string | null): string {
+  const trimmedName = rawName.trim();
+  if (!trimmedName) return "";
+  const explicitLabel = (institutionLabel || "").trim();
+  if (explicitLabel) {
+    const foldedName = foldTurkish(trimmedName);
+    const foldedLabel = foldTurkish(explicitLabel);
+    if (!foldedName.includes(foldedLabel)) {
+      return `${trimmedName} ${explicitLabel}`;
+    }
+    return trimmedName;
+  }
+  if (containsFinalWord(trimmedName) && !containsInstitutionWord(trimmedName)) {
+    return `${trimmedName} Kurs`;
+  }
+  return trimmedName;
 }
 
 function formatText(text: string, textCase: "lower" | "preserve"): string {
@@ -97,7 +123,11 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
   const logoSrc = useResolvedAssetSrc(chosenLogoPath);
 
   const rawBranchName = (branch.name || branch.display_name || "").trim();
-  const isFinalBranch = containsFinalWord(rawBranchName);
+  const effectiveBranchName = appendInstitutionLabel(
+    rawBranchName,
+    branch.institution_label,
+  );
+  const isFinalBranch = containsFinalWord(effectiveBranchName);
 
   const resolvedCorporateRaw = (
     corporateTitle?.trim() ||
@@ -118,14 +148,14 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
   const vipColor = isDarkText ? DARK_RED : "#FFFFFF";
   const textShadow = isDarkText ? "none" : "0 2px 8px rgba(0, 5, 32, 0.45)";
 
-  const nameFontSize = getBranchNameFontSize(rawBranchName.length, compact);
+  const nameFontSize = getBranchNameFontSize(effectiveBranchName.length, compact);
   const subtitleFontSize = compact
-    ? 14
+    ? 15.5
     : corporateLine.length > 34
       ? 14.5
       : 16.5;
 
-  const tokens = tokenizeBranchName(rawBranchName);
+  const tokens = tokenizeBranchName(effectiveBranchName);
 
   return (
     <div

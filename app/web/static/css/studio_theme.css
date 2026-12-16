@@ -128,16 +128,8 @@
 }
 
 /* ==========================================================================
-   View Transitions, Browser Surfaces & Reset
+   Browser Surfaces & Reset
    ========================================================================== */
-
-@view-transition {
-  navigation: auto;
-}
-
-.studio-sidebar {
-  view-transition-name: studio-sidebar;
-}
 
 ::selection {
   background: var(--color-selection);

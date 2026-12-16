@@ -488,3 +488,16 @@ def test_studio_missing_bundle_returns_html_fallback_with_root_link(
         assert "/studio" in root_resp.text
 
 
+def test_favicon_routes_do_not_return_404(tmp_path: Path) -> None:
+    app, _ = _setup_test_app(tmp_path)
+    with TestClient(app) as client:
+        ico_resp = client.get("/favicon.ico")
+        assert ico_resp.status_code == 200
+        assert "image/svg+xml" in ico_resp.headers.get("content-type", "")
+        assert "<svg" in ico_resp.text
+
+        svg_resp = client.get("/static/img/favicon.svg")
+        assert svg_resp.status_code == 200
+        assert "image/svg+xml" in svg_resp.headers.get("content-type", "")
+
+
