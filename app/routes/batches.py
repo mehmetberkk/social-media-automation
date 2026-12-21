@@ -18,9 +18,15 @@ from app.db.database import record_status_transition
 from app.db.models import CampaignBatch, ContentJob, InvalidTransitionError, JobStatus
 from app.routes._uploads import (
     CAMPAIGN_ASSET_EXTENSIONS,
+    VIDEO_OVERLAY_EXTENSIONS,
     UploadValidationError,
     has_uploaded_file,
     save_upload_file,
+)
+from app.services.media_probe import (
+    MediaProbeError,
+    compute_reel_duration_frames,
+    probe_video_metadata,
 )
 from app.services.background_pool import (
     assign_background_for_job,
@@ -504,7 +510,17 @@ async def parse_batch_shared_params(
             if field.type == "bool":
                 raw_bool = form.get(text_key)
                 if raw_bool is None:
-                    shared_params[field.name] = False
+                    if field.name in (
+                        "include_outro",
+                        "keep_original_audio",
+                        "auto_hide_top_title",
+                        "lock_brand_palette",
+                    ):
+                        shared_params[field.name] = (
+                            bool(field.default) if field.default is not None else True
+                        )
+                    else:
+                        shared_params[field.name] = False
                 elif isinstance(raw_bool, str):
                     shared_params[field.name] = raw_bool.strip().lower() not in (
                         "false",
@@ -542,6 +558,10 @@ async def parse_batch_shared_params(
                             f"'{field.label}' geçerli bir JSON formatında olmalıdır: {exc}"
                         ) from exc
             elif field.type == "asset_path":
+                is_overlay_video = field.name == "source_video_path"
+                allowed_exts = (
+                    VIDEO_OVERLAY_EXTENSIONS if is_overlay_video else CAMPAIGN_ASSET_EXTENSIONS
+                )
                 upload_candidate = form.get(file_key)
                 if not isinstance(upload_candidate, StarletteUploadFile):
                     direct_candidate = form.get(text_key)
@@ -557,7 +577,7 @@ async def parse_batch_shared_params(
                         upload_candidate,
                         ctx.campaign_assets_dir,
                         prefix=f"{manifest.code}_{field.name}",
-                        allowed_extensions=CAMPAIGN_ASSET_EXTENSIONS,
+                        allowed_extensions=allowed_exts,
                         base_dir=ctx.base_dir,
                     )
                     shared_params[field.name] = saved_path
@@ -568,7 +588,63 @@ async def parse_batch_shared_params(
                         raise ValueError(
                             f"'{field.label}' dosyası yüklenmeli veya yolu belirtilmelidir."
                         )
+                    if is_overlay_video and val_str:
+                        from pathlib import Path as _Path
+
+                        normalized_raw = val_str.replace("\\", "/")
+                        if "\x00" in val_str or ".." in _Path(normalized_raw).parts:
+                            raise UploadValidationError(
+                                "Güvenlik nedeniyle geçersiz video dosya yolu reddedildi."
+                            )
+                        ext = _Path(normalized_raw).suffix.lower()
+                        if ext not in VIDEO_OVERLAY_EXTENSIONS:
+                            allowed_txt = ", ".join(sorted(VIDEO_OVERLAY_EXTENSIONS))
+                            raise UploadValidationError(
+                                f"Desteklenmeyen video uzantısı '{ext or '(yok)'}'. "
+                                f"İzin verilenler: {allowed_txt}"
+                            )
+                        resolved_base = ctx.base_dir.resolve()
+                        resolved_assets = ctx.campaign_assets_dir.resolve()
+                        candidate_path = _Path(val_str)
+                        if not candidate_path.is_absolute():
+                            candidate_path = resolved_base / candidate_path
+                        resolved_target = candidate_path.resolve()
+                        if not (
+                            resolved_target.is_relative_to(resolved_assets)
+                            or resolved_target.is_relative_to(resolved_base)
+                        ):
+                            raise UploadValidationError(
+                                "Güvenlik nedeniyle izin verilen dizin dışındaki video yolu reddedildi."
+                            )
+                        if not resolved_target.is_file():
+                            raise ValueError(
+                                f"Belirtilen ham video dosyası bulunamadı: '{val_str}'."
+                            )
+                        val_str = (
+                            resolved_target.relative_to(resolved_base).as_posix()
+                            if resolved_target.is_relative_to(resolved_base)
+                            else str(resolved_target)
+                        )
                     shared_params[field.name] = val_str
+
+                if is_overlay_video and shared_params.get(field.name):
+                    from pathlib import Path as _Path
+
+                    video_file = _Path(str(shared_params[field.name]))
+                    if not video_file.is_absolute():
+                        video_file = (ctx.base_dir / video_file).resolve()
+                    if video_file.is_file():
+                        try:
+                            meta = probe_video_metadata(video_file)
+                        except MediaProbeError as exc:
+                            raise UploadValidationError(
+                                f"Yüklenen video dosyası okunamadı: {exc}"
+                            ) from exc
+                        shared_params["source_video_duration_seconds"] = meta.duration_seconds
+                        shared_params["source_video_fps"] = meta.fps
+                        shared_params["source_video_width"] = meta.width
+                        shared_params["source_video_height"] = meta.height
+                        shared_params["source_video_has_audio"] = meta.has_audio
             elif field.type == "asset_list":
                 saved_paths: list[str] = []
                 for candidate in (
@@ -629,6 +705,43 @@ async def parse_batch_shared_params(
             raw_extra = form.get(f"shared__{extra_key}")
             if isinstance(raw_extra, str) and raw_extra.strip():
                 shared_params[extra_key] = raw_extra.strip()
+
+    if manifest.code == "agency_poster_post":
+        from app.services.style_reference_service import (
+            StyleReferenceValidationError,
+            parse_style_reference_ids,
+        )
+
+        raw_refs = shared_params.get("style_reference_ids")
+        if raw_refs is None or raw_refs == "":
+            form_list = form.getlist("shared__style_reference_ids")
+            raw_refs = form_list if len(form_list) > 1 else (form_list[0] if form_list else "")
+        try:
+            shared_params["style_reference_ids"] = parse_style_reference_ids(raw_refs)
+        except StyleReferenceValidationError as exc:
+            raise BatchFormValidationError(
+                str(exc),
+                field_errors={"shared__style_reference_ids": str(exc)},
+            ) from exc
+        shared_params["lock_brand_palette"] = bool(shared_params.get("lock_brand_palette", True))
+
+    if manifest.code == "branded_reel_video":
+        raw_dur = shared_params.get("source_video_duration_seconds")
+        if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+            raw_outro = shared_params.get("include_outro", True)
+            include_outro = (
+                raw_outro
+                if isinstance(raw_outro, bool)
+                else str(raw_outro).strip().lower() not in ("false", "0", "no", "off")
+            )
+            main_frames, outro_frames, total_frames = compute_reel_duration_frames(
+                float(raw_dur),
+                include_outro=include_outro,
+                fps=manifest.fps or 30,
+            )
+            shared_params["main_duration_frames"] = main_frames
+            shared_params["outro_duration_frames"] = outro_frames
+            shared_params["duration_frames"] = total_frames
 
     return shared_params
 

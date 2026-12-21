@@ -40,7 +40,6 @@ function parsePillTags(raw: string): string[] {
   if (!trimmed) {
     return [];
   }
-
   const hasExplicitSeparator = /[•,|·;\n]/.test(trimmed);
   const parts = hasExplicitSeparator
     ? trimmed.split(/[•,|·;\n]+/)
@@ -68,22 +67,22 @@ function getHeadlineFontSize(len: number, compact = false): number {
   if (compact) {
     if (len <= 24) return 54;
     if (len <= 38) return 44;
-    return 36;
+    return 38;
   }
-  if (len <= 20) return 66;
-  if (len <= 34) return 54;
-  if (len <= 48) return 44;
-  return 38;
+  if (len <= 20) return 68;
+  if (len <= 34) return 56;
+  if (len <= 48) return 46;
+  return 40;
 }
 
 function getFallbackGradient(theme: "navy" | "yellow" | "light"): string {
   if (theme === "yellow") {
-    return "linear-gradient(155deg, #FFD400 0%, #FFE66D 55%, #F2C200 100%)";
+    return "linear-gradient(155deg, #FFD400 0%, #FFE66D 56%, #F2C200 100%)";
   }
   if (theme === "light") {
-    return "linear-gradient(155deg, #F6F8FC 0%, #E7ECF5 55%, #DDE5F2 100%)";
+    return "linear-gradient(155deg, #F8FAFC 0%, #EDF2F9 56%, #DCE5F2 100%)";
   }
-  return `linear-gradient(155deg, ${NAVY} 0%, #13317B 55%, #071A52 100%)`;
+  return `radial-gradient(ellipse 80% 60% at 80% 18%, rgba(30, 64, 175, 0.45) 0%, rgba(7, 26, 82, 0) 70%), linear-gradient(160deg, #09205F 0%, ${NAVY} 54%, #041033 100%)`;
 }
 
 export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
@@ -130,7 +129,10 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
   const bgSrc = useResolvedAssetSrc(rawBgPath || undefined);
   const cropStyle = computePhotoCropStyle(overrides);
 
-  const dateBadge = getStringParam(shared_params, "date_badge").trim();
+  const dateBadge = (
+    getStringParam(shared_params, "date_badge").trim() ||
+    (text_fields.badge_text || "").trim()
+  );
   const headline = (text_fields.headline || "BİLGİYİ KENDİ DİLİNE ÇEVİR.")
     .trim()
     .toLocaleUpperCase("tr-TR");
@@ -138,6 +140,12 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
   const bodyOrQuote = (text_fields.body_or_quote || "").trim();
   const quoteAuthor = (text_fields.quote_author || "").trim();
   const pillTags = parsePillTags(text_fields.pill_tags || "");
+  const ctaText = (text_fields.cta_text || "").trim();
+  const phoneLine =
+    [brand_props.phone_primary, brand_props.phone]
+      .map((v) => (v || "").trim())
+      .find(Boolean) || "";
+  const contactItems = [ctaText, phoneLine].filter(Boolean);
 
   const corporateTitle =
     getStringParam(shared_params, "corporate_title").trim() ||
@@ -147,40 +155,32 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
 
   const baseFont = resolveFontFamily(brand_props.font_family);
   const headlineFont =
-    fontPreset === "poster" || fontPreset === "modern" ? OSWALD_FONT_STACK : baseFont;
+    fontPreset === "poster" || fontPreset === "modern"
+      ? OSWALD_FONT_STACK
+      : baseFont;
   const bodyFont =
     fontPreset === "editorial"
       ? CAVEAT_FONT_STACK
-      : fontPreset === "poster"
-        ? OSWALD_FONT_STACK
-        : LOCAL_FONT_STACK;
+      : LOCAL_FONT_STACK;
 
   const isNavyTheme = themeVariant === "navy";
   const isYellowTheme = themeVariant === "yellow";
 
   const headlineLeadColor = isNavyTheme ? "#FFFFFF" : NAVY;
   const headlineAccentColor = isNavyTheme ? YELLOW : RED;
-  const headlineTextShadow = isNavyTheme
-    ? "0 6px 20px rgba(0, 0, 0, 0.45)"
-    : "none";
+  const accentBarColor = isNavyTheme ? YELLOW : RED;
 
-  const quoteCardBg = isNavyTheme
-    ? "rgba(7, 26, 82, 0.84)"
+  const cardBg = isNavyTheme
+    ? "rgba(255, 255, 255, 0.08)"
     : isYellowTheme
-      ? "rgba(255, 255, 255, 0.90)"
-      : "rgba(255, 255, 255, 0.92)";
-  const quoteCardBorder = isNavyTheme
-    ? `2px solid ${hexToRgba(YELLOW, 0.55)}`
-    : `2px solid ${hexToRgba(NAVY, 0.22)}`;
-  const quoteTextColor = isNavyTheme ? "#FFFFFF" : NAVY;
-  const subheadlineTextColor = isNavyTheme ? "#E2E8F0" : "#1E293B";
-  const authorColor = isNavyTheme ? YELLOW : RED;
-
-  const themedScrimColor = isNavyTheme
-    ? "rgba(7, 26, 82, 0.34)"
-    : isYellowTheme
-      ? "rgba(255, 212, 0, 0.26)"
-      : "rgba(246, 248, 252, 0.32)";
+      ? "rgba(255, 255, 255, 0.80)"
+      : "rgba(255, 255, 255, 0.90)";
+  const cardBorderSubtle = isNavyTheme
+    ? "rgba(255, 255, 255, 0.14)"
+    : "rgba(7, 26, 82, 0.10)";
+  const quoteTextColor = isNavyTheme ? "rgba(255, 255, 255, 0.94)" : "#0F172A";
+  const subheadlineColor = isNavyTheme ? YELLOW : RED;
+  const authorColor = isNavyTheme ? "rgba(255, 255, 255, 0.72)" : "#334155";
 
   const scrimBaseRgb = isNavyTheme
     ? "4, 14, 48"
@@ -191,29 +191,44 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
   const { lead: headlineLead, accent: headlineAccent } =
     splitHeadlineTwoTone(headline);
 
-  const renderDateBadge = (extraStyle?: React.CSSProperties) => {
+  const renderCategoryLabel = () => {
     if (!dateBadge || !showTextOverlay) return null;
     return (
       <div
         style={{
           display: "inline-flex",
           alignItems: "center",
-          justifyContent: "center",
-          padding: "6px 18px",
-          backgroundColor: isYellowTheme ? NAVY : RED,
-          border: `2.5px solid ${YELLOW}`,
-          borderRadius: 10,
-          color: "#FFFFFF",
-          fontFamily: OSWALD_FONT_STACK,
-          fontSize: 20,
-          fontWeight: 800,
-          letterSpacing: 1.1,
+          gap: 10,
+          padding: "7px 18px",
+          borderRadius: 999,
+          backgroundColor: isNavyTheme
+            ? "rgba(255, 255, 255, 0.10)"
+            : "rgba(7, 26, 82, 0.08)",
+          border: `1px solid ${
+            isNavyTheme
+              ? "rgba(255, 255, 255, 0.22)"
+              : "rgba(7, 26, 82, 0.18)"
+          }`,
+          color: isNavyTheme ? YELLOW : NAVY,
+          fontFamily: LOCAL_FONT_STACK,
+          fontSize: 17,
+          fontWeight: 700,
+          letterSpacing: 1.6,
           textTransform: "uppercase",
-          boxShadow: "0 8px 18px rgba(0, 0, 0, 0.25)",
-          ...extraStyle,
+          whiteSpace: "nowrap",
+          maxWidth: "100%",
         }}
       >
-        {dateBadge}
+        <span
+          style={{
+            width: 7,
+            height: 7,
+            borderRadius: 999,
+            backgroundColor: accentBarColor,
+            flexShrink: 0,
+          }}
+        />
+        <span>{dateBadge}</span>
       </div>
     );
   };
@@ -221,7 +236,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
   const renderHeadline = (
     align: "center" | "left",
     compact = false,
-    maxWidth = 940,
+    maxWidth = 900,
   ) => {
     if (!showTextOverlay) return null;
     const fontSize = getHeadlineFontSize(headline.length, compact);
@@ -232,15 +247,15 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
           ...computeBlockStyle(overrides, "headline"),
           fontFamily: headlineFont,
           fontSize,
-          fontWeight: 900,
-          lineHeight: 1.05,
-          letterSpacing: 0.6,
+          fontWeight: 800,
+          lineHeight: 1.12,
+          letterSpacing: 0.4,
           textTransform: "uppercase",
-          textShadow: headlineTextShadow,
           textAlign: align,
           maxWidth,
           overflowWrap: "anywhere",
           wordBreak: "break-word",
+          textShadow: isNavyTheme ? "0 4px 18px rgba(0, 0, 0, 0.30)" : "none",
         }}
       >
         <span style={{ color: headlineLeadColor }}>{headlineLead}</span>
@@ -254,36 +269,28 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
     );
   };
 
-  const renderEditorialBody = (
+  const renderEditorialBlock = (
     align: "center" | "left",
     compact = false,
-    maxWidth = 860,
+    maxWidth = 840,
   ) => {
     if (!showTextOverlay || (!subheadline && !bodyOrQuote && !quoteAuthor)) {
       return null;
     }
     const quoteText = bodyOrQuote || "";
     const isLongQuote = quoteText.length > 110;
-    const subSize =
-      fontPreset === "editorial"
-        ? compact
-          ? 27
-          : 31
-        : compact
-          ? 21
-          : 24;
     const quoteSize =
       fontPreset === "editorial"
         ? isLongQuote
-          ? 27
-          : 32
+          ? 30
+          : 34
         : isLongQuote
           ? compact
-            ? 20
-            : 23
+            ? 22
+            : 25
           : compact
-            ? 23
-            : 27;
+            ? 25
+            : 30;
 
     return (
       <div
@@ -292,27 +299,32 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
           ...computeBlockStyle(overrides, "subheadline"),
           display: "flex",
           flexDirection: "column",
-          alignItems: align === "center" ? "center" : "flex-start",
-          textAlign: align,
-          gap: compact ? 8 : 12,
+          alignItems: "flex-start",
+          textAlign: "left",
+          gap: compact ? 10 : 14,
           maxWidth,
           width: "100%",
           boxSizing: "border-box",
-          backgroundColor: quoteText ? quoteCardBg : "transparent",
-          border: quoteText ? quoteCardBorder : "none",
-          borderRadius: quoteText ? 16 : 0,
-          padding: quoteText ? (compact ? "14px 20px" : "20px 28px") : 0,
-          boxShadow: quoteText ? "0 10px 26px rgba(0, 0, 0, 0.22)" : "none",
+          backgroundColor: cardBg,
+          border: `1px solid ${cardBorderSubtle}`,
+          borderLeft: `5px solid ${accentBarColor}`,
+          borderRadius: "4px 18px 18px 4px",
+          padding: compact ? "22px 26px" : "30px 34px",
+          backdropFilter: "blur(8px)",
+          boxShadow: isNavyTheme
+            ? "0 16px 40px rgba(0, 6, 28, 0.28)"
+            : "0 12px 30px rgba(7, 26, 82, 0.08)",
         }}
       >
         {subheadline ? (
           <div
             style={{
-              fontFamily: bodyFont,
-              fontSize: subSize,
+              fontFamily: LOCAL_FONT_STACK,
+              fontSize: compact ? 19 : 21,
               fontWeight: 700,
-              lineHeight: 1.28,
-              color: quoteText ? authorColor : subheadlineTextColor,
+              letterSpacing: 0.4,
+              lineHeight: 1.3,
+              color: subheadlineColor,
               overflowWrap: "anywhere",
               wordBreak: "break-word",
             }}
@@ -324,12 +336,10 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         {quoteText ? (
           <div
             style={{
-              fontFamily:
-                fontPreset === "editorial" ? CAVEAT_FONT_STACK : baseFont,
+              fontFamily: bodyFont,
               fontSize: quoteSize,
-              fontWeight: fontPreset === "editorial" ? 700 : 600,
-              fontStyle: "italic",
-              lineHeight: 1.36,
+              fontWeight: fontPreset === "editorial" ? 700 : 500,
+              lineHeight: 1.48,
               color: quoteTextColor,
               overflowWrap: "anywhere",
               wordBreak: "break-word",
@@ -342,12 +352,14 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         {quoteAuthor ? (
           <div
             style={{
-              fontFamily: OSWALD_FONT_STACK,
-              fontSize: compact ? 18 : 21,
-              fontWeight: 700,
-              letterSpacing: 0.6,
+              fontFamily: LOCAL_FONT_STACK,
+              fontSize: compact ? 17 : 18,
+              fontWeight: 600,
+              letterSpacing: 0.8,
               color: authorColor,
               textTransform: "uppercase",
+              marginTop: 4,
+              alignSelf: align === "center" ? "flex-end" : "flex-start",
             }}
           >
             — {quoteAuthor}
@@ -357,7 +369,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
     );
   };
 
-  const renderPillTags = (align: "center" | "flex-start" = "center") => {
+  const renderEditorialTags = (align: "center" | "flex-start" = "center") => {
     if (!showTextOverlay || !showContactStrip || pillTags.length === 0) {
       return null;
     }
@@ -370,37 +382,91 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
           flexWrap: "wrap",
           alignItems: "center",
           justifyContent: align,
-          gap: 10,
+          gap: "8px 14px",
           maxWidth: "100%",
         }}
       >
         {pillTags.map((tag, idx) => (
-          <div
-            key={`${tag}-${idx}`}
-            style={{
-              backgroundColor: isNavyTheme ? RED : NAVY,
-              border: `2px solid ${isNavyTheme ? YELLOW : RED}`,
-              borderRadius: 999,
-              padding: "7px 18px",
-              boxShadow: "0 6px 16px rgba(0, 0, 0, 0.22)",
-              display: "inline-flex",
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
+          <React.Fragment key={`${tag}-${idx}`}>
+            {idx > 0 ? (
+              <span
+                style={{
+                  color: accentBarColor,
+                  fontSize: 18,
+                  fontWeight: 800,
+                  lineHeight: 1,
+                }}
+              >
+                ·
+              </span>
+            ) : null}
             <span
               style={{
-                color: "#FFFFFF",
-                fontFamily: OSWALD_FONT_STACK,
-                fontSize: 18,
+                color: isNavyTheme
+                  ? "rgba(255, 255, 255, 0.84)"
+                  : "rgba(7, 26, 82, 0.82)",
+                fontFamily: LOCAL_FONT_STACK,
+                fontSize: 17,
                 fontWeight: 700,
-                letterSpacing: 0.8,
-                lineHeight: 1.1,
+                letterSpacing: 1.8,
+                lineHeight: 1.2,
               }}
             >
               {tag}
             </span>
-          </div>
+          </React.Fragment>
+        ))}
+      </div>
+    );
+  };
+
+  const renderContactLine = (align: "center" | "flex-start" = "center") => {
+    if (!showContactStrip || contactItems.length === 0) return null;
+    return (
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: align,
+          gap: "6px 14px",
+          paddingBottom: 14,
+          marginBottom: 4,
+          borderBottom: `1px solid ${
+            isNavyTheme
+              ? "rgba(255, 255, 255, 0.16)"
+              : "rgba(7, 26, 82, 0.14)"
+          }`,
+          maxWidth: "100%",
+        }}
+      >
+        {contactItems.map((item, idx) => (
+          <React.Fragment key={`${item}-${idx}`}>
+            {idx > 0 ? (
+              <span
+                style={{
+                  color: accentBarColor,
+                  fontWeight: 700,
+                  fontSize: 18,
+                }}
+              >
+                ·
+              </span>
+            ) : null}
+            <span
+              style={{
+                fontFamily: LOCAL_FONT_STACK,
+                fontSize: 20,
+                fontWeight: idx === contactItems.length - 1 && phoneLine ? 700 : 500,
+                color: isNavyTheme
+                  ? "rgba(255, 255, 255, 0.92)"
+                  : NAVY,
+                letterSpacing: 0.3,
+              }}
+            >
+              {item}
+            </span>
+          </React.Fragment>
         ))}
       </div>
     );
@@ -418,9 +484,12 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         flexDirection: "column",
         alignItems: align,
         justifyContent: "center",
+        gap: 10,
         width: "100%",
+        flexShrink: 0,
       }}
     >
+      {renderContactLine(align)}
       <BranchLogoLockup
         branch={{
           ...brand_props,
@@ -430,7 +499,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         tone={resolvedLogoTone}
         corporateTitle={corporateTitle}
         compact={compact}
-        logoMaxHeight={compact ? 80 : 92}
+        logoMaxHeight={compact ? 82 : 94}
         style={{ alignItems: align }}
       />
     </div>
@@ -446,7 +515,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         fontFamily: baseFont,
       }}
     >
-      {/* Full-canvas background photo (zIndex: 0) */}
+      {/* Full-canvas background photo or clean editorial gradient (zIndex: 0) */}
       <div
         data-editor-block="media_block"
         style={{
@@ -481,76 +550,72 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         )}
       </div>
 
-      {/* Optional themed veil and variant readability scrims (zIndex: 1) */}
-      {overlayMode === "themed" ? (
+      {/* Subtle architectural accent lines when no photo is used */}
+      {!bgSrc ? (
+        <svg
+          width="1080"
+          height="1350"
+          viewBox="0 0 1080 1350"
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 1,
+            pointerEvents: "none",
+          }}
+          aria-hidden="true"
+        >
+          <circle
+            cx="940"
+            cy="190"
+            r="260"
+            fill="none"
+            stroke={
+              isNavyTheme
+                ? "rgba(255, 255, 255, 0.05)"
+                : "rgba(7, 26, 82, 0.06)"
+            }
+            strokeWidth="1.5"
+          />
+          <circle
+            cx="120"
+            cy="1180"
+            r="320"
+            fill="none"
+            stroke={
+              isNavyTheme
+                ? "rgba(255, 212, 0, 0.06)"
+                : "rgba(217, 30, 42, 0.05)"
+            }
+            strokeWidth="1.5"
+          />
+          <line
+            x1="60"
+            y1="60"
+            x2="180"
+            y2="60"
+            stroke={isNavyTheme ? "rgba(255, 212, 0, 0.35)" : "rgba(217, 30, 42, 0.35)"}
+            strokeWidth="2"
+          />
+        </svg>
+      ) : null}
+
+      {/* Single balanced readability scrim when a background photo is present */}
+      {bgSrc ? (
         <div
           style={{
             position: "absolute",
             inset: 0,
             zIndex: 1,
-            backgroundColor: themedScrimColor,
             pointerEvents: "none",
+            background:
+              designVariant === "split_left"
+                ? `linear-gradient(90deg, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.90 : 0.78}) 0%, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.72 : 0.56}) 62%, rgba(${scrimBaseRgb}, 0.14) 100%)`
+                : `linear-gradient(180deg, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.80 : 0.62}) 0%, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.72 : 0.58}) 52%, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.92 : 0.82}) 100%)`,
           }}
         />
       ) : null}
 
-      {overlayMode === "themed" && designVariant === "top_hero" ? (
-        <>
-          <div
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              right: 0,
-              height: 540,
-              zIndex: 1,
-              background: `linear-gradient(180deg, rgba(${scrimBaseRgb}, 0.86) 0%, rgba(${scrimBaseRgb}, 0.48) 66%, rgba(${scrimBaseRgb}, 0) 100%)`,
-              pointerEvents: "none",
-            }}
-          />
-          <div
-            style={{
-              position: "absolute",
-              bottom: 0,
-              left: 0,
-              right: 0,
-              height: 360,
-              zIndex: 1,
-              background: `linear-gradient(0deg, rgba(${scrimBaseRgb}, 0.86) 0%, rgba(${scrimBaseRgb}, 0.44) 65%, rgba(${scrimBaseRgb}, 0) 100%)`,
-              pointerEvents: "none",
-            }}
-          />
-        </>
-      ) : null}
-
-      {overlayMode === "themed" && designVariant === "split_left" ? (
-        <div
-          style={{
-            position: "absolute",
-            top: 0,
-            bottom: 0,
-            left: 0,
-            width: "64%",
-            zIndex: 1,
-            background: `linear-gradient(90deg, rgba(${scrimBaseRgb}, 0.90) 0%, rgba(${scrimBaseRgb}, 0.72) 76%, rgba(${scrimBaseRgb}, 0) 100%)`,
-            pointerEvents: "none",
-          }}
-        />
-      ) : null}
-
-      {overlayMode === "themed" && designVariant === "center_stage" ? (
-        <div
-          style={{
-            position: "absolute",
-            inset: 0,
-            zIndex: 1,
-            background: `radial-gradient(circle at 50% 48%, rgba(${scrimBaseRgb}, 0.76) 0%, rgba(${scrimBaseRgb}, 0.44) 58%, rgba(${scrimBaseRgb}, 0.66) 100%)`,
-            pointerEvents: "none",
-          }}
-        />
-      ) : null}
-
-      {/* DESIGN VARIANT 1: TOP HERO (zIndex: 10, 60px SafeZone) */}
+      {/* DESIGN VARIANT 1: TOP HERO (default clean balanced editorial poster) */}
       {designVariant === "top_hero" ? (
         <div
           style={{
@@ -564,36 +629,28 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         >
           <div
             style={{
+              flex: 1,
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
+              justifyContent: "center",
               textAlign: "center",
-              gap: 16,
+              gap: 30,
               width: "100%",
-              maxHeight: "54%",
+              paddingBottom: 24,
             }}
           >
-            {renderDateBadge()}
-            {renderHeadline("center", false, 920)}
-            {renderEditorialBody("center", true, 860)}
+            {renderCategoryLabel()}
+            {renderHeadline("center", false, 900)}
+            {renderEditorialBlock("center", false, 840)}
+            {renderEditorialTags("center")}
           </div>
 
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              gap: 14,
-              width: "100%",
-            }}
-          >
-            {renderPillTags("center")}
-            {renderFooterLogo("center", true)}
-          </div>
+          {renderFooterLogo("center", true)}
         </div>
       ) : null}
 
-      {/* DESIGN VARIANT 2: SPLIT LEFT (Left 55% content, right 45% open photo) */}
+      {/* DESIGN VARIANT 2: SPLIT LEFT */}
       {designVariant === "split_left" ? (
         <div
           style={{
@@ -607,13 +664,13 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         >
           <div
             style={{
-              width: "55%",
+              width: "58%",
               flex: 1,
               display: "flex",
               flexDirection: "column",
               alignItems: "flex-start",
               justifyContent: "space-between",
-              gap: 18,
+              gap: 20,
             }}
           >
             <div
@@ -621,15 +678,15 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "flex-start",
-                gap: 18,
+                gap: 20,
                 width: "100%",
-                paddingTop: 12,
+                paddingTop: 28,
               }}
             >
-              {renderDateBadge()}
-              {renderHeadline("left", true, 520)}
-              {renderEditorialBody("left", true, 520)}
-              {renderPillTags("flex-start")}
+              {renderCategoryLabel()}
+              {renderHeadline("left", true, 540)}
+              {renderEditorialBlock("left", true, 540)}
+              {renderEditorialTags("flex-start")}
             </div>
 
             {renderFooterLogo("flex-start", true)}
@@ -652,29 +709,21 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
         >
           <div
             style={{
-              width: "100%",
-              display: "flex",
-              justifyContent: "center",
-              minHeight: 40,
-            }}
-          >
-            {renderDateBadge()}
-          </div>
-
-          <div
-            style={{
+              flex: 1,
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
+              justifyContent: "center",
               textAlign: "center",
-              gap: 22,
+              gap: 28,
               width: "100%",
-              maxWidth: 820,
+              maxWidth: 860,
             }}
           >
-            {renderHeadline("center", false, 820)}
-            {renderEditorialBody("center", false, 780)}
-            {renderPillTags("center")}
+            {renderCategoryLabel()}
+            {renderHeadline("center", false, 860)}
+            {renderEditorialBlock("center", false, 820)}
+            {renderEditorialTags("center")}
           </div>
 
           {renderFooterLogo("center", true)}
@@ -695,7 +744,7 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
               justifyContent: "flex-end",
             }}
           >
-            {renderDateBadge()}
+            {renderCategoryLabel()}
           </div>
 
           <div
@@ -704,24 +753,24 @@ export const EditorialCardPost: React.FC<ConceptRenderProps> = (props) => {
               left: 0,
               right: 0,
               bottom: 0,
-              minHeight: "40%",
-              maxHeight: "48%",
+              minHeight: "44%",
+              maxHeight: "58%",
               zIndex: 10,
-              backgroundColor: hexToRgba(palette.background, 0.94),
-              borderTop: `6px solid ${isYellowTheme ? RED : YELLOW}`,
-              padding: "26px 60px 60px 60px",
+              backgroundColor: hexToRgba(palette.background, 0.96),
+              borderTop: `3px solid ${accentBarColor}`,
+              padding: "32px 60px 60px 60px",
               display: "flex",
               flexDirection: "column",
               justifyContent: "space-between",
               alignItems: "center",
-              gap: 14,
+              gap: 16,
               boxSizing: "border-box",
-              boxShadow: "0 -12px 32px rgba(0, 0, 0, 0.25)",
+              boxShadow: "0 -12px 32px rgba(0, 0, 0, 0.22)",
             }}
           >
-            {renderHeadline("center", true, 920)}
-            {renderEditorialBody("center", true, 880)}
-            {renderPillTags("center")}
+            {renderHeadline("center", true, 900)}
+            {renderEditorialBlock("center", true, 860)}
+            {renderEditorialTags("center")}
             {renderFooterLogo("center", true)}
           </div>
         </>

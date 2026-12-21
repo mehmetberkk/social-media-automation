@@ -158,7 +158,452 @@ CONCEPT_STYLE_HINTS: dict[str, str] = {
         "and campus atmosphere with smooth tonal depth, keeping the center stage completely clean "
         "and uncluttered outside Instagram Reels UI zones (top 220px, bottom 420px, right 140px)."
     ),
+    "agency_poster_post": (
+        "Award-winning agency-grade 4:5 vertical Turkish education campaign poster with bold visual hierarchy, "
+        "editorial art direction, authentic lighting and tactile finish, and a calm natural bottom 13-14% zone "
+        "reserved for a subtle corporate branch signature."
+    ),
 }
+
+
+CORPORATE_BRAND_NAVY = "#071A52"
+CORPORATE_ROYAL_BLUE = "#001CA8"
+CORPORATE_ROYAL_BLUE_MID = "#0022B8"
+CORPORATE_ROYAL_BLUE_DEEP = "#000B4F"
+CORPORATE_BRAND_YELLOW = "#FFDE00"
+CORPORATE_BRAND_YELLOW_ALT = "#FFD400"
+CORPORATE_BRAND_RED = "#E30613"
+CORPORATE_BRAND_RED_ALT = "#D91E2A"
+CORPORATE_BRAND_WHITE = "#FFFFFF"
+CORPORATE_BRAND_OFFWHITE = "#F7F8FA"
+
+FORBIDDEN_PALETTE_RULE_EN = (
+    "FORBIDDEN PALETTES (STRICTLY BANNED): terracotta, brick orange, burnt orange, "
+    "muted peach, warm ochre, champagne gold, brushed brass gold, bronze, muddy brown, "
+    "warm coffee brown, sepia, pastel beige, cream-beige, cool grey-slate dominance, "
+    "and muted sage/grey-green dominance."
+)
+
+STYLE_REFERENCE_NEGATIVE_RULE_EN = (
+    "Inherit faithfully the electric royal blue (#001CA8/#0022B8) or crisp notebook-white (#FFFFFF/#F7F8FA) "
+    "background energy, sharp red (#E30613) and vivid yellow (#FFDE00) highlight strips, hand-drawn doodle/arrow/collage spirit, "
+    "and crisp agency graphic polish from the attached real agency reference images. "
+    "DO NOT copy any text, numbers, phone numbers, URLs, faces, people, poses, cutout silhouettes, props, "
+    "illustrations, arrows, or logos from the reference images; "
+    "create a 100% ORIGINAL scene and composition, inheriting ONLY the brand color palette, "
+    "saturation, lighting energy, graphic craft, and visual identity. "
+    "Leave the bottom 14% center zone completely clean, calm, and uncluttered for the original branch logo lockup overlay."
+)
+
+
+def _normalize_hex_color(raw: Any, fallback: str) -> str:
+    val = str(raw or "").strip().upper()
+    if re.fullmatch(r"#[0-9A-F]{6}", val):
+        return val
+    return fallback
+
+
+def resolve_brand_palette_colors(
+    brand_colors: list[str] | tuple[str, ...] | str | None = None,
+    *,
+    templates_dir: Path | None = None,
+) -> dict[str, str]:
+    """`brand_dna.json` veya şube renklerinden gerçek Final VIP kurumsal renk paletini döndürür."""
+    from app.services.art_direction_service import load_brand_dna
+
+    dna = load_brand_dna(templates_dir=templates_dir)
+    pal_cfg = dna.get("palette") if isinstance(dna.get("palette"), dict) else {}
+
+    royal_blue = _normalize_hex_color(pal_cfg.get("royal_blue"), CORPORATE_ROYAL_BLUE)
+    royal_blue_mid = _normalize_hex_color(pal_cfg.get("royal_blue_mid"), CORPORATE_ROYAL_BLUE_MID)
+    royal_blue_deep = _normalize_hex_color(pal_cfg.get("royal_blue_deep"), CORPORATE_ROYAL_BLUE_DEEP)
+    primary = _normalize_hex_color(pal_cfg.get("anchor_navy"), CORPORATE_BRAND_NAVY)
+    secondary = _normalize_hex_color(pal_cfg.get("vivid_yellow"), CORPORATE_BRAND_YELLOW)
+    accent_red = _normalize_hex_color(pal_cfg.get("flag_red"), CORPORATE_BRAND_RED)
+    clean_white = _normalize_hex_color(pal_cfg.get("clean_white"), CORPORATE_BRAND_WHITE)
+    clean_offwhite = _normalize_hex_color(pal_cfg.get("notebook_white"), CORPORATE_BRAND_OFFWHITE)
+
+    tokens: list[str] = []
+    if isinstance(brand_colors, (list, tuple)):
+        tokens = [str(c).strip() for c in brand_colors if str(c).strip()]
+    elif isinstance(brand_colors, str) and brand_colors.strip():
+        tokens = [part.strip() for part in re.split(r"[,;\s]+", brand_colors) if part.strip()]
+
+    hex_tokens = [t.upper() for t in tokens if re.fullmatch(r"#[0-9A-Fa-f]{6}", t)]
+    if len(hex_tokens) >= 1:
+        primary = hex_tokens[0]
+    if len(hex_tokens) >= 2:
+        secondary = hex_tokens[1]
+    if len(hex_tokens) >= 3:
+        accent_red = hex_tokens[2]
+
+    return {
+        "royal_blue": royal_blue,
+        "royal_blue_mid": royal_blue_mid,
+        "royal_blue_deep": royal_blue_deep,
+        "primary": primary,
+        "secondary": secondary,
+        "accent_red": accent_red,
+        "white": clean_white,
+        "offwhite": clean_offwhite,
+    }
+
+
+def build_brand_palette_lock_clause(
+    brand_colors: list[str] | tuple[str, ...] | str | None = None,
+    *,
+    templates_dir: Path | None = None,
+) -> str:
+    """`brand_dna.json` kurallarından Art Director ve Nano Banana için sert kurumsal renk kilidi üretir."""
+    from app.services.art_direction_service import load_brand_dna
+
+    dna = load_brand_dna(templates_dir=templates_dir)
+    pal = resolve_brand_palette_colors(brand_colors, templates_dir=templates_dir)
+    gfx = dna.get("typography_and_graphic_language") if isinstance(dna.get("typography_and_graphic_language"), dict) else {}
+    forbidden_list = dna.get("forbidden_palettes_en")
+    forbidden_clause = (
+        f"FORBIDDEN PALETTES (STRICTLY BANNED): {', '.join(str(x) for x in forbidden_list)}."
+        if isinstance(forbidden_list, list) and forbidden_list
+        else FORBIDDEN_PALETTE_RULE_EN
+    )
+    highlight_note = str(
+        gfx.get("highlight_strips")
+        or f"Sharp flag-red ({pal['accent_red']}) or vivid-yellow ({pal['secondary']}) solid highlight strips behind key words/lines."
+    )
+    return (
+        "MANDATORY CORPORATE BRAND PALETTE LOCK (NON-NEGOTIABLE): "
+        f"Dominant background/atmosphere/main graphic blocks MUST be vibrant electric royal blue "
+        f"({pal['royal_blue']} / {pal['royal_blue_mid']} gradient with deep anchor {pal['primary']} / {pal['royal_blue_deep']} — NEVER dull dark navy or charcoal slate) "
+        f"OR crisp clean white / notebook paper ({pal['white']} / {pal['offwhite']}). "
+        f"All accent strips, focal badges, hand-drawn doodle arrows, studio rim lights, and headline highlights MUST strictly use "
+        f"vivid electric yellow ({pal['secondary']} / {CORPORATE_BRAND_YELLOW_ALT}) and/or flag red ({pal['accent_red']} / {CORPORATE_BRAND_RED_ALT}) "
+        f"paired with clean white ({pal['white']}). "
+        f"Graphic language: {highlight_note} "
+        f"Bottom signature rule: Leave the bottom 14% CENTER zone clean, calm, and uncluttered for the original branch logo emblem. "
+        f"{forbidden_clause}"
+    )
+
+
+def _resolve_active_style_references(
+    *,
+    preset_id: str | None = None,
+    style_reference_ids: list[str] | tuple[str, ...] | None = None,
+    use_style_references: bool = False,
+    style_references_dir: Path | None = None,
+    style_reference_items: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Açık geçilen bellek-içi referansları veya kategoriye uygun tekil referansları yükler (asla ham 6×3 ızgara değil)."""
+    from app.services.style_reference_service import (
+        MAX_STYLE_REFERENCES_PER_REQUEST,
+        StyleReferenceError,
+        load_style_reference_items,
+    )
+
+    if style_reference_items is not None:
+        return list(style_reference_items)[:MAX_STYLE_REFERENCES_PER_REQUEST]
+
+    if not style_reference_ids and not use_style_references:
+        return []
+
+    try:
+        return load_style_reference_items(
+            ref_ids=style_reference_ids,
+            preset_id=preset_id,
+            use_default_pool=use_style_references and not bool(style_reference_ids),
+            max_items=2 if (use_style_references and not bool(style_reference_ids)) else MAX_STYLE_REFERENCES_PER_REQUEST,
+            style_refs_dir=style_references_dir,
+        )
+    except StyleReferenceError:
+        if style_reference_ids:
+            raise
+        return []
+
+
+def _to_genai_image_parts(ref_items: list[dict[str, Any]]) -> list[Any]:
+    parts: list[Any] = []
+    for item in ref_items:
+        raw = item.get("bytes")
+        if isinstance(raw, (bytes, bytearray)) and raw:
+            mime = str(item.get("mime_type") or "image/jpeg")
+            parts.append(types.Part.from_bytes(data=bytes(raw), mime_type=mime))
+    return parts
+
+
+def build_agency_poster_prompt(
+    *,
+    agency_mode: Literal["vision_layout", "ai_full_art"],
+    art_preset: str | None = None,
+    user_idea_tr: str = "",
+    headline_tr: str | None = None,
+    subtext_tr: str | None = None,
+    theme: str = "navy",
+    brand_colors: list[str] | tuple[str, ...] | str | None = None,
+    lock_brand_palette: bool = True,
+    style_reference_labels: list[str] | None = None,
+    templates_dir: Path | None = None,
+) -> str:
+    """`agency_poster_post` için deterministik Mod A (sıfır yazı) veya Mod B (gömülü Türkçe tipografi) promptu üretir."""
+    from app.services.art_direction_service import get_art_direction_preset
+
+    preset = get_art_direction_preset(art_preset or "royal_blue_doodle", templates_dir=templates_dir)
+    preset_directive = (
+        preset.prompt_directive_en
+        if preset is not None
+        else "Authentic Final VIP electric royal blue and clean white agency poster art direction with crisp editorial hierarchy."
+    )
+    idea = re.sub(r"\s+", " ", str(user_idea_tr or "").strip()) or "modern Turkish education campaign visual"
+    clean_theme = theme if theme in THEME_PALETTES else "navy"
+    palette_desc = (
+        f"vibrant electric royal blue ({CORPORATE_ROYAL_BLUE}/{CORPORATE_ROYAL_BLUE_MID}, deep anchor {CORPORATE_BRAND_NAVY}) dominant atmosphere with crisp white ({CORPORATE_BRAND_WHITE}), vivid yellow ({CORPORATE_BRAND_YELLOW}), and flag-red ({CORPORATE_BRAND_RED}) highlight strips"
+        if lock_brand_palette and clean_theme == "navy"
+        else (
+            f"clean optical notebook white ({CORPORATE_BRAND_OFFWHITE}/{CORPORATE_BRAND_WHITE}) dominant canvas with electric royal blue ({CORPORATE_ROYAL_BLUE}/{CORPORATE_BRAND_NAVY}) structure and vivid yellow ({CORPORATE_BRAND_YELLOW}) / flag-red ({CORPORATE_BRAND_RED}) highlight strips"
+            if lock_brand_palette and clean_theme == "light"
+            else THEME_PALETTES[clean_theme]["description"]
+        )
+    )
+    if lock_brand_palette:
+        brand_color_clause = f" {build_brand_palette_lock_clause(brand_colors, templates_dir=templates_dir)}"
+    elif isinstance(brand_colors, (list, tuple)):
+        cleaned_colors = [str(c).strip() for c in brand_colors if str(c).strip()]
+        brand_color_clause = f" Subtle brand palette accents: {', '.join(cleaned_colors)}." if cleaned_colors else ""
+    elif isinstance(brand_colors, str) and brand_colors.strip():
+        brand_color_clause = f" Subtle brand palette accents: {brand_colors.strip()}."
+    else:
+        brand_color_clause = ""
+
+    style_ref_clause = ""
+    if style_reference_labels:
+        joined = ", ".join(str(lbl).strip() for lbl in style_reference_labels if str(lbl).strip())
+        style_ref_clause = (
+            f" Style references attached ({joined}): {STYLE_REFERENCE_NEGATIVE_RULE_EN}"
+        )
+
+    if agency_mode == "ai_full_art":
+        headline_clean = re.sub(r"\s+", " ", str(headline_tr or "").strip())
+        subtext_clean = re.sub(r"\s+", " ", str(subtext_tr or "").strip())
+        copy_instruction = (
+            f"Integrate crisp, award-winning Turkish editorial advertising typography directly inside the upper/middle 86% artwork reading EXACTLY: "
+            f"Main headline: \"{headline_clean}\""
+            + (f" and secondary line: \"{subtext_clean}\"." if subtext_clean else ".")
+            if headline_clean
+            else "Integrate bold, minimal Turkish campaign typography in the upper/middle 86% of the artwork."
+        )
+        return (
+            f"Full-art 4:5 vertical award-winning agency advertising poster for a Turkish education academy. "
+            f"Art direction: {preset_directive} "
+            f"Creative brief: {idea}. "
+            f"Color mood: {palette_desc}.{brand_color_clause}{style_ref_clause} "
+            f"{copy_instruction} "
+            "FORBIDDEN AESTHETICS: NO cheap PowerPoint slide look, NO stock template banners, NO clip-art, "
+            "NO confetti borders, NO yellow-outlined text boxes, NO hard footer rectangles. "
+            "Spell ALL Turkish diacritics with 100% accuracy (Ç, Ğ, İ, Ö, Ş, Ü, ç, ğ, ı, ö, ş, ü) and add ZERO extra words. "
+            "CRITICAL LAYOUT RULE: Keep the bottom 13-16% band (bottom 16% safe zone) of the 4:5 canvas as a natural, "
+            "seamless, calm continuation of the artwork's ambient background (ZERO text, ZERO objects, ZERO hard divider lines or boxes) "
+            "for subtle corporate branch logo signature overlay. "
+            "ZERO fake logos, ZERO institution emblems, ZERO watermarks, ZERO URLs, ZERO phone numbers, ZERO gibberish text."
+        )
+
+    return (
+        f"Full-bleed 4:5 vertical agency poster artwork/photography for a Turkish education academy. "
+        f"Art direction: {preset_directive} "
+        f"Creative brief: {idea}. "
+        f"Color mood: {palette_desc}.{brand_color_clause}{style_ref_clause} "
+        "Compose an authentic, full-bleed scene with natural depth, lighting, and organic negative space across 35-40% "
+        "of the frame for editorial headline typography (NEVER a cutout person pasted on a flat solid navy background, "
+        "NEVER hard split boxes). Keep the bottom 14-16% band (bottom 16% safe zone) calm and naturally blended for a "
+        "transparent corporate branch signature. "
+        f"{MANDATORY_NEGATIVE_PROMPT}"
+    )
+
+
+def expand_agency_art_prompt(
+    brief_tr: str,
+    headline_tr: str | None = None,
+    subtext_tr: str | None = None,
+    art_preset: str | None = None,
+    agency_mode: Literal["vision_layout", "ai_full_art"] = "vision_layout",
+    brand_colors: list[str] | tuple[str, ...] | str | None = None,
+    *,
+    theme: str = "navy",
+    lock_brand_palette: bool = True,
+    style_reference_ids: list[str] | tuple[str, ...] | None = None,
+    use_style_references: bool = False,
+    style_references_dir: Path | None = None,
+    style_reference_items: list[dict[str, Any]] | None = None,
+    settings: Settings | None = None,
+    client: Any | None = None,
+    templates_dir: Path | None = None,
+) -> str:
+    """İki aşamalı Art Director prompt zenginleştirici (Marka DNA kilidi + çok modlu stil referansı destekli).
+
+    - `STUDIO_LLM_PROVIDER=mock` iken deterministik `build_agency_poster_prompt` döndürür ($0 test uyumu).
+    - `STUDIO_LLM_PROVIDER=gemini` iken önce Gemini metin/vision modelini kıdemli bir reklam ajansı
+      sanat yönetmeni olarak çağırıp kısa Türkçe fikri kurumsal renk paleti kilidi ve varsa referans
+      afiş analiziyle zengin İngilizce sanat yönetmenliği promptuna dönüştürür.
+    """
+    from app.services.art_direction_service import get_art_direction_preset
+
+    effective_mode: Literal["vision_layout", "ai_full_art"] = (
+        "ai_full_art" if agency_mode == "ai_full_art" else "vision_layout"
+    )
+    clean_theme = theme if theme in THEME_PALETTES else "navy"
+    resolved_refs = _resolve_active_style_references(
+        preset_id=art_preset or "royal_blue_doodle",
+        style_reference_ids=style_reference_ids,
+        use_style_references=use_style_references,
+        style_references_dir=style_references_dir,
+        style_reference_items=style_reference_items,
+    )
+    ref_labels = [str(item.get("label") or item.get("id") or "ref") for item in resolved_refs]
+
+    deterministic_fallback = build_agency_poster_prompt(
+        agency_mode=effective_mode,
+        art_preset=art_preset,
+        user_idea_tr=brief_tr,
+        headline_tr=headline_tr,
+        subtext_tr=subtext_tr,
+        theme=clean_theme,
+        brand_colors=brand_colors,
+        lock_brand_palette=lock_brand_palette,
+        style_reference_labels=ref_labels or None,
+        templates_dir=templates_dir,
+    )
+
+    active = settings or get_settings()
+    if active.llm_provider != "gemini":
+        return deterministic_fallback
+
+    preset = get_art_direction_preset(art_preset or "royal_blue_doodle", templates_dir=templates_dir)
+    preset_id = preset.id if preset is not None else (art_preset or "royal_blue_doodle")
+    preset_directive = (
+        preset.prompt_directive_en
+        if preset is not None
+        else "Award-winning commercial poster art direction with refined editorial hierarchy."
+    )
+    idea_clean = re.sub(r"\s+", " ", str(brief_tr or "").strip()) or "Modern, prestijli eğitim ve başarı kampanyası"
+    headline_clean = re.sub(r"\s+", " ", str(headline_tr or "").strip())
+    subtext_clean = re.sub(r"\s+", " ", str(subtext_tr or "").strip())
+
+    pal = resolve_brand_palette_colors(brand_colors, templates_dir=templates_dir)
+    if lock_brand_palette:
+        palette_section = build_brand_palette_lock_clause(brand_colors, templates_dir=templates_dir)
+        colors_str = (
+            f"Electric Royal Blue {pal['royal_blue']}/{pal['royal_blue_mid']} (anchor {pal['primary']}), "
+            f"Vivid Yellow {pal['secondary']}, Flag Red {pal['accent_red']}, Clean White {pal['white']}/{pal['offwhite']}"
+        )
+    elif isinstance(brand_colors, (list, tuple)):
+        palette_section = ""
+        colors_str = ", ".join(str(c).strip() for c in brand_colors if str(c).strip()) or f"{pal['primary']}, {pal['secondary']}"
+    elif isinstance(brand_colors, str) and brand_colors.strip():
+        palette_section = ""
+        colors_str = brand_colors.strip()
+    else:
+        palette_section = ""
+        colors_str = f"{THEME_PALETTES[clean_theme]['hex']} ({THEME_PALETTES[clean_theme]['description']})"
+
+    text_model = (active.gemini_text_model or "gemini-3.5-flash").strip()
+
+    if effective_mode == "ai_full_art":
+        exact_copy_spec = (
+            f"- EXACT TURKISH COPY TO RENDER (letter-for-letter, 100% accurate Turkish diacritics Ç, Ğ, İ, Ö, Ş, Ü, ı):\n"
+            f"  * Primary Headline: \"{headline_clean}\"\n"
+            + (f"  * Secondary Subline: \"{subtext_clean}\"\n" if subtext_clean else "  * No secondary subline.\n")
+            + "  * Render NO OTHER WORDS anywhere on the poster (no extra slogans, no tiny Latin filler text, no fake dates, no URLs, no phone numbers, no brand logos).\n"
+        )
+        mode_rules = (
+            "MODE B (ai_full_art — Complete Award-Winning Graphic Design / Magazine Poster):\n"
+            f"{exact_copy_spec}"
+            "- Design a Cannes Lions / Behance Featured / luxury print magazine caliber 4:5 vertical poster.\n"
+            "- Typography must feel art-directed and integrated into the 3D/photographic depth of the scene (e.g., bold Swiss/editorial grotesk or refined display type interacting naturally with light, shadow, or subject depth—such as partially passing behind the focal subject's shoulder/head while staying 100% legible).\n"
+            "- STRICTLY FORBID cheap PowerPoint templates, clip-art icons, confetti borders, yellow-outlined boxes, tacky badges, ribbon banners, or stock flyer frames.\n"
+            "- BOTTOM 13-14% SIGNATURE ZONE: Let the bottom 13-14% of the canvas flow naturally as a clean, calm, uncluttered continuation of the scene's ambient shadow, floor, or tonal gradient (dark or light) so a real transparent corporate logo signature can be composited later. Do NOT draw any hard horizontal line, box, bar, or text in the bottom 14%.\n"
+            "- ZERO fake logos, ZERO school crests, ZERO watermarks, ZERO phone numbers, ZERO URLs."
+        )
+    else:
+        mode_rules = (
+            "MODE A (vision_layout — Textless Full-Bleed Editorial Artwork / Photography):\n"
+            "- ABSOLUTELY ZERO text, ZERO letters, ZERO numbers, ZERO symbols, ZERO logos, ZERO watermarks, ZERO signage anywhere in the image (even on book spines, walls, papers, or clothing).\n"
+            "- Compose a true full-bleed 4:5 edge-to-edge scene with rich lighting, lens depth, and tactile materiality.\n"
+            "- STRICTLY FORBID cheap cutout portraits pasted onto a flat solid navy backdrop, split-screen PowerPoint blocks, clip-art, confetti, or border frames.\n"
+            "- Create an organic, breathable 35-40% negative-space zone (via shallow depth-of-field bokeh, architectural light/shadow gradient, clean wall texture, or intentional paper-zine negative space) where bold editorial Turkish typography will later sit effortlessly without touching any face or focal subject.\n"
+            "- Keep the bottom 13-14% of the frame calm and naturally blended (no clutter or hard boxes) for a subtle transparent brand signature."
+        )
+
+    style_ref_instruction = ""
+    if resolved_refs:
+        style_ref_instruction = (
+            "\n\nSTYLE REFERENCE ANALYSIS (ATTACHED REAL AGENCY POSTERS):\n"
+            "Inherit faithfully the electric royal blue (#001CA8/#0022B8) or crisp notebook-white (#FFFFFF/#F7F8FA) "
+            "background energy, sharp red (#E30613) and vivid yellow (#FFDE00) highlight strips behind key lines, "
+            "hand-drawn doodle/arrow/collage spirit, and graphic craft of the attached real agency reference images. "
+            "NEVER copy any old text, headlines, phone numbers, URLs, faces, poses, or logos from the references! "
+            "Keep the bottom 14% CENTER zone clean and uncluttered for the original branch logo lockup overlay.\n"
+        )
+
+    director_instruction = (
+        "You are an award-winning Senior Advertising Art Director (Pentagram / TBWA / Behance Editorial level) "
+        "crafting a master English image-generation prompt for a 4:5 vertical (1080x1350) campaign poster.\n\n"
+        f"Selected Art Preset ({preset_id}): {preset_directive}\n"
+        f"Turkish Creative Brief: {idea_clean}\n"
+        f"Headline Context (Turkish): {headline_clean or '(none)'}\n"
+        f"Subtext Context (Turkish): {subtext_clean or '(none)'}\n"
+        f"Color Harmony / Brand Accent Reference: {colors_str}\n"
+        f"{palette_section}\n\n"
+        f"{mode_rules}"
+        f"{style_ref_instruction}\n\n"
+        "Write ONE cohesive, richly detailed English art-direction prompt (125-195 words) specifying:\n"
+        "1) Subject & staging (authentic, non-stock, emotionally resonant composition),\n"
+        "2) Lighting & optics (key/rim lighting, lens focal length, depth of field, filmic/tactile surface grain),\n"
+        "3) Strict brand color palette harmony & tonal transitions (explicit hex codes if Brand Palette Lock is active),\n"
+        "4) Negative-space architecture (and exact Turkish typographic integration if Mode B, or strict zero-text rule if Mode A),\n"
+        "5) Seamless, uncluttered bottom 13-14% natural continuation without boxes or divider lines.\n"
+        "Output ONLY the final English prompt text, with no markdown headings or commentary."
+    )
+
+    try:
+        active_client = client or create_genai_client(active)
+        ref_parts = _to_genai_image_parts(resolved_refs)
+        contents_payload: Any = [*ref_parts, director_instruction] if ref_parts else director_instruction
+        response = active_client.models.generate_content(
+            model=text_model,
+            contents=contents_payload,
+            config=types.GenerateContentConfig(temperature=0.45),
+        )
+        expanded = re.sub(r"\s+", " ", str(getattr(response, "text", "") or "")).strip()
+        if not expanded:
+            return deterministic_fallback
+
+        tail_parts: list[str] = []
+        if lock_brand_palette and pal["primary"].lower() not in expanded.lower():
+            tail_parts.append(build_brand_palette_lock_clause(brand_colors))
+        elif lock_brand_palette and "terracotta" not in expanded.lower():
+            tail_parts.append(FORBIDDEN_PALETTE_RULE_EN)
+
+        if resolved_refs:
+            tail_parts.append(STYLE_REFERENCE_NEGATIVE_RULE_EN)
+
+        if effective_mode == "ai_full_art":
+            if headline_clean and headline_clean not in expanded:
+                tail_parts.append(f'Exact main Turkish headline text: "{headline_clean}".')
+            if subtext_clean and subtext_clean not in expanded:
+                tail_parts.append(f'Exact secondary Turkish text: "{subtext_clean}".')
+            tail_parts.append(
+                "Render ONLY the specified Turkish text with 100% accurate Turkish characters (Ç, Ğ, İ, Ö, Ş, Ü, ç, ğ, ı, ö, ş, ü) "
+                "and ZERO extra words, ZERO fake logos, ZERO URLs, ZERO phone numbers. "
+                "No cheap PowerPoint boxes, no confetti borders, no yellow-bordered frames. "
+                "Keep the bottom 14% calm, text-free, and naturally blended without hard lines or boxes."
+            )
+            return f"{expanded} {' '.join(tail_parts)}".strip()
+
+        tail_parts.append(
+            "Full-bleed edge-to-edge 4:5 artwork, keep the bottom 14% calm and naturally blended "
+            "without boxes or divider lines. ABSOLUTELY ZERO text, ZERO letters, ZERO numbers, ZERO book/sign lettering, "
+            "ZERO watermarks, ZERO logos."
+        )
+        return f"{expanded} {' '.join(tail_parts)}".strip()
+    except Exception:
+        return deterministic_fallback
 
 
 def _get_concept_style_hint(concept_code: str) -> str:
@@ -534,6 +979,16 @@ def generate_background_candidates(
     count: int = 1,
     custom_prompt: str | None = None,
     *,
+    agency_mode: Literal["vision_layout", "ai_full_art"] | None = None,
+    art_preset: str | None = None,
+    headline_tr: str | None = None,
+    subtext_tr: str | None = None,
+    brand_colors: list[str] | tuple[str, ...] | str | None = None,
+    lock_brand_palette: bool = True,
+    style_reference_ids: list[str] | tuple[str, ...] | None = None,
+    use_style_references: bool = False,
+    style_references_dir: Path | None = None,
+    style_reference_items: list[dict[str, Any]] | None = None,
     settings: Settings | None = None,
     client: Any | None = None,
     drafts_dir: Path | None = None,
@@ -550,11 +1005,54 @@ def generate_background_candidates(
     api_key = active.gemini_api_key.get_secret_value().strip()
     image_model = (active.gemini_image_model or "gemini-2.5-flash-image").strip()
     aspect_ratio = resolve_concept_aspect_ratio(clean_code, templates_dir=templates_dir)
+    effective_agency_mode: Literal["vision_layout", "ai_full_art"] | None = (
+        agency_mode
+        if agency_mode in ("vision_layout", "ai_full_art")
+        else ("vision_layout" if clean_code == "agency_poster_post" else None)
+    )
 
-    if custom_prompt and custom_prompt.strip():
-        prompt_used = _ensure_mandatory_rules(
-            custom_prompt, clean_layout, clean_theme, aspect_ratio=aspect_ratio
+    resolved_refs = (
+        _resolve_active_style_references(
+            preset_id=art_preset or "royal_blue_doodle",
+            style_reference_ids=style_reference_ids,
+            use_style_references=use_style_references,
+            style_references_dir=style_references_dir,
+            style_reference_items=style_reference_items,
         )
+        if (effective_agency_mode is not None or style_reference_ids or style_reference_items)
+        else []
+    )
+    used_ref_ids = [str(item.get("id") or "") for item in resolved_refs if item.get("id")]
+
+    if effective_agency_mode is not None and not (custom_prompt and custom_prompt.strip()):
+        prompt_used = expand_agency_art_prompt(
+            brief_tr=user_idea_tr,
+            headline_tr=headline_tr,
+            subtext_tr=subtext_tr,
+            art_preset=art_preset,
+            agency_mode=effective_agency_mode,
+            brand_colors=brand_colors,
+            theme=clean_theme,
+            lock_brand_palette=lock_brand_palette,
+            style_reference_items=resolved_refs,
+            settings=active,
+            client=active_client,
+            templates_dir=templates_dir,
+        )
+    elif custom_prompt and custom_prompt.strip():
+        cleaned_custom = re.sub(r"\s+", " ", custom_prompt).strip()
+        if effective_agency_mode == "ai_full_art":
+            prompt_used = cleaned_custom
+            if lock_brand_palette:
+                prompt_used = f"{prompt_used} {build_brand_palette_lock_clause(brand_colors)}".strip()
+        else:
+            prompt_used = _ensure_mandatory_rules(
+                cleaned_custom, clean_layout, clean_theme, aspect_ratio=aspect_ratio
+            )
+            if effective_agency_mode is not None and lock_brand_palette:
+                prompt_used = f"{prompt_used} {build_brand_palette_lock_clause(brand_colors)}".strip()
+        if resolved_refs and STYLE_REFERENCE_NEGATIVE_RULE_EN.lower() not in prompt_used.lower():
+            prompt_used = f"{prompt_used} {STYLE_REFERENCE_NEGATIVE_RULE_EN}".strip()
     else:
         prompt_used = build_poster_prompt(
             clean_code,
@@ -567,13 +1065,24 @@ def generate_background_candidates(
             templates_dir=templates_dir,
         )
 
+    image_contents: Any = prompt_used
+    if resolved_refs:
+        ref_parts = _to_genai_image_parts(resolved_refs)
+        if ref_parts:
+            prompt_for_image = (
+                prompt_used
+                if STYLE_REFERENCE_NEGATIVE_RULE_EN.lower() in prompt_used.lower()
+                else f"{prompt_used} {STYLE_REFERENCE_NEGATIVE_RULE_EN}".strip()
+            )
+            image_contents = [*ref_parts, prompt_for_image]
+
     resolved_drafts_dir = _resolve_drafts_dir(drafts_dir, active).resolve()
     results: list[dict[str, Any]] = []
     for _ in range(count):
         png_bytes = _generate_single_image_bytes(
             active_client,
             image_model=image_model,
-            contents=prompt_used,
+            contents=image_contents,
             aspect_ratio=aspect_ratio,
             api_key=api_key,
         )
@@ -595,6 +1104,9 @@ def generate_background_candidates(
                 "concept_code": clean_code,
                 "aspect_ratio": aspect_ratio,
                 "model": image_model,
+                "lock_brand_palette": bool(lock_brand_palette),
+                "style_reference_ids": used_ref_ids,
+                "style_references_count": len(used_ref_ids),
             }
         )
     return results
@@ -607,6 +1119,10 @@ def edit_background_draft(
     layout: str,
     theme: str,
     *,
+    agency_mode: Literal["vision_layout", "ai_full_art"] | None = None,
+    art_preset: str | None = None,
+    brand_colors: list[str] | tuple[str, ...] | str | None = None,
+    lock_brand_palette: bool = True,
     settings: Settings | None = None,
     client: Any | None = None,
     drafts_dir: Path | None = None,
@@ -640,14 +1156,31 @@ def edit_background_draft(
 
     source_bytes = source_path.read_bytes()
     concept_hint = _get_concept_style_hint(clean_code)
-    edit_prompt = (
-        f"Edit this {format_label} for concept '{clean_code}' according to this Turkish "
-        f"revision instruction: '{clean_instruction}'. "
-        f"Concept style direction: {concept_hint} "
-        f"Preserve the exact composition and layout structure: {LAYOUT_PROMPTS[clean_layout]} "
-        f"Preserve the theme palette: {THEME_PALETTES[clean_theme]['description']}. "
-        f"{negative_rule}"
+    palette_clause = (
+        f" {build_brand_palette_lock_clause(brand_colors)}"
+        if (lock_brand_palette and (clean_code == "agency_poster_post" or agency_mode is not None))
+        else ""
     )
+    if agency_mode == "ai_full_art":
+        preset_clause = f"Art direction preset: {art_preset}. " if art_preset else ""
+        edit_prompt = (
+            f"Edit this full-art 4:5 vertical Turkish agency poster according to this Turkish "
+            f"revision instruction: '{clean_instruction}'. "
+            f"{preset_clause}"
+            "Keep all Turkish diacritics (Ç, Ğ, İ, Ö, Ş, Ü, ç, ğ, ı, ö, ş, ü) spelled with 100% accuracy and render ZERO extra words. "
+            "No cheap boxes, borders, or clip-art. Preserve the bottom 14-16% zone completely calm, natural, and text-free "
+            "without hard divider lines for transparent corporate branch logo signature overlay. "
+            f"ZERO fake logos, ZERO watermarks, ZERO URLs, ZERO phone numbers.{palette_clause}"
+        )
+    else:
+        edit_prompt = (
+            f"Edit this {format_label} for concept '{clean_code}' according to this Turkish "
+            f"revision instruction: '{clean_instruction}'. "
+            f"Concept style direction: {concept_hint} "
+            f"Preserve the exact composition and layout structure: {LAYOUT_PROMPTS[clean_layout]} "
+            f"Preserve the theme palette: {THEME_PALETTES[clean_theme]['description']}. "
+            f"{negative_rule}{palette_clause}"
+        )
     image_part = types.Part.from_bytes(data=source_bytes, mime_type="image/png")
     png_bytes = _generate_single_image_bytes(
         active_client,

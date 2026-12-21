@@ -476,7 +476,8 @@ def test_batch_dynamic_form_variation_edit_regenerate_and_enqueue(tmp_path: Path
             params={"concept_code": "branded_reel_video"},
         )
         assert reel_fields.status_code == 200
-        assert 'name="shared_files__intro_media_paths"' in reel_fields.text
+        assert 'name="shared_file__source_video_path"' in reel_fields.text
+        assert 'name="shared__overlay_style"' in reel_fields.text
 
         today_str = date.today().isoformat()
         # show_phones açıkken telefonu boş şube 400 doğrulama hatası vermeli

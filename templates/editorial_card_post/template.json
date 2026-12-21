@@ -47,7 +47,7 @@
       "label": "Odak Öğrenci / Arka Plan Görseli (Opsiyonel)",
       "type": "asset_path",
       "required": false,
-      "placeholder": "data/assets/backgrounds/editorial_card_post/student sitting floor holding papers 2.png"
+      "placeholder": "data/assets/backgrounds/editorial_card_post/temiz_editoryal.jpg"
     }
   ],
   "text_fields": [

@@ -3,518 +3,463 @@ import {
   AbsoluteFill,
   Audio,
   Img,
+  OffthreadVideo,
   Sequence,
-  Video,
   interpolate,
   useCurrentFrame,
+  useVideoConfig,
 } from "remotion";
 import { BranchLogoLockup } from "../shared/BranchLogoLockup";
-import { SafeZone } from "../shared/SafeZone";
-import {
-  CAVEAT_FONT_STACK,
-  OSWALD_FONT_STACK,
-  resolveFontFamily,
-} from "../shared/fonts";
-import {
-  OverlayMode,
-  resolveFontPreset,
-  resolveThemeVariant,
-} from "../shared/layoutOverrides";
+import { LOCAL_FONT_STACK, OSWALD_FONT_STACK, resolveFontFamily } from "../shared/fonts";
+import { resolveThemeVariant } from "../shared/layoutOverrides";
 import { useResolvedAssetSrc } from "../shared/resolveAssetSrc";
 import { getThemePalette, ThemePalette } from "../shared/themePalette";
 import {
   BrandProps,
   ConceptRenderProps,
+  getBoolParam,
   getStringParam,
   resolveMediaSrc,
 } from "../types";
 
-// Instagram Reels UI safe area (top 220px, bottom 420px, left 60px, right 140px)
-const REELS_SAFE_ZONE_STYLE: React.CSSProperties = {
-  zIndex: 10,
-  paddingTop: 220,
-  paddingBottom: 420,
-  paddingLeft: 60,
-  paddingRight: 140,
-};
+// Instagram Reels UI safe area
+const SAFE_TOP = 220;
+const SAFE_BOTTOM = 420;
+const SAFE_LEFT = 60;
+const SAFE_RIGHT = 140;
 
-const NAVY_BG = "#071A52";
-const YELLOW_ACCENT = "#FFD400";
-const RED_ACCENT = "#D91E2A";
+const NAVY = "#071A52";
+const YELLOW = "#FFD400";
+const RED = "#D91E2A";
 
-function parseMediaList(raw: unknown): string[] {
-  if (Array.isArray(raw)) {
-    return raw.filter(
-      (item): item is string =>
-        typeof item === "string" && item.trim().length > 0
-    );
+export type ReelOverlayStyle =
+  | "minimal_bottom"
+  | "top_title_and_bottom"
+  | "frame_band";
+
+function resolveOverlayStyle(raw: string): ReelOverlayStyle {
+  if (raw === "top_title_and_bottom" || raw === "frame_band") {
+    return raw;
   }
-  if (typeof raw === "string" && raw.trim()) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return parsed.filter(
-          (item): item is string =>
-            typeof item === "string" && item.trim().length > 0
-        );
-      }
-    } catch {
-      return [raw.trim()];
+  return "minimal_bottom";
+}
+
+function getNumericParam(
+  params: Record<string, unknown> | undefined,
+  key: string,
+  fallback: number,
+): number {
+  const value = params?.[key];
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) {
+      return parsed;
     }
   }
-  return [];
+  return fallback;
 }
 
-function isVideoPath(path: string): boolean {
-  const lower = path.toLowerCase();
-  return (
-    lower.endsWith(".mp4") ||
-    lower.endsWith(".mov") ||
-    lower.endsWith(".webm")
-  );
-}
-
-function getThemeBackdropGradient(palette: ThemePalette): string {
+function getOutroBackdrop(palette: ThemePalette): string {
   if (palette.variant === "yellow") {
-    return "linear-gradient(160deg, #FFD400 0%, #FFE45E 55%, #F2C200 100%)";
+    return "linear-gradient(165deg, #FFD400 0%, #FFE66D 54%, #F2C200 100%)";
   }
   if (palette.variant === "light") {
-    return "linear-gradient(160deg, #F6F8FC 0%, #E6ECF7 55%, #D9E2F2 100%)";
+    return "linear-gradient(165deg, #F8FAFC 0%, #E8EEF7 56%, #DCE5F4 100%)";
   }
-  return "linear-gradient(160deg, #071A52 0%, #0E2B7A 58%, #040E30 100%)";
+  return "linear-gradient(165deg, #071A52 0%, #0D2973 58%, #040E30 100%)";
 }
 
-function getScrimGradient(
-  palette: ThemePalette,
-  overlayMode: OverlayMode,
-  hasPhoto: boolean
-): string {
-  if (!hasPhoto) {
-    return "none";
-  }
-  if (overlayMode === "clean") {
-    if (palette.variant === "yellow") {
-      return "linear-gradient(180deg, rgba(255,212,0,0.22) 0%, rgba(7,26,82,0.16) 50%, rgba(7,26,82,0.48) 100%)";
-    }
-    if (palette.variant === "light") {
-      return "linear-gradient(180deg, rgba(246,248,252,0.28) 0%, rgba(246,248,252,0.14) 50%, rgba(7,26,82,0.38) 100%)";
-    }
-    return "linear-gradient(180deg, rgba(7,26,82,0.34) 0%, rgba(7,26,82,0.16) 50%, rgba(4,12,42,0.58) 100%)";
-  }
-  // themed mode: richer brand wash for calm typography legibility
-  if (palette.variant === "yellow") {
-    return "linear-gradient(165deg, rgba(255,212,0,0.82) 0%, rgba(255,212,0,0.70) 55%, rgba(242,194,0,0.88) 100%)";
-  }
-  if (palette.variant === "light") {
-    return "linear-gradient(165deg, rgba(246,248,252,0.84) 0%, rgba(235,241,250,0.74) 55%, rgba(246,248,252,0.90) 100%)";
-  }
-  return "linear-gradient(165deg, rgba(7,26,82,0.80) 0%, rgba(7,26,82,0.62) 52%, rgba(4,12,42,0.88) 100%)";
-}
-
-const AnimatedBackdrop: React.FC<{
-  imageSrc: string | null;
-  videoRaw?: string | null;
-  videoSrc?: string | null;
-  palette: ThemePalette;
-  overlayMode: OverlayMode;
-  durationFrames: number;
-  direction?: "zoom_in" | "zoom_out" | "pan_up";
+const OverlayLayer: React.FC<{
+  brandProps: BrandProps;
+  overlayStyle: ReelOverlayStyle;
+  overlayTitle: string;
+  autoHideTopTitle: boolean;
+  mainDurationFrames: number;
+  baseFontFamily: string;
+  logoTone: "light" | "dark";
 }> = ({
-  imageSrc,
-  videoRaw,
-  videoSrc,
-  palette,
-  overlayMode,
-  durationFrames,
-  direction = "zoom_in",
+  brandProps,
+  overlayStyle,
+  overlayTitle,
+  autoHideTopTitle,
+  mainDurationFrames,
+  baseFontFamily,
+  logoTone,
 }) => {
   const frame = useCurrentFrame();
-  const scale =
-    direction === "zoom_out"
-      ? interpolate(frame, [0, durationFrames], [1.1, 1.02], {
-          extrapolateRight: "clamp",
-        })
-      : interpolate(frame, [0, durationFrames], [1.0, 1.09], {
-          extrapolateRight: "clamp",
-        });
-  const translateY =
-    direction === "pan_up"
-      ? interpolate(frame, [0, durationFrames], [18, -18], {
-          extrapolateRight: "clamp",
-        })
-      : interpolate(frame, [0, durationFrames], [-12, 12], {
-          extrapolateRight: "clamp",
-        });
+  const { fps } = useVideoConfig();
 
-  const hasMedia = Boolean((videoSrc && videoRaw) || imageSrc);
+  const enterOpacity = interpolate(frame, [0, 12], [0, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const enterY = interpolate(frame, [0, 14], [14, 0], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+
+  // Top title visibility: optional fade-out after 4 seconds so video stays unobstructed
+  const hideStart = Math.min(Math.max(45, fps * 4), Math.max(45, mainDurationFrames - 18));
+  const topTitleOpacity = autoHideTopTitle
+    ? interpolate(frame, [0, 12, hideStart, hideStart + 18], [0, 1, 1, 0], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      })
+    : enterOpacity;
+
+  const showTopTitle =
+    Boolean(overlayTitle) &&
+    (overlayStyle === "top_title_and_bottom" || overlayStyle === "frame_band");
+  const isFrameBand = overlayStyle === "frame_band";
+
+  const phone = (brandProps.phone_primary || brandProps.phone || "").trim();
+  const district = [brandProps.district, brandProps.city]
+    .map((v) => (v || "").trim())
+    .filter(Boolean)
+    .join(" / ");
+  const contactSegments = [phone, district].filter(Boolean);
 
   return (
-    <>
-      <AbsoluteFill
+    <AbsoluteFill style={{ pointerEvents: "none", fontFamily: baseFontFamily }}>
+      {/* Soft bottom gradient scrim — center face area stays 100% open */}
+      <div
         style={{
-          zIndex: 0,
-          background: getThemeBackdropGradient(palette),
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: isFrameBand ? 680 : 620,
+          background:
+            "linear-gradient(180deg, rgba(4, 12, 36, 0) 0%, rgba(4, 12, 36, 0.42) 38%, rgba(4, 12, 36, 0.80) 72%, rgba(4, 12, 36, 0.90) 100%)",
+          zIndex: 5,
         }}
-      >
-        {videoSrc && videoRaw && isVideoPath(videoRaw) ? (
-          <Video
-            src={videoSrc}
-            style={{ width: "100%", height: "100%", objectFit: "cover" }}
-            muted
-          />
-        ) : imageSrc ? (
-          <Img
-            src={imageSrc}
-            style={{
-              position: "absolute",
-              inset: 0,
-              width: "100%",
-              height: "100%",
-              objectFit: "cover",
-              transform: `scale(${scale}) translateY(${translateY}px)`,
-              transformOrigin: "center center",
-            }}
-          />
-        ) : null}
-      </AbsoluteFill>
+      />
 
-      {hasMedia ? (
-        <AbsoluteFill
+      {/* Optional subtle top scrim ONLY when top title is visible */}
+      {showTopTitle && topTitleOpacity > 0.01 ? (
+        <div
           style={{
-            zIndex: 1,
-            pointerEvents: "none",
-            background: getScrimGradient(palette, overlayMode, true),
+            position: "absolute",
+            left: 0,
+            right: 0,
+            top: 0,
+            height: 360,
+            opacity: topTitleOpacity,
+            background:
+              "linear-gradient(180deg, rgba(4, 12, 36, 0.56) 0%, rgba(4, 12, 36, 0.24) 68%, rgba(4, 12, 36, 0) 100%)",
+            zIndex: 5,
           }}
         />
       ) : null}
-    </>
-  );
-};
 
-const IntroScene: React.FC<{
-  mediaList: string[];
-  poolBgSrc: string | null;
-  bannerText: string;
-  displayName: string;
-  palette: ThemePalette;
-  overlayMode: OverlayMode;
-  baseFontFamily: string;
-  headlineFontFamily: string;
-  fontPreset: string;
-}> = ({
-  mediaList,
-  poolBgSrc,
-  bannerText,
-  displayName,
-  palette,
-  overlayMode,
-  baseFontFamily,
-  headlineFontFamily,
-  fontPreset,
-}) => {
-  const frame = useCurrentFrame();
-  const slideY = interpolate(frame, [0, 22], [54, 0], {
-    extrapolateRight: "clamp",
-  });
-  const opacity = interpolate(frame, [0, 18], [0, 1], {
-    extrapolateRight: "clamp",
-  });
+      {/* Frame Band accent strips strictly subtle along outer frame edges */}
+      {isFrameBand ? (
+        <>
+          <div
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 10,
+              background: `linear-gradient(90deg, ${YELLOW} 0%, ${RED} 100%)`,
+              zIndex: 12,
+            }}
+          />
+          <div
+            style={{
+              position: "absolute",
+              bottom: 0,
+              left: 0,
+              right: 0,
+              height: 10,
+              background: `linear-gradient(90deg, ${RED} 0%, ${YELLOW} 100%)`,
+              zIndex: 12,
+            }}
+          />
+        </>
+      ) : null}
 
-  const firstRaw = mediaList[0] || "";
-  const firstSrc = firstRaw ? resolveMediaSrc(firstRaw) : null;
-  const effectiveImageSrc =
-    firstSrc && firstRaw && !isVideoPath(firstRaw) ? firstSrc : poolBgSrc;
-  const effectiveVideoSrc =
-    firstSrc && firstRaw && isVideoPath(firstRaw) ? firstSrc : null;
-
-  const isNavy = palette.variant === "navy";
-  const isYellow = palette.variant === "yellow";
-  const pillBg = isNavy ? YELLOW_ACCENT : NAVY_BG;
-  const pillColor = isNavy ? NAVY_BG : "#FFFFFF";
-  const cardBg = isNavy
-    ? "rgba(7, 26, 82, 0.86)"
-    : isYellow
-      ? "rgba(7, 26, 82, 0.90)"
-      : "rgba(255, 255, 255, 0.92)";
-  const cardTextColor = isNavy || isYellow ? "#FFFFFF" : NAVY_BG;
-  const cardBorderAccent = isNavy ? YELLOW_ACCENT : RED_ACCENT;
-
-  return (
-    <AbsoluteFill style={{ fontFamily: baseFontFamily, overflow: "hidden" }}>
-      <AnimatedBackdrop
-        imageSrc={effectiveImageSrc}
-        videoRaw={firstRaw || null}
-        videoSrc={effectiveVideoSrc}
-        palette={palette}
-        overlayMode={overlayMode}
-        durationFrames={210}
-        direction="zoom_in"
-      />
-
-      <SafeZone
-        format="reels"
-        style={{
-          ...REELS_SAFE_ZONE_STYLE,
-          justifyContent: "space-between",
-          fontFamily: baseFontFamily,
-        }}
-      >
+      {/* Top Topic Badge (below top 220px SafeZone, slim & unobtrusive) */}
+      {showTopTitle && topTitleOpacity > 0.01 ? (
         <div
           style={{
-            alignSelf: "flex-start",
-            padding: "12px 24px",
-            borderRadius: 999,
-            backgroundColor: pillBg,
-            color: pillColor,
-            fontSize: 25,
-            fontWeight: 800,
-            maxWidth: "100%",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-            boxShadow: "0 10px 24px rgba(4, 12, 42, 0.25)",
-          }}
-        >
-          {displayName}
-        </div>
-
-        <div
-          style={{
-            transform: `translateY(${slideY}px)`,
-            opacity,
-            backgroundColor: cardBg,
-            borderLeft: `12px solid ${cardBorderAccent}`,
-            borderRadius: 26,
-            padding: "36px 38px",
-            color: cardTextColor,
-            fontFamily: headlineFontFamily,
-            fontSize: bannerText.length > 42 ? 42 : 52,
-            fontWeight: fontPreset === "editorial" ? 700 : 900,
-            lineHeight: 1.16,
-            letterSpacing: fontPreset === "poster" ? 0.8 : -0.3,
-            overflowWrap: "anywhere",
-            wordBreak: "break-word",
-            boxShadow: "0 20px 44px rgba(4, 12, 42, 0.34)",
-          }}
-        >
-          {bannerText}
-        </div>
-      </SafeZone>
-    </AbsoluteFill>
-  );
-};
-
-const MidQuoteScene: React.FC<{
-  midImageSrc: string | null;
-  poolBgSrc: string | null;
-  quoteText: string;
-  quoteAuthor: string;
-  palette: ThemePalette;
-  overlayMode: OverlayMode;
-  baseFontFamily: string;
-  headlineFontFamily: string;
-  fontPreset: string;
-}> = ({
-  midImageSrc,
-  poolBgSrc,
-  quoteText,
-  quoteAuthor,
-  palette,
-  overlayMode,
-  baseFontFamily,
-  headlineFontFamily,
-  fontPreset,
-}) => {
-  const frame = useCurrentFrame();
-  const opacity = interpolate(frame, [0, 20], [0, 1], {
-    extrapolateRight: "clamp",
-  });
-  const slideY = interpolate(frame, [0, 22], [32, 0], {
-    extrapolateRight: "clamp",
-  });
-
-  const effectiveImageSrc = midImageSrc || poolBgSrc;
-  const isNavy = palette.variant === "navy";
-  const isYellow = palette.variant === "yellow";
-  const cardBg = isNavy
-    ? "rgba(7, 26, 82, 0.86)"
-    : isYellow
-      ? "rgba(7, 26, 82, 0.90)"
-      : "rgba(255, 255, 255, 0.93)";
-  const quoteColor = isNavy || isYellow ? "#FFFFFF" : NAVY_BG;
-  const authorColor = isNavy || isYellow ? YELLOW_ACCENT : RED_ACCENT;
-  const topBorderColor = isNavy ? YELLOW_ACCENT : RED_ACCENT;
-
-  return (
-    <AbsoluteFill style={{ fontFamily: baseFontFamily, overflow: "hidden" }}>
-      <AnimatedBackdrop
-        imageSrc={effectiveImageSrc}
-        palette={palette}
-        overlayMode={overlayMode}
-        durationFrames={210}
-        direction="pan_up"
-      />
-
-      <SafeZone
-        format="reels"
-        style={{
-          ...REELS_SAFE_ZONE_STYLE,
-          justifyContent: "center",
-          fontFamily: baseFontFamily,
-        }}
-      >
-        <div
-          style={{
-            opacity,
-            transform: `translateY(${slideY}px)`,
-            backgroundColor: cardBg,
-            border: isNavy
-              ? "2px solid rgba(255, 255, 255, 0.2)"
-              : "2px solid rgba(7, 26, 82, 0.14)",
-            borderTop: `10px solid ${topBorderColor}`,
-            borderRadius: 28,
-            padding: "42px 38px",
+            position: "absolute",
+            top: SAFE_TOP,
+            left: SAFE_LEFT,
+            right: SAFE_RIGHT,
             display: "flex",
-            flexDirection: "column",
-            gap: 24,
-            boxShadow: "0 24px 52px rgba(4, 12, 42, 0.34)",
+            justifyContent: "flex-start",
+            zIndex: 10,
+            opacity: topTitleOpacity,
           }}
         >
           <div
             style={{
-              fontFamily:
-                fontPreset === "editorial" ? CAVEAT_FONT_STACK : headlineFontFamily,
-              color: quoteColor,
-              fontSize: quoteText.length > 90 ? 36 : 44,
-              fontWeight: 700,
-              lineHeight: 1.3,
-              overflowWrap: "anywhere",
-              wordBreak: "break-word",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 12,
+              maxWidth: "100%",
+              padding: "10px 22px",
+              borderRadius: "4px 12px 12px 4px",
+              backgroundColor: "rgba(7, 26, 82, 0.78)",
+              borderLeft: `4px solid ${YELLOW}`,
+              backdropFilter: "blur(6px)",
+              boxShadow: "0 8px 24px rgba(0, 0, 0, 0.28)",
             }}
           >
-            “{quoteText}”
-          </div>
-
-          {quoteAuthor ? (
-            <div
+            <span
               style={{
-                color: authorColor,
-                fontSize: 28,
-                fontWeight: 800,
-                textAlign: "right",
+                color: "#FFFFFF",
+                fontFamily: LOCAL_FONT_STACK,
+                fontSize: overlayTitle.length > 42 ? 23 : 27,
+                fontWeight: 700,
+                lineHeight: 1.2,
+                letterSpacing: -0.2,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
               }}
             >
-              — {quoteAuthor}
-            </div>
-          ) : null}
+              {overlayTitle}
+            </span>
+          </div>
         </div>
-      </SafeZone>
-    </AbsoluteFill>
-  );
-};
+      ) : null}
 
-const OutroScene: React.FC<{
-  brandProps: BrandProps;
-  poolBgSrc: string | null;
-  displayName: string;
-  tagline: string;
-  palette: ThemePalette;
-  overlayMode: OverlayMode;
-  logoTone: "light" | "dark";
-  baseFontFamily: string;
-}> = ({
-  brandProps,
-  poolBgSrc,
-  displayName,
-  tagline,
-  palette,
-  overlayMode,
-  logoTone,
-  baseFontFamily,
-}) => {
-  const frame = useCurrentFrame();
-  const opacity = interpolate(frame, [0, 18], [0, 1], {
-    extrapolateRight: "clamp",
-  });
-  const scale = interpolate(frame, [0, 24], [0.9, 1], {
-    extrapolateRight: "clamp",
-  });
-
-  const isNavy = palette.variant === "navy";
-  const isYellow = palette.variant === "yellow";
-  const cardBg = isNavy
-    ? "rgba(7, 26, 82, 0.84)"
-    : isYellow
-      ? "rgba(255, 212, 0, 0.90)"
-      : "rgba(255, 255, 255, 0.92)";
-  const ctaBg = isNavy ? YELLOW_ACCENT : RED_ACCENT;
-  const ctaColor = isNavy ? NAVY_BG : "#FFFFFF";
-  const phoneText = (brandProps.phone_primary || brandProps.phone || "").trim();
-
-  return (
-    <AbsoluteFill style={{ fontFamily: baseFontFamily, overflow: "hidden" }}>
-      <AnimatedBackdrop
-        imageSrc={poolBgSrc}
-        palette={palette}
-        overlayMode={overlayMode}
-        durationFrames={120}
-        direction="zoom_out"
-      />
-
-      <SafeZone
-        format="reels"
+      {/* Bottom Corporate Overlay (above bottom 420px, right of left 60px, left of right 140px) */}
+      <div
         style={{
-          ...REELS_SAFE_ZONE_STYLE,
-          justifyContent: "center",
-          alignItems: "center",
-          fontFamily: baseFontFamily,
+          position: "absolute",
+          bottom: SAFE_BOTTOM,
+          left: SAFE_LEFT,
+          right: SAFE_RIGHT,
+          zIndex: 10,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "flex-start",
+          gap: 14,
+          opacity: enterOpacity,
+          transform: `translateY(${enterY}px)`,
         }}
       >
         <div
           style={{
-            opacity,
-            transform: `scale(${scale})`,
-            width: "100%",
-            backgroundColor: cardBg,
-            borderRadius: 32,
-            padding: "46px 36px",
-            border: isNavy
-              ? "2px solid rgba(255, 255, 255, 0.22)"
-              : "2px solid rgba(7, 26, 82, 0.16)",
-            boxShadow: "0 26px 56px rgba(4, 12, 42, 0.36)",
             display: "flex",
             flexDirection: "column",
-            alignItems: "center",
-            gap: 28,
-            textAlign: "center",
+            alignItems: "flex-start",
+            gap: 12,
+            width: "100%",
+            padding: isFrameBand ? "18px 22px" : "4px 0",
+            borderRadius: isFrameBand ? 18 : 0,
+            backgroundColor: isFrameBand ? "rgba(7, 26, 82, 0.72)" : "transparent",
+            borderLeft: isFrameBand ? `4px solid ${YELLOW}` : "none",
+            boxSizing: "border-box",
           }}
         >
           <BranchLogoLockup
-            branch={brandProps}
-            tone={logoTone}
-            corporateTitle={tagline || undefined}
-            logoMaxHeight={130}
+            branch={{
+              ...brandProps,
+              name: brandProps.display_name,
+            }}
+            tone={logoTone === "dark" ? "light" : logoTone}
+            compact
+            logoMaxHeight={76}
+            style={{ alignItems: "flex-start", width: "auto" }}
           />
 
-          <div
-            style={{
-              padding: "14px 32px",
-              borderRadius: 999,
-              backgroundColor: ctaBg,
-              color: ctaColor,
-              fontFamily: OSWALD_FONT_STACK,
-              fontSize: 28,
-              fontWeight: 800,
-              letterSpacing: 1,
-              textTransform: "uppercase",
-              maxWidth: "100%",
-              overflowWrap: "anywhere",
-            }}
-          >
-            {phoneText ? `BİLGİ VE KAYIT: ${phoneText}` : `BİLGİ VE KAYIT • ${displayName}`}
-          </div>
+          {contactSegments.length > 0 ? (
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                flexWrap: "nowrap",
+                gap: 10,
+                maxWidth: "100%",
+                paddingTop: 10,
+                paddingRight: 8,
+                borderTop: "1px solid rgba(255, 255, 255, 0.28)",
+                overflow: "hidden",
+              }}
+            >
+              {contactSegments.map((seg, idx) => (
+                <React.Fragment key={`${seg}-${idx}`}>
+                  {idx > 0 ? (
+                    <span
+                      style={{
+                        color: YELLOW,
+                        fontSize: 20,
+                        fontWeight: 700,
+                        lineHeight: 1,
+                        flexShrink: 0,
+                      }}
+                    >
+                      ·
+                    </span>
+                  ) : null}
+                  <span
+                    style={{
+                      color: "rgba(255, 255, 255, 0.94)",
+                      fontFamily: LOCAL_FONT_STACK,
+                      fontSize: 21,
+                      fontWeight: 600,
+                      letterSpacing: 0.2,
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      textShadow: "0 2px 8px rgba(0, 0, 0, 0.45)",
+                    }}
+                  >
+                    {seg}
+                  </span>
+                </React.Fragment>
+              ))}
+            </div>
+          ) : null}
         </div>
-      </SafeZone>
+      </div>
+    </AbsoluteFill>
+  );
+};
+
+const OutroCardScene: React.FC<{
+  brandProps: BrandProps;
+  palette: ThemePalette;
+  logoTone: "light" | "dark";
+  baseFontFamily: string;
+}> = ({ brandProps, palette, logoTone, baseFontFamily }) => {
+  const frame = useCurrentFrame();
+  const opacity = interpolate(frame, [0, 12], [0, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const scale = interpolate(frame, [0, 16], [0.94, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+
+  const isNavy = palette.variant === "navy";
+  const isYellow = palette.variant === "yellow";
+  const phone = (brandProps.phone_primary || brandProps.phone || "").trim();
+  const webUrl = (brandProps.application_url || "").trim();
+  const district = [brandProps.district, brandProps.city]
+    .map((v) => (v || "").trim())
+    .filter(Boolean)
+    .join(" / ");
+
+  const accentColor = isNavy ? YELLOW : RED;
+  const mutedTextColor = isNavy
+    ? "rgba(255, 255, 255, 0.86)"
+    : "rgba(7, 26, 82, 0.84)";
+  const phonePillBg = isNavy ? YELLOW : NAVY;
+  const phonePillColor = isNavy ? NAVY : "#FFFFFF";
+
+  return (
+    <AbsoluteFill
+      style={{
+        background: getOutroBackdrop(palette),
+        fontFamily: baseFontFamily,
+        opacity,
+      }}
+    >
+      {/* Clean subtle geometric frame accent */}
+      <div
+        style={{
+          position: "absolute",
+          inset: 0,
+          paddingTop: 220,
+          paddingBottom: 420,
+          paddingLeft: 60,
+          paddingRight: 140,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: 32,
+          textAlign: "center",
+          transform: `scale(${scale})`,
+          boxSizing: "border-box",
+        }}
+      >
+        <div
+          style={{
+            width: 72,
+            height: 4,
+            borderRadius: 999,
+            backgroundColor: accentColor,
+          }}
+        />
+
+        <BranchLogoLockup
+          branch={{
+            ...brandProps,
+            name: brandProps.display_name,
+          }}
+          tone={isYellow ? "dark" : logoTone}
+          corporateTitle={brandProps.brand_tagline || undefined}
+          logoMaxHeight={148}
+          style={{ alignItems: "center" }}
+        />
+
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: 16,
+            marginTop: 8,
+            maxWidth: "100%",
+          }}
+        >
+          {phone ? (
+            <div
+              style={{
+                padding: "16px 38px",
+                borderRadius: 999,
+                backgroundColor: phonePillBg,
+                color: phonePillColor,
+                fontFamily: OSWALD_FONT_STACK,
+                fontSize: 34,
+                fontWeight: 700,
+                letterSpacing: 1.0,
+                boxShadow: "0 12px 30px rgba(4, 12, 42, 0.25)",
+              }}
+            >
+              {phone}
+            </div>
+          ) : null}
+
+          {webUrl ? (
+            <div
+              style={{
+                color: isNavy ? "#FFFFFF" : NAVY,
+                fontFamily: LOCAL_FONT_STACK,
+                fontSize: 26,
+                fontWeight: 600,
+                letterSpacing: 0.3,
+              }}
+            >
+              {webUrl}
+            </div>
+          ) : null}
+
+          {district ? (
+            <div
+              style={{
+                color: mutedTextColor,
+                fontFamily: LOCAL_FONT_STACK,
+                fontSize: 21,
+                fontWeight: 500,
+              }}
+            >
+              {district}
+            </div>
+          ) : null}
+        </div>
+      </div>
     </AbsoluteFill>
   );
 };
@@ -526,95 +471,121 @@ export const BrandedReelVideo: React.FC<ConceptRenderProps> = ({
   background_image,
   layout_overrides,
 }) => {
+  const { durationInFrames, fps } = useVideoConfig();
   const overrides = layout_overrides ?? null;
   const themeVariant = resolveThemeVariant(overrides);
   const palette = getThemePalette(themeVariant);
-  const fontPreset = resolveFontPreset(overrides);
   const baseFontFamily = resolveFontFamily(brand_props.font_family);
-  const headlineFontFamily =
-    fontPreset === "editorial"
-      ? CAVEAT_FONT_STACK
-      : fontPreset === "poster"
-        ? OSWALD_FONT_STACK
-        : baseFontFamily;
-
-  const rawPoolBg =
-    (typeof background_image === "string" && background_image.trim()
-      ? background_image.trim()
-      : "") ||
-    getStringParam(shared_params, "background_image") ||
-    getStringParam(shared_params, "background_asset_path");
-  const poolBgSrc = useResolvedAssetSrc(rawPoolBg || undefined);
-
-  const overlayMode: OverlayMode =
-    overrides?.overlayMode ?? (poolBgSrc ? "clean" : "themed");
   const resolvedLogoTone: "light" | "dark" =
     overrides?.logoTone === "light" || overrides?.logoTone === "dark"
       ? overrides.logoTone
       : palette.logoTone;
 
-  const mediaList = parseMediaList(shared_params.intro_media_paths);
-  const midImageSrc = useResolvedAssetSrc(
-    getStringParam(shared_params, "mid_image_path") || undefined
+  const overlayStyle = resolveOverlayStyle(
+    getStringParam(shared_params, "overlay_style", "minimal_bottom"),
   );
+  const includeOutro = getBoolParam(shared_params, "include_outro", true);
+  const keepOriginalAudio = getBoolParam(
+    shared_params,
+    "keep_original_audio",
+    true,
+  );
+  const autoHideTopTitle = getBoolParam(
+    shared_params,
+    "auto_hide_top_title",
+    true,
+  );
+
+  const rawSourceVideo = getStringParam(shared_params, "source_video_path");
+  const sourceVideoSrc = resolveMediaSrc(rawSourceVideo || undefined);
+
+  const rawFallbackBg =
+    (typeof background_image === "string" && background_image.trim()
+      ? background_image.trim()
+      : "") ||
+    getStringParam(shared_params, "background_image") ||
+    getStringParam(shared_params, "background_asset_path");
+  const fallbackBgSrc = useResolvedAssetSrc(rawFallbackBg || undefined);
+
   const audioSrc = resolveMediaSrc(getStringParam(shared_params, "audio_path"));
 
-  const introBannerText = (
-    text_fields.intro_banner_text || "Hayallerine giden yolda seninleyiz!"
-  ).trim();
-  const midQuoteText = (
-    text_fields.mid_quote_text ||
-    "Bugün attığın her adım yarının büyük başarısını kurar."
-  ).trim();
-  const midQuoteAuthor = (text_fields.mid_quote_author || "").trim();
+  const overlayTitle = (
+    (text_fields?.overlay_title || "").trim() ||
+    (text_fields?.intro_banner_text || "").trim()
+  ).slice(0, 60);
 
-  const displayName = (brand_props.display_name || "Eğitim Kurumları").trim();
-  const tagline = (brand_props.brand_tagline || "").trim();
+  const outroFrames = includeOutro
+    ? Math.min(
+        Math.round(getNumericParam(shared_params, "outro_duration_frames", fps * 2)),
+        Math.max(0, durationInFrames - fps),
+      )
+    : 0;
+  const mainDurationFrames = Math.max(1, durationInFrames - outroFrames);
 
   return (
-    <AbsoluteFill style={{ backgroundColor: palette.background }}>
-      {audioSrc ? <Audio src={audioSrc} /> : null}
-
-      <Sequence from={0} durationInFrames={210}>
-        <IntroScene
-          mediaList={mediaList}
-          poolBgSrc={poolBgSrc}
-          bannerText={introBannerText}
-          displayName={displayName}
-          palette={palette}
-          overlayMode={overlayMode}
-          baseFontFamily={baseFontFamily}
-          headlineFontFamily={headlineFontFamily}
-          fontPreset={fontPreset}
+    <AbsoluteFill style={{ backgroundColor: NAVY, overflow: "hidden" }}>
+      {audioSrc ? (
+        <Audio
+          src={audioSrc}
+          volume={keepOriginalAudio && sourceVideoSrc ? 0.18 : 0.9}
         />
+      ) : null}
+
+      {/* Main video layer */}
+      <Sequence from={0} durationInFrames={mainDurationFrames}>
+        <AbsoluteFill style={{ backgroundColor: NAVY, overflow: "hidden" }}>
+          {sourceVideoSrc ? (
+            <OffthreadVideo
+              src={sourceVideoSrc}
+              muted={!keepOriginalAudio}
+              style={{
+                width: 1080,
+                height: 1920,
+                objectFit: "cover",
+                objectPosition: "center center",
+              }}
+            />
+          ) : fallbackBgSrc ? (
+            <Img
+              src={fallbackBgSrc}
+              style={{
+                width: 1080,
+                height: 1920,
+                objectFit: "cover",
+                objectPosition: "center center",
+              }}
+            />
+          ) : (
+            <AbsoluteFill
+              style={{
+                background: getOutroBackdrop(palette),
+              }}
+            />
+          )}
+
+          <OverlayLayer
+            brandProps={brand_props}
+            overlayStyle={overlayStyle}
+            overlayTitle={overlayTitle}
+            autoHideTopTitle={autoHideTopTitle}
+            mainDurationFrames={mainDurationFrames}
+            baseFontFamily={baseFontFamily}
+            logoTone="light"
+          />
+        </AbsoluteFill>
       </Sequence>
 
-      <Sequence from={210} durationInFrames={210}>
-        <MidQuoteScene
-          midImageSrc={midImageSrc}
-          poolBgSrc={poolBgSrc}
-          quoteText={midQuoteText}
-          quoteAuthor={midQuoteAuthor}
-          palette={palette}
-          overlayMode={overlayMode}
-          baseFontFamily={baseFontFamily}
-          headlineFontFamily={headlineFontFamily}
-          fontPreset={fontPreset}
-        />
-      </Sequence>
-
-      <Sequence from={420} durationInFrames={120}>
-        <OutroScene
-          brandProps={brand_props}
-          poolBgSrc={poolBgSrc}
-          displayName={displayName}
-          tagline={tagline}
-          palette={palette}
-          overlayMode={overlayMode}
-          logoTone={resolvedLogoTone}
-          baseFontFamily={baseFontFamily}
-        />
-      </Sequence>
+      {/* Optional 2-second corporate Outro card */}
+      {includeOutro && outroFrames > 0 ? (
+        <Sequence from={mainDurationFrames} durationInFrames={outroFrames}>
+          <OutroCardScene
+            brandProps={brand_props}
+            palette={palette}
+            logoTone={resolvedLogoTone}
+            baseFontFamily={baseFontFamily}
+          />
+        </Sequence>
+      ) : null}
     </AbsoluteFill>
   );
 };

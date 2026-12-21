@@ -1,0 +1,59 @@
+{
+  "version": "1.0.0",
+  "brand_name": "Final Eğitim Kurumları / Final VIP Kurs",
+  "source_archive": "data/assets/agency_archive/",
+  "palette": {
+    "royal_blue": "#001CA8",
+    "royal_blue_mid": "#0022B8",
+    "royal_blue_bright": "#0024C4",
+    "royal_blue_deep": "#000B4F",
+    "anchor_navy": "#071A52",
+    "flag_red": "#E30613",
+    "flag_red_deep": "#D91E2A",
+    "vivid_yellow": "#FFDE00",
+    "vivid_yellow_alt": "#FFD400",
+    "clean_white": "#FFFFFF",
+    "notebook_white": "#F7F8FA"
+  },
+  "forbidden_palettes_en": [
+    "terracotta",
+    "brick orange",
+    "burnt orange",
+    "champagne gold",
+    "brushed brass gold",
+    "bronze",
+    "muted peach",
+    "warm ochre",
+    "muddy brown",
+    "warm coffee brown",
+    "sepia",
+    "pastel beige",
+    "cream-beige",
+    "cool grey-slate dominance",
+    "muted sage/grey-green"
+  ],
+  "typography_and_graphic_language": {
+    "highlight_strips": "Sharp rectangular flag-red (#E30613) or vivid-yellow (#FFDE00) solid highlight strips positioned tightly behind key words or headline lines.",
+    "weight_contrast": "Strong contrast between clean light/medium lead-in lines and ultra-bold uppercase/display focal words.",
+    "doodles": "Hand-drawn white, yellow, or red arrows, dashed route curves, stars, underlines, striped directional arrows, and small paperclip/scissor graphics.",
+    "collage_energy": "Torn paper edges, lined or graph notebook paper sheets, crisp cutout student/object photography, and energetic geometric accent blocks.",
+    "turkish_diacritics_required": true
+  },
+  "signature": {
+    "default_footer_style": "centered_emblem",
+    "reserved_bottom_pct": 14,
+    "position": "bottom-center",
+    "lockup_pattern": "final eğitim kurumları / {şube} VIP kurs",
+    "avoid_wide_web_footer": true
+  },
+  "reference_categories": [
+    "royal_blue_doodle",
+    "white_notebook_collage",
+    "red_yellow_announcement",
+    "special_day"
+  ],
+  "prompt_blocks": {
+    "brand_palette_lock_en": "MANDATORY CORPORATE BRAND PALETTE LOCK (NON-NEGOTIABLE): Dominant background/atmosphere/main graphic blocks MUST be vibrant electric royal blue (#001CA8 / #0022B8 gradient to deep #000B4F — never dull dark navy or charcoal slate) OR crisp clean white / notebook paper (#FFFFFF / #F7F8FA). Accent strips, focal badges, hand-drawn arrows, and headline highlights MUST strictly use flag red (#E30613) and vivid electric yellow (#FFDE00) paired with clean white (#FFFFFF).",
+    "style_reference_directive_en": "Inherit faithfully the electric royal blue or clean notebook-white background energy, sharp red/yellow highlight strips, hand-drawn doodle/arrow/collage spirit, and crisp agency graphic polish from the attached real agency reference images. NEVER copy any old text, headlines, phone numbers, URLs, faces, poses, or logos from the references. Leave the bottom 14% center zone completely clean, calm, and uncluttered for the original branch logo lockup overlay."
+  }
+}

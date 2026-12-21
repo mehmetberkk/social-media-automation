@@ -16,6 +16,7 @@ export interface BranchLogoLockupProps {
   corporateTitle?: string;
   logoMaxHeight?: number;
   compact?: boolean;
+  direction?: "column" | "row";
   textCase?: "lower" | "preserve";
   style?: React.CSSProperties;
 }
@@ -112,6 +113,7 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
   corporateTitle,
   logoMaxHeight = 100,
   compact = false,
+  direction = "column",
   textCase = "lower",
   style,
 }) => {
@@ -156,15 +158,20 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
       : 16.5;
 
   const tokens = tokenizeBranchName(effectiveBranchName);
+  const isRow = direction === "row";
+  const isLeftAligned = isRow || style?.alignItems === "flex-start";
+  const resolvedTextAlign: React.CSSProperties["textAlign"] = isLeftAligned
+    ? "left"
+    : "center";
 
   return (
     <div
       style={{
         display: "flex",
-        flexDirection: "column",
+        flexDirection: isRow ? "row" : "column",
         alignItems: "center",
-        justifyContent: "center",
-        gap: compact ? 5 : 7,
+        justifyContent: isRow ? "flex-start" : "center",
+        gap: isRow ? 14 : compact ? 5 : 7,
         width: "100%",
         fontFamily: resolveFontFamily(branch.font_family),
         ...style,
@@ -177,7 +184,8 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
             alignItems: "center",
             justifyContent: "center",
             overflow: "visible",
-            padding: 4,
+            padding: isRow ? 2 : 4,
+            flexShrink: 0,
           }}
         >
           <Img
@@ -186,7 +194,7 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
               height: resolvedLogoHeight,
               maxHeight: resolvedLogoHeight,
               width: "auto",
-              maxWidth: compact ? 240 : 320,
+              maxWidth: isRow ? 140 : compact ? 240 : 320,
               objectFit: "contain",
               display: "block",
               opacity: 1,
@@ -200,9 +208,10 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
         style={{
           display: "flex",
           flexDirection: "column",
-          alignItems: "center",
-          gap: compact ? 2 : 3,
-          width: "100%",
+          alignItems: isLeftAligned ? "flex-start" : "center",
+          gap: compact ? 1.5 : 3,
+          width: isRow ? "auto" : "100%",
+          minWidth: 0,
         }}
       >
         {corporateLine ? (
@@ -214,10 +223,10 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
               fontStyle: "italic",
               lineHeight: 1.15,
               letterSpacing: -0.2,
-              textAlign: "center",
+              textAlign: resolvedTextAlign,
               textShadow,
               maxWidth: 680,
-              paddingInline: 8,
+              paddingInline: isLeftAligned ? 0 : 8,
               overflowWrap: "anywhere",
               wordBreak: "break-word",
               display: "-webkit-box",
@@ -239,7 +248,7 @@ export const BranchLogoLockup: React.FC<BranchLogoLockupProps> = ({
               fontStyle: "italic",
               lineHeight: 1.2,
               letterSpacing: -0.45,
-              textAlign: "center",
+              textAlign: resolvedTextAlign,
               textShadow,
               maxWidth: 780,
               overflowWrap: "anywhere",

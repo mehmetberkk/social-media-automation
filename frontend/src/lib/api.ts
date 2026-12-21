@@ -204,6 +204,43 @@ export interface AIBackgroundEditResponse {
   candidate: AIBackgroundCandidate
 }
 
+export type FooterStyle =
+  | 'centered_emblem'
+  | 'solid_bar'
+  | 'floating_pill'
+  | 'minimal_transparent'
+
+export interface ArtDirectionPreset {
+  id: string
+  label_tr: string
+  description_tr: string
+  prompt_directive_en: string
+  default_footer_style: FooterStyle
+  recommended_footer_style?: FooterStyle
+  recommended_modes: Array<'vision_layout' | 'ai_full_art'>
+  reference_categories?: string[]
+  is_primary?: boolean
+  alias_of?: string | null
+}
+
+export interface StyleReferenceItem {
+  id: string
+  filename: string
+  url: string
+  label: string
+  category?: string
+  size_bytes?: number
+  mime_type?: string
+  width?: number | null
+  height?: number | null
+  aspect_ratio?: number | null
+  is_sliced_single?: boolean
+  is_hero?: boolean
+  source_file?: string | null
+  dominant_hexes?: string[]
+  recommended_presets?: string[]
+}
+
 export interface AISaveDraftToPoolResponse {
   ok: boolean
   draft_id: string
@@ -317,6 +354,15 @@ export interface BatchJob {
   background_image_path: string | null
   background_filename?: string | null
   layout_overrides?: Record<string, unknown>
+  reel_overlay_settings?: {
+    overlay_style: 'minimal_bottom' | 'top_title_and_bottom' | 'frame_band'
+    include_outro: boolean
+    keep_original_audio: boolean
+    auto_hide_top_title: boolean
+    source_video_path: string
+    source_video_duration_seconds?: number | null
+    duration_frames?: number | null
+  } | null
   is_video: boolean
   warnings: string[]
   error_message: string | null
@@ -737,6 +783,10 @@ export const api = {
       logo_tone?: 'auto' | 'light' | 'dark'
       font_preset?: 'modern' | 'poster' | 'editorial'
       selected_local_filename?: string
+      overlay_style?: 'minimal_bottom' | 'top_title_and_bottom' | 'frame_band'
+      include_outro?: boolean
+      keep_original_audio?: boolean
+      auto_hide_top_title?: boolean
       enqueue?: boolean
     },
   ): Promise<{ ok: boolean; job: BatchJob; queue_summary: BatchQueueSummary }> {
@@ -751,6 +801,80 @@ export const api = {
     return requestJson('/api/v1/ai/status')
   },
 
+  listAgencyPresets(): Promise<{ presets: ArtDirectionPreset[] }> {
+    return requestJson('/api/v1/agency/presets')
+  },
+
+  listStyleReferences(category?: string): Promise<{
+    references: StyleReferenceItem[]
+    count: number
+    categories?: Record<string, number>
+  }> {
+    const query = category && category.trim() ? `?category=${encodeURIComponent(category.trim())}` : ''
+    return requestJson(`/api/v1/agency/style-references${query}`)
+  },
+
+  syncStyleReferencesArchive(): Promise<{
+    ok: boolean
+    total_references: number
+    category_counts: Record<string, number>
+    skipped_duplicates: number
+    skipped_low_quality: number
+    references: StyleReferenceItem[]
+    count: number
+  }> {
+    return requestJson('/api/v1/agency/style-references/sync-archive', {
+      method: 'POST',
+    })
+  },
+
+  uploadStyleReference(
+    file: File,
+    label?: string,
+    category?: string,
+  ): Promise<{
+    ok: boolean
+    reference: StyleReferenceItem
+    references: StyleReferenceItem[]
+    count: number
+  }> {
+    const formData = new FormData()
+    formData.append('file', file)
+    const params = new URLSearchParams()
+    if (label && label.trim()) params.set('label', label.trim())
+    if (category && category.trim()) params.set('category', category.trim())
+    const query = params.toString() ? `?${params.toString()}` : ''
+    return requestJson(`/api/v1/agency/style-references${query}`, {
+      method: 'POST',
+      body: formData,
+    })
+  },
+
+  deleteStyleReference(
+    refId: string,
+  ): Promise<{
+    ok: boolean
+    deleted: StyleReferenceItem
+    references: StyleReferenceItem[]
+    count: number
+  }> {
+    return requestJson(`/api/v1/agency/style-references/${encodeURIComponent(refId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  analyzeJobLayout(jobId: number): Promise<{
+    ok: boolean
+    job_id: number
+    free_layout: Record<string, unknown>
+    layout_overrides: Record<string, unknown>
+    job: BatchJob
+  }> {
+    return requestJson(`/api/v1/jobs/${jobId}/analyze-layout`, {
+      method: 'POST',
+    })
+  },
+
   generateAIBackgrounds(payload: {
     concept_code: string
     layout: AIBackgroundLayout
@@ -758,6 +882,13 @@ export const api = {
     user_idea_tr: string
     count?: number
     custom_prompt?: string | null
+    agency_mode?: 'vision_layout' | 'ai_full_art'
+    art_preset?: string
+    headline_tr?: string
+    subtext_tr?: string
+    lock_brand_palette?: boolean
+    style_reference_ids?: string[]
+    use_style_references?: boolean
   }): Promise<AIBackgroundGenerateResponse> {
     return requestJson('/api/v1/ai/backgrounds/generate', {
       method: 'POST',
@@ -772,6 +903,9 @@ export const api = {
     concept_code: string
     layout: string
     theme: string
+    agency_mode?: 'vision_layout' | 'ai_full_art'
+    art_preset?: string
+    lock_brand_palette?: boolean
   }): Promise<AIBackgroundEditResponse> {
     return requestJson('/api/v1/ai/backgrounds/edit', {
       method: 'POST',

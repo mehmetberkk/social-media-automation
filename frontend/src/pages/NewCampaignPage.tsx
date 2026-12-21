@@ -11,9 +11,11 @@ import {
 import {
   api,
   ApiError,
+  type ArtDirectionPreset,
   type BranchItem,
   type SharedFieldSpec,
   type StudioTemplate,
+  type StyleReferenceItem,
 } from '@/lib/api'
 import {
   cn,
@@ -66,6 +68,12 @@ export function NewCampaignPage() {
 
   const [templates, setTemplates] = useState<StudioTemplate[]>([])
   const [branches, setBranches] = useState<BranchItem[]>([])
+  const [agencyPresets, setAgencyPresets] = useState<ArtDirectionPreset[]>([])
+  const [styleRefs, setStyleRefs] = useState<StyleReferenceItem[]>([])
+  const [selectedStyleRefIds, setSelectedStyleRefIds] = useState<string[]>([])
+  const [styleRefCategory, setStyleRefCategory] = useState<string>('all')
+  const [styleRefBusy, setStyleRefBusy] = useState(false)
+  const [styleRefError, setStyleRefError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
 
@@ -86,9 +94,11 @@ export function NewCampaignPage() {
       setLoading(true)
       setLoadError(null)
       try {
-        const [tplRes, brRes] = await Promise.all([
+        const [tplRes, brRes, presetRes, refRes] = await Promise.all([
           api.listTemplates(),
           api.listBranches(),
+          api.listAgencyPresets().catch(() => ({ presets: [] as ArtDirectionPreset[] })),
+          api.listStyleReferences().catch(() => ({ references: [] as StyleReferenceItem[], count: 0 })),
         ])
         if (!active) return
 
@@ -100,6 +110,8 @@ export function NewCampaignPage() {
 
         setTemplates(activeTemplates)
         setBranches(activeBranches)
+        setAgencyPresets(presetRes.presets ?? [])
+        setStyleRefs(refRes.references ?? [])
 
         if (activeTemplates.length > 0) {
           const first = activeTemplates[0]
@@ -148,6 +160,68 @@ export function NewCampaignPage() {
     )
   }
 
+  const toggleStyleRef = (refId: string) => {
+    setStyleRefError(null)
+    setSelectedStyleRefIds((prev) => {
+      if (prev.includes(refId)) {
+        return prev.filter((id) => id !== refId)
+      }
+      if (prev.length >= 3) {
+        setStyleRefError('En fazla 3 stil referansı seçebilirsiniz.')
+        return prev
+      }
+      return [...prev, refId]
+    })
+  }
+
+  const handleUploadStyleRef = async (file: File | null) => {
+    if (!file) return
+    setStyleRefBusy(true)
+    setStyleRefError(null)
+    try {
+      const res = await api.uploadStyleReference(file)
+      setStyleRefs(res.references)
+      setSelectedStyleRefIds((prev) => {
+        if (prev.includes(res.reference.id) || prev.length >= 3) return prev
+        return [...prev, res.reference.id]
+      })
+    } catch (err) {
+      setStyleRefError(err instanceof ApiError ? err.message : 'Referans görseli yüklenemedi.')
+    } finally {
+      setStyleRefBusy(false)
+    }
+  }
+
+  const handleSyncArchive = async () => {
+    setStyleRefBusy(true)
+    setStyleRefError(null)
+    try {
+      const res = await api.syncStyleReferencesArchive()
+      setStyleRefs(res.references)
+      setSelectedStyleRefIds((prev) =>
+        prev.filter((id) => res.references.some((r) => r.id === id)),
+      )
+    } catch (err) {
+      setStyleRefError(err instanceof ApiError ? err.message : 'Ajans arşivi senkronlanamadı.')
+    } finally {
+      setStyleRefBusy(false)
+    }
+  }
+
+  const handleDeleteStyleRef = async (refId: string) => {
+    setStyleRefBusy(true)
+    setStyleRefError(null)
+    try {
+      const res = await api.deleteStyleReference(refId)
+      setStyleRefs(res.references)
+      setSelectedStyleRefIds((prev) => prev.filter((id) => id !== refId))
+    } catch (err) {
+      setStyleRefError(err instanceof ApiError ? err.message : 'Referans görseli silinemedi.')
+    } finally {
+      setStyleRefBusy(false)
+    }
+  }
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
     if (!selectedTemplate) return
@@ -186,6 +260,8 @@ export function NewCampaignPage() {
         }
         const rawText = String(sharedValues[field.name] ?? '').trim()
         if (rawText) formData.append(textKey, rawText)
+      } else if (field.name === 'style_reference_ids') {
+        formData.append(textKey, selectedStyleRefIds.join(','))
       } else {
         formData.append(textKey, String(sharedValues[field.name] ?? ''))
       }
@@ -253,11 +329,28 @@ export function NewCampaignPage() {
             }
           >
             {!field.required && <option value="">Seçiniz</option>}
-            {field.options.map((opt) => (
-              <option key={opt} value={opt}>
-                {opt}
-              </option>
-            ))}
+            {field.options.map((opt) => {
+              const labelMap: Record<string, string> = {
+                minimal_bottom: 'Sade Alt Giydirme (minimal_bottom)',
+                top_title_and_bottom: 'Üst Başlık + Alt Giydirme (top_title_and_bottom)',
+                frame_band: 'İnce Çerçeve Bandı (frame_band)',
+                vision_layout: 'Akıllı Serbest Tuval (Mod A)',
+                ai_full_art: 'Komple AI Ajans Afişi (Mod B)',
+                centered_emblem: 'Ortalı Amblem (Önerilen)',
+                minimal_transparent: 'Şeffaf Alt Perde',
+                floating_pill: 'Yarı Saydam Cam Şerit',
+                solid_bar: 'Düz Kurumsal Bant',
+              }
+              const presetLabel =
+                field.name === 'art_preset'
+                  ? agencyPresets.find((p) => p.id === opt)?.label_tr
+                  : undefined
+              return (
+                <option key={opt} value={opt}>
+                  {presetLabel ?? labelMap[opt] ?? opt}
+                </option>
+              )
+            })}
           </Select>
         ) : field.type === 'textarea' || field.type === 'json' ? (
           <Textarea
@@ -280,7 +373,9 @@ export function NewCampaignPage() {
                 <Upload className="h-3.5 w-3.5 shrink-0" />
                 {singleFiles[field.name]
                   ? singleFiles[field.name]?.name
-                  : 'Görsel dosyası yükle (opsiyonel)'}
+                  : field.name === 'source_video_path'
+                    ? 'Ham video yükle (.mp4, .mov, .webm)'
+                    : 'Dosya yükle (opsiyonel)'}
               </span>
               {singleFiles[field.name] && (
                 <button
@@ -297,7 +392,13 @@ export function NewCampaignPage() {
               <input
                 id={`file-${field.name}`}
                 type="file"
-                accept="image/*,video/*"
+                accept={
+                  field.name === 'source_video_path'
+                    ? '.mp4,.mov,.webm,video/mp4,video/quicktime,video/webm'
+                    : field.name === 'audio_path'
+                      ? '.mp3,.wav,.aac,audio/*'
+                      : 'image/*,video/*'
+                }
                 className="sr-only"
                 onChange={(e) =>
                   setSingleFiles((prev) => ({
@@ -307,6 +408,11 @@ export function NewCampaignPage() {
                 }
               />
             </label>
+            {field.name === 'source_video_path' && (
+              <p className="text-[11px] text-muted-foreground">
+                Yüklenen video tüm seçili şubelere kendi logoları, telefon ve ilçeleriyle otomatik giydirilir (gerçek süre 3–90 sn arası algılanır).
+              </p>
+            )}
           </div>
         ) : field.type === 'asset_list' ? (
           <label
@@ -523,11 +629,315 @@ export function NewCampaignPage() {
               </div>
             </div>
 
+            {selectedTemplate?.code === 'agency_poster_post' && (
+              <div className="space-y-4 rounded-lg border border-border bg-elevated/40 p-4">
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-foreground">Üretim Modu</p>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {(
+                      [
+                        {
+                          value: 'vision_layout',
+                          title: 'Akıllı Serbest Tuval',
+                          desc: 'Çok şubeli & düzenlenebilir: sıfır yazılı görsel + Vision boş alan yerleşimi + Remotion tipografi.',
+                        },
+                        {
+                          value: 'ai_full_art',
+                          title: 'Komple AI Ajans Afişi',
+                          desc: 'Tam sanat & alt logo: tipografi görsele gömülü, alt %16 kurumsal şube bandı temiz.',
+                        },
+                      ] as const
+                    ).map((mode) => {
+                      const active = String(sharedValues.agency_mode ?? 'vision_layout') === mode.value
+                      return (
+                        <button
+                          key={mode.value}
+                          type="button"
+                          onClick={() =>
+                            setSharedValues((prev) => ({
+                              ...prev,
+                              agency_mode: mode.value,
+                            }))
+                          }
+                          className={cn(
+                            'cursor-pointer rounded-md border p-3 text-left transition-colors',
+                            active
+                              ? 'border-foreground bg-surface'
+                              : 'border-border bg-surface/50 hover:border-border-strong',
+                          )}
+                        >
+                          <p className="text-xs font-semibold text-foreground">{mode.title}</p>
+                          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                            {mode.desc}
+                          </p>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {agencyPresets.length > 0 && (
+                  <div className="space-y-2">
+                    <p className="text-xs font-medium text-foreground">Sanat Stili</p>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {agencyPresets
+                        .filter((preset) => preset.is_primary !== false)
+                        .map((preset) => {
+                          const active =
+                            String(sharedValues.art_preset ?? 'royal_blue_doodle') === preset.id
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() =>
+                                setSharedValues((prev) => ({
+                                  ...prev,
+                                  art_preset: preset.id,
+                                  footer_style:
+                                    preset.recommended_footer_style ?? 'centered_emblem',
+                                }))
+                              }
+                              className={cn(
+                                'cursor-pointer rounded-md border px-3 py-2 text-left transition-colors',
+                                active
+                                  ? 'border-foreground bg-surface'
+                                  : 'border-border bg-surface/40 hover:border-border-strong',
+                              )}
+                            >
+                              <p className="text-xs font-medium text-foreground">{preset.label_tr}</p>
+                              <p className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">
+                                {preset.description_tr}
+                              </p>
+                            </button>
+                          )
+                        })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-3 border-t border-border pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-medium text-foreground">Marka Renk Kilidi</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Elektrik kraliyet mavisi, bayrak kırmızısı, canlı sarı ve beyaz paletini zorunlu kilitler.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-1" aria-label="Kurumsal renk paleti">
+                        {['#001CA8', '#E30613', '#FFDE00', '#FFFFFF'].map((hex) => (
+                          <span
+                            key={hex}
+                            title={hex}
+                            className="h-4 w-4 rounded-sm border border-border-strong"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                      <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-foreground">
+                        <input
+                          type="checkbox"
+                          checked={sharedValues.lock_brand_palette !== false}
+                          onChange={(e) =>
+                            setSharedValues((prev) => ({
+                              ...prev,
+                              lock_brand_palette: e.target.checked,
+                            }))
+                          }
+                          className="h-3.5 w-3.5 accent-foreground"
+                        />
+                        <span>{sharedValues.lock_brand_palette !== false ? 'Açık' : 'Kapalı'}</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 border-t border-border pt-3">
+                    <p className="text-xs font-medium text-foreground">Alt İmza Stili</p>
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                      {(
+                        [
+                          { value: 'centered_emblem', label: 'Ortalı Amblem (Önerilen)' },
+                          { value: 'minimal_transparent', label: 'Şeffaf Perde' },
+                          { value: 'floating_pill', label: 'Cam Şerit' },
+                          { value: 'solid_bar', label: 'Düz Bant' },
+                        ] as const
+                      ).map((opt) => {
+                        const active =
+                          String(sharedValues.footer_style ?? 'centered_emblem') === opt.value
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() =>
+                              setSharedValues((prev) => ({
+                                ...prev,
+                                footer_style: opt.value,
+                              }))
+                            }
+                            className={cn(
+                              'cursor-pointer rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors',
+                              active
+                                ? 'border-foreground bg-surface text-foreground'
+                                : 'border-border bg-surface/40 text-muted-foreground hover:border-border-strong hover:text-foreground',
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 border-t border-border pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-medium text-foreground">
+                          Stil Referansları{' '}
+                          <span className="font-mono text-[11px] text-muted-foreground">
+                            (
+                            {selectedStyleRefIds.length > 0
+                              ? `${selectedStyleRefIds.length}/3 seçili`
+                              : 'Seçili preset için oto 2'}
+                            )
+                          </span>
+                        </p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Gerçek ajans arşivinden dilimlenmiş tekil referanslar. Eski yazı/telefon/yüz/logo kopyalanmaz.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={styleRefBusy}
+                          onClick={() => void handleSyncArchive()}
+                          className="inline-flex cursor-pointer items-center rounded-md border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-foreground hover:border-border-strong disabled:opacity-50"
+                        >
+                          {styleRefBusy ? 'Senkronlanıyor…' : 'Arşivi Senkronla'}
+                        </button>
+                        <label className="inline-flex cursor-pointer items-center rounded-md border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-foreground hover:border-border-strong">
+                          <input
+                            type="file"
+                            accept=".png,.jpg,.jpeg,.webp"
+                            className="hidden"
+                            disabled={styleRefBusy}
+                            onChange={(e) => {
+                              const f = e.target.files?.[0] ?? null
+                              e.target.value = ''
+                              void handleUploadStyleRef(f)
+                            }}
+                          />
+                          + Referans Yükle
+                        </label>
+                      </div>
+                    </div>
+
+                    {styleRefs.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            { id: 'all', label: 'Tümü' },
+                            { id: 'royal_blue_doodle', label: 'Elektrik Mavi' },
+                            { id: 'white_notebook_collage', label: 'Beyaz Defter' },
+                            { id: 'red_yellow_announcement', label: 'Kırmızı–Sarı' },
+                            { id: 'special_day', label: 'Özel Gün' },
+                          ] as const
+                        ).map((cat) => (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => setStyleRefCategory(cat.id)}
+                            className={cn(
+                              'cursor-pointer rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors',
+                              styleRefCategory === cat.id
+                                ? 'border-foreground bg-surface text-foreground'
+                                : 'border-border bg-transparent text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            {cat.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {styleRefError && (
+                      <p className="text-[11px] text-status-rose">{styleRefError}</p>
+                    )}
+
+                    {styleRefs.length === 0 ? (
+                      <p className="rounded-md border border-dashed border-border bg-surface/40 px-3 py-2 text-[11px] text-muted-foreground">
+                        Henüz stil referansı yok.{' '}
+                        <code className="font-mono">data/assets/agency_archive/</code> içindeki afişler için{' '}
+                        <strong>Arşivi Senkronla</strong> düğmesini kullanın veya tekil görsel yükleyin.
+                      </p>
+                    ) : (
+                      <div className="flex max-h-56 flex-wrap gap-2 overflow-y-auto pr-1">
+                        {styleRefs
+                          .filter(
+                            (ref) =>
+                              styleRefCategory === 'all' || ref.category === styleRefCategory,
+                          )
+                          .slice(0, 24)
+                          .map((ref) => {
+                            const selected = selectedStyleRefIds.includes(ref.id)
+                            return (
+                              <div
+                                key={ref.id}
+                                className={cn(
+                                  'group relative w-20 overflow-hidden rounded-md border bg-surface transition-colors',
+                                  selected
+                                    ? 'border-foreground ring-1 ring-foreground'
+                                    : 'border-border hover:border-border-strong',
+                                )}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => toggleStyleRef(ref.id)}
+                                  title={ref.label}
+                                  className="block w-full cursor-pointer text-left"
+                                >
+                                  <img
+                                    src={ref.url}
+                                    alt={ref.label}
+                                    className="h-24 w-full object-cover"
+                                  />
+                                  <span className="block truncate px-1.5 py-1 text-[10px] text-foreground">
+                                    {ref.label}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`${ref.label} sil`}
+                                  onClick={() => void handleDeleteStyleRef(ref.id)}
+                                  disabled={styleRefBusy}
+                                  className="absolute top-1 right-1 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full bg-background/85 text-[10px] text-foreground opacity-80 hover:opacity-100"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            )
+                          })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {selectedTemplate && selectedTemplate.shared_field_specs.length > 0 && (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                {selectedTemplate.shared_field_specs.map((field) =>
-                  renderSharedField(field),
-                )}
+                {selectedTemplate.shared_field_specs
+                  .filter(
+                    (field) =>
+                      !(
+                        selectedTemplate.code === 'agency_poster_post' &&
+                        (field.name === 'agency_mode' ||
+                          field.name === 'art_preset' ||
+                          field.name === 'footer_style' ||
+                          field.name === 'lock_brand_palette' ||
+                          field.name === 'style_reference_ids')
+                      ),
+                  )
+                  .map((field) => renderSharedField(field))}
               </div>
             )}
           </section>
@@ -642,7 +1052,12 @@ export function NewCampaignPage() {
         {/* Right Column: Sticky Preview Panel */}
         <aside className="space-y-4 rounded-lg border border-border bg-surface p-4 lg:sticky lg:top-7">
           <div className="overflow-hidden rounded-md border border-border bg-elevated">
-            <div className="aspect-[4/5] w-full">
+            <div
+              className={cn(
+                'w-full',
+                selectedTemplate?.media_type === 'REELS' ? 'aspect-[9/16] max-h-[500px]' : 'aspect-[4/5]',
+              )}
+            >
               {selectedTemplate?.preview_url ? (
                 <img
                   src={selectedTemplate.preview_url}

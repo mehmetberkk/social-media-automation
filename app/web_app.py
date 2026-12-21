@@ -25,6 +25,7 @@ from app.config import (
     EXPORTS_DIR,
     LOGOS_DIR,
     PREVIEWS_DIR,
+    STYLE_REFERENCES_DIR,
     TEMPLATES_DIR,
     Settings,
     ensure_directories,
@@ -110,6 +111,7 @@ class AppContext:
     jinja: Jinja2Templates
     settings: Settings
     start_worker: bool = True
+    style_references_dir: Path = STYLE_REFERENCES_DIR
 
 
 def get_ctx(request: Request) -> AppContext:
@@ -221,6 +223,7 @@ def create_app(
     campaign_assets_dir: Path | None = None,
     backgrounds_dir: Path | None = None,
     previews_dir: Path | None = None,
+    style_references_dir: Path | None = None,
     base_dir: Path | None = None,
     variation_service: VariationService | None = None,
     render_worker: RenderWorker | None = None,
@@ -260,6 +263,15 @@ def create_app(
             else PREVIEWS_DIR
         )
     )
+    resolved_style_refs_dir = (
+        Path(style_references_dir)
+        if style_references_dir is not None
+        else (
+            resolved_base_dir / "data" / "assets" / "style_references"
+            if base_dir is not None
+            else STYLE_REFERENCES_DIR
+        )
+    )
 
     active_publisher = publisher or LocalPanelPublisher(exports_dir=resolved_exports_dir)
     active_variation = variation_service or VariationService(
@@ -296,6 +308,7 @@ def create_app(
         jinja=_create_jinja_templates(),
         settings=active_settings,
         start_worker=start_worker,
+        style_references_dir=resolved_style_refs_dir,
     )
 
     @asynccontextmanager
@@ -308,6 +321,7 @@ def create_app(
             ctx.campaign_assets_dir,
             ctx.backgrounds_dir,
             ctx.previews_dir,
+            ctx.style_references_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 

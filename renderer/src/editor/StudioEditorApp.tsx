@@ -7,6 +7,7 @@ import React, {
 } from "react";
 import { Player } from "@remotion/player";
 import {
+  AgencyMode,
   BLOCK_DX_MAX,
   BLOCK_DX_MIN,
   BLOCK_DY_MAX,
@@ -17,10 +18,13 @@ import {
   FOCAL_DEFAULT,
   FOCAL_MAX,
   FOCAL_MIN,
+  FooterStyle,
+  FreeLayoutSpec,
   LayoutOverrides,
   PhotoCropOverride,
   SCALE_MAX,
   SCALE_MIN,
+  ScrimDirection,
   ThemeVariant,
   ZOOM_MAX,
   ZOOM_MIN,
@@ -153,6 +157,18 @@ interface EditorAICandidate {
   theme: ThemeVariant;
   concept_code: string;
   model: string;
+  lock_brand_palette?: boolean;
+  style_reference_ids?: string[];
+  style_references_count?: number;
+}
+
+interface EditorStyleReference {
+  id: string;
+  filename: string;
+  url: string;
+  label: string;
+  category?: string;
+  is_hero?: boolean;
 }
 
 interface EditorAISaveResponse {
@@ -305,6 +321,10 @@ function sanitizeOverrides(raw?: LayoutOverrides | null): LayoutOverrides {
     ...(raw.logoTone ? { logoTone: raw.logoTone } : {}),
     ...(raw.fontPreset ? { fontPreset: raw.fontPreset } : {}),
     ...(raw.designVariant ? { designVariant: raw.designVariant } : {}),
+    ...(raw.agencyMode ? { agencyMode: raw.agencyMode } : {}),
+    ...(raw.artPreset ? { artPreset: raw.artPreset } : {}),
+    ...(raw.footerStyle ? { footerStyle: raw.footerStyle } : {}),
+    ...(raw.freeLayout ? { freeLayout: raw.freeLayout } : {}),
     photoCrop: normalizedCrop,
     blocks,
   };
@@ -408,6 +428,11 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   const [aiEditing, setAiEditing] = useState<boolean>(false);
   const [aiSaving, setAiSaving] = useState<boolean>(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [aiLockBrandPalette, setAiLockBrandPalette] = useState<boolean>(true);
+  const [aiStyleRefs, setAiStyleRefs] = useState<EditorStyleReference[]>([]);
+  const [aiSelectedStyleRefIds, setAiSelectedStyleRefIds] = useState<string[]>([]);
+  const [aiStyleRefUploading, setAiStyleRefUploading] = useState<boolean>(false);
+  const [analyzingLayout, setAnalyzingLayout] = useState<boolean>(false);
   const [isLightTheme, setIsLightTheme] = useState<boolean>(() =>
     typeof document !== "undefined" &&
     document.documentElement.getAttribute("data-theme") === "light"
@@ -507,6 +532,25 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
       })
       .finally(() => {
         if (!cancelled) setAiStatusLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Fetch style references for Agency AI panel
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/v1/agency/style-references", { headers: { Accept: "application/json" } })
+      .then(async (res) => {
+        if (!res.ok) return { references: [] as EditorStyleReference[] };
+        return (await res.json()) as { references?: EditorStyleReference[] };
+      })
+      .then((data) => {
+        if (!cancelled) setAiStyleRefs(Array.isArray(data.references) ? data.references : []);
+      })
+      .catch(() => {
+        if (!cancelled) setAiStyleRefs([]);
       });
     return () => {
       cancelled = true;
@@ -1338,15 +1382,121 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     setIsDirty(true);
   };
 
+  const handleAnalyzeAgencyLayout = async () => {
+    if (!context || readOnly || analyzingLayout) return;
+    setAnalyzingLayout(true);
+    try {
+      const res = await fetch(`/api/v1/jobs/${jobId}/analyze-layout`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      let payload: Record<string, unknown> | null = null;
+      try {
+        payload = (await res.json()) as Record<string, unknown>;
+      } catch {
+        payload = null;
+      }
+      if (!res.ok) {
+        throw new Error(
+          formatApiDetail(payload, `Yerleşim analizi başarısız (HTTP ${res.status}).`)
+        );
+      }
+      const nextLayout = payload?.free_layout as FreeLayoutSpec | undefined;
+      if (nextLayout) {
+        setLayoutOverrides((prev) => ({
+          ...prev,
+          version: 1,
+          freeLayout: nextLayout,
+        }));
+        setToast({
+          id: Date.now(),
+          kind: "success",
+          message:
+            nextLayout.reasoning_tr ||
+            "Görsele göre en temiz metin alanı yeniden hesaplandı.",
+        });
+      }
+    } catch (err: unknown) {
+      setToast({
+        id: Date.now(),
+        kind: "error",
+        message:
+          err instanceof Error ? err.message : "Yerleşim analizi çalıştırılamadı.",
+      });
+    } finally {
+      setAnalyzingLayout(false);
+    }
+  };
+
   const activeAIDraft = aiDraftChain[aiActiveVersionIdx] ?? null;
   const aiConfigured = Boolean(aiStatus?.configured);
   const aiBusy = aiGenerating || aiEditing || aiSaving;
+
+  const handleToggleEditorStyleRef = (refId: string) => {
+    setAiError(null);
+    setAiSelectedStyleRefIds((prev) => {
+      if (prev.includes(refId)) return prev.filter((id) => id !== refId);
+      if (prev.length >= 3) {
+        setAiError("En fazla 3 stil referansı seçebilirsiniz.");
+        return prev;
+      }
+      return [...prev, refId];
+    });
+  };
+
+  const handleUploadEditorStyleRef = async (file: File | null) => {
+    if (!file || readOnly) return;
+    setAiStyleRefUploading(true);
+    setAiError(null);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await fetch("/api/v1/agency/style-references", {
+        method: "POST",
+        body: formData,
+      });
+      const payload = (await res.json().catch(() => null)) as
+        | { reference?: EditorStyleReference; references?: EditorStyleReference[]; detail?: string }
+        | null;
+      if (!res.ok) {
+        throw new Error(formatApiDetail(payload as Record<string, unknown> | null, "Referans yüklenemedi."));
+      }
+      if (Array.isArray(payload?.references)) {
+        setAiStyleRefs(payload.references);
+      }
+      if (payload?.reference?.id) {
+        setAiSelectedStyleRefIds((prev) =>
+          prev.includes(payload.reference!.id) || prev.length >= 3
+            ? prev
+            : [...prev, payload.reference!.id]
+        );
+      }
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : "Referans görseli yüklenemedi.");
+    } finally {
+      setAiStyleRefUploading(false);
+    }
+  };
 
   const handleAIGenerate = async () => {
     if (!context || readOnly || !aiConfigured || aiBusy) return;
     setAiGenerating(true);
     setAiError(null);
     try {
+      const isAgency = context.concept.composition_id === "AgencyPosterPost";
+      const agencyModeForAI: AgencyMode =
+        layoutOverrides.agencyMode ||
+        (String(context.render_props.shared_params?.agency_mode || "") === "ai_full_art"
+          ? "ai_full_art"
+          : "vision_layout");
+      const artPresetForAI =
+        layoutOverrides.artPreset ||
+        String(context.render_props.shared_params?.art_preset || "royal_blue_doodle");
+      const brandColorsForAI = [
+        "#001CA8",
+        "#FFDE00",
+        "#E30613",
+      ];
       const res = await fetch("/api/v1/ai/backgrounds/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -1356,6 +1506,18 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
           theme: aiTheme,
           user_idea_tr: aiIdea.trim(),
           count: 1,
+          ...(isAgency
+            ? {
+                agency_mode: agencyModeForAI,
+                art_preset: artPresetForAI,
+                headline_tr: (textValues.headline || "").trim() || undefined,
+                subtext_tr: (textValues.subheadline || "").trim() || undefined,
+                lock_brand_palette: aiLockBrandPalette,
+                style_reference_ids: aiSelectedStyleRefIds,
+                use_style_references: true,
+                brand_colors: brandColorsForAI,
+              }
+            : {}),
         }),
       });
       let payload: Record<string, unknown> | null = null;
@@ -1399,6 +1561,15 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     setAiEditing(true);
     setAiError(null);
     try {
+      const isAgency = context.concept.composition_id === "AgencyPosterPost";
+      const agencyModeForAI: AgencyMode =
+        layoutOverrides.agencyMode ||
+        (String(context.render_props.shared_params?.agency_mode || "") === "ai_full_art"
+          ? "ai_full_art"
+          : "vision_layout");
+      const artPresetForAI =
+        layoutOverrides.artPreset ||
+        String(context.render_props.shared_params?.art_preset || "royal_blue_doodle");
       const res = await fetch("/api/v1/ai/backgrounds/edit", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -1408,6 +1579,13 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
           concept_code: context.concept.code,
           layout: activeAIDraft.layout,
           theme: activeAIDraft.theme,
+          ...(isAgency
+            ? {
+                agency_mode: agencyModeForAI,
+                art_preset: artPresetForAI,
+                lock_brand_palette: aiLockBrandPalette,
+              }
+            : {}),
         }),
       });
       let payload: Record<string, unknown> | null = null;
@@ -1999,6 +2177,371 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             {/* TAB 1: TASARIM */}
             {inspectorTab === "design" && (
               <>
+                {context.concept.composition_id === "AgencyPosterPost" ? (() => {
+                  const currentAgencyMode: AgencyMode =
+                    layoutOverrides.agencyMode ||
+                    (String(context.render_props.shared_params?.agency_mode || "") === "ai_full_art"
+                      ? "ai_full_art"
+                      : "vision_layout");
+                  const currentFooterStyle: FooterStyle =
+                    layoutOverrides.footerStyle ||
+                    ((context.render_props.shared_params?.footer_style as FooterStyle | undefined) ?? "centered_emblem");
+                  const currentFree: FreeLayoutSpec = layoutOverrides.freeLayout ?? {
+                    text_box: { x_pct: 7, y_pct: 8, width_pct: 52, align: "left" },
+                    palette: {
+                      text_color: "#FFFFFF",
+                      accent_color: "#FFDE00",
+                      badge_bg: "#E30613",
+                      badge_text: "#FFFFFF",
+                      footer_tone: "light",
+                    },
+                    scrim: { direction: "left", opacity: 0.42, color: "#001CA8" },
+                  };
+                  const updateFree = (patch: Partial<FreeLayoutSpec>) => {
+                    setLayoutOverrides((prev) => ({
+                      ...prev,
+                      version: 1,
+                      freeLayout: {
+                        ...currentFree,
+                        ...patch,
+                      },
+                    }));
+                    setIsDirty(true);
+                  };
+                  return (
+                    <>
+                      <div className="editor-panel">
+                        <div className="editor-panel-header">
+                          <h2 className="editor-panel-title">Serbest Ajans Modu</h2>
+                        </div>
+                        <div className="editor-segmented editor-segmented-grid-2" role="group" aria-label="Serbest Ajans Modu">
+                          {(
+                            [
+                              { value: "vision_layout", label: "Akıllı Serbest Tuval" },
+                              { value: "ai_full_art", label: "Komple AI Afiş" },
+                            ] as const
+                          ).map((opt) => {
+                            const active = currentAgencyMode === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                                disabled={readOnly}
+                                aria-pressed={active}
+                                onClick={() => {
+                                  setLayoutOverrides((prev) => ({
+                                    ...prev,
+                                    version: 1,
+                                    agencyMode: opt.value,
+                                  }));
+                                  setIsDirty(true);
+                                }}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          disabled={readOnly || analyzingLayout}
+                          onClick={handleAnalyzeAgencyLayout}
+                          style={{ width: "100%", marginTop: 10 }}
+                        >
+                          {analyzingLayout
+                            ? "Görsel Analiz Ediliyor..."
+                            : "Görsele Göre Yeniden Konumlandır"}
+                        </button>
+                        {currentFree.reasoning_tr ? (
+                          <p style={{ marginTop: 8, fontSize: 11, opacity: 0.8, lineHeight: 1.4 }}>
+                            {currentFree.reasoning_tr}
+                          </p>
+                        ) : null}
+                      </div>
+
+                      {currentAgencyMode === "vision_layout" ? (
+                        <div className="editor-panel">
+                          <div className="editor-panel-header">
+                            <h2 className="editor-panel-title">Serbest Metin Yerleşimi (Mod A)</h2>
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                            <label className="editor-field-label">
+                              Yatay Konum (X%): <strong>{Math.round(currentFree.text_box.x_pct)}%</strong>
+                              <input
+                                type="range"
+                                min={6}
+                                max={60}
+                                step={1}
+                                disabled={readOnly}
+                                value={currentFree.text_box.x_pct}
+                                onChange={(e) =>
+                                  updateFree({
+                                    text_box: {
+                                      ...currentFree.text_box,
+                                      x_pct: Number(e.target.value),
+                                    },
+                                  })
+                                }
+                                style={{ width: "100%" }}
+                              />
+                            </label>
+                            <label className="editor-field-label">
+                              Dikey Konum (Y%): <strong>{Math.round(currentFree.text_box.y_pct)}%</strong>
+                              <input
+                                type="range"
+                                min={6}
+                                max={62}
+                                step={1}
+                                disabled={readOnly}
+                                value={currentFree.text_box.y_pct}
+                                onChange={(e) =>
+                                  updateFree({
+                                    text_box: {
+                                      ...currentFree.text_box,
+                                      y_pct: Number(e.target.value),
+                                    },
+                                  })
+                                }
+                                style={{ width: "100%" }}
+                              />
+                            </label>
+                            <label className="editor-field-label">
+                              Genişlik (%): <strong>{Math.round(currentFree.text_box.width_pct)}%</strong>
+                              <input
+                                type="range"
+                                min={24}
+                                max={88}
+                                step={1}
+                                disabled={readOnly}
+                                value={currentFree.text_box.width_pct}
+                                onChange={(e) =>
+                                  updateFree({
+                                    text_box: {
+                                      ...currentFree.text_box,
+                                      width_pct: Number(e.target.value),
+                                    },
+                                  })
+                                }
+                                style={{ width: "100%" }}
+                              />
+                            </label>
+                            <div>
+                              <span className="editor-field-label">Hizalama</span>
+                              <div className="editor-segmented" style={{ marginTop: 4 }}>
+                                {(
+                                  [
+                                    { value: "left", label: "Sol" },
+                                    { value: "center", label: "Orta" },
+                                    { value: "right", label: "Sağ" },
+                                  ] as const
+                                ).map((opt) => (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    className={`editor-seg-btn ${currentFree.text_box.align === opt.value ? "is-active" : ""}`}
+                                    disabled={readOnly}
+                                    onClick={() =>
+                                      updateFree({
+                                        text_box: {
+                                          ...currentFree.text_box,
+                                          align: opt.value,
+                                        },
+                                      })
+                                    }
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <div>
+                              <span className="editor-field-label">Perde Yönü</span>
+                              <select
+                                className="editor-input"
+                                disabled={readOnly}
+                                value={currentFree.scrim.direction}
+                                onChange={(e) =>
+                                  updateFree({
+                                    scrim: {
+                                      ...currentFree.scrim,
+                                      direction: e.target.value as ScrimDirection,
+                                    },
+                                  })
+                                }
+                                style={{ width: "100%", marginTop: 4 }}
+                              >
+                                <option value="none">Yok</option>
+                                <option value="top">Üst</option>
+                                <option value="bottom">Alt</option>
+                                <option value="left">Sol</option>
+                                <option value="right">Sağ</option>
+                                <option value="radial">Radyal</option>
+                              </select>
+                            </div>
+                            <label className="editor-field-label">
+                              Perde Yoğunluğu: <strong>{Math.round(currentFree.scrim.opacity * 100)}%</strong>
+                              <input
+                                type="range"
+                                min={0}
+                                max={0.65}
+                                step={0.01}
+                                disabled={readOnly}
+                                value={currentFree.scrim.opacity}
+                                onChange={(e) =>
+                                  updateFree({
+                                    scrim: {
+                                      ...currentFree.scrim,
+                                      opacity: Number(e.target.value),
+                                    },
+                                  })
+                                }
+                                style={{ width: "100%" }}
+                              />
+                            </label>
+                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                              <label className="editor-field-label" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                Metin Rengi
+                                <input
+                                  type="color"
+                                  disabled={readOnly}
+                                  value={currentFree.palette.text_color}
+                                  onChange={(e) =>
+                                    updateFree({
+                                      palette: {
+                                        ...currentFree.palette,
+                                        text_color: e.target.value,
+                                      },
+                                    })
+                                  }
+                                />
+                              </label>
+                              <label className="editor-field-label" style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                Vurgu Rengi
+                                <input
+                                  type="color"
+                                  disabled={readOnly}
+                                  value={currentFree.palette.accent_color}
+                                  onChange={(e) =>
+                                    updateFree({
+                                      palette: {
+                                        ...currentFree.palette,
+                                        accent_color: e.target.value,
+                                      },
+                                    })
+                                  }
+                                />
+                              </label>
+                            </div>
+                            <div>
+                              <span className="editor-field-label">Font Stili</span>
+                              <div className="editor-segmented" style={{ marginTop: 4 }}>
+                                {FONT_PRESET_OPTIONS.map((option) => {
+                                  const active = (layoutOverrides.fontPreset ?? "modern") === option.value;
+                                  return (
+                                    <button
+                                      key={option.value}
+                                      type="button"
+                                      className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                                      disabled={readOnly}
+                                      onClick={() => {
+                                        setLayoutOverrides((prev) => ({
+                                          ...prev,
+                                          fontPreset: option.value,
+                                        }));
+                                        setIsDirty(true);
+                                      }}
+                                    >
+                                      {option.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      <div className="editor-panel">
+                        <div className="editor-panel-header">
+                          <h2 className="editor-panel-title">Alt Logo Bandı</h2>
+                        </div>
+                        <div className="editor-segmented editor-segmented-grid-2" role="group" aria-label="Alt Logo Bandı Stili">
+                          {(
+                            [
+                              { value: "centered_emblem", label: "Ortalı Amblem" },
+                              { value: "minimal_transparent", label: "Şeffaf" },
+                              { value: "floating_pill", label: "Cam Şerit" },
+                              { value: "solid_bar", label: "Düz Bant" },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              className={`editor-seg-btn ${currentFooterStyle === opt.value ? "is-active" : ""}`}
+                              disabled={readOnly}
+                              onClick={() => {
+                                setLayoutOverrides((prev) => ({
+                                  ...prev,
+                                  version: 1,
+                                  footerStyle: opt.value,
+                                }));
+                                setIsDirty(true);
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        <div style={{ marginTop: 10 }}>
+                          <span className="editor-field-label">Logo Rengi</span>
+                          <div className="editor-segmented" style={{ marginTop: 4 }}>
+                            {(
+                              [
+                                { value: "auto", label: "Oto" },
+                                { value: "light", label: "Açık" },
+                                { value: "dark", label: "Koyu" },
+                              ] as const
+                            ).map((option) => (
+                              <button
+                                key={option.value}
+                                type="button"
+                                className={`editor-seg-btn ${(layoutOverrides.logoTone ?? "auto") === option.value ? "is-active" : ""}`}
+                                disabled={readOnly}
+                                onClick={() => {
+                                  setLayoutOverrides((prev) => ({
+                                    ...prev,
+                                    logoTone: option.value,
+                                  }));
+                                  setIsDirty(true);
+                                }}
+                              >
+                                {option.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <label className="editor-toggle" style={{ marginTop: 10 }}>
+                          <input
+                            type="checkbox"
+                            checked={layoutOverrides.showContactStrip !== false}
+                            disabled={readOnly}
+                            onChange={(e) => {
+                              setLayoutOverrides((prev) => ({
+                                ...prev,
+                                showContactStrip: e.target.checked,
+                              }));
+                              setIsDirty(true);
+                            }}
+                          />
+                          <span>İletişim Bilgilerini Göster</span>
+                        </label>
+                      </div>
+                    </>
+                  );
+                })() : null}
+
                 {MULTI_VARIANT_COMPOSITIONS.has(context.concept.composition_id) ? (
                   <div className="editor-panel">
                     <div className="editor-panel-header">
@@ -2598,6 +3141,117 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                           })}
                         </div>
                       </div>
+
+                      {context.concept.composition_id === "AgencyPosterPost" && (
+                        <>
+                          <div className="editor-ai-field">
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <span className="editor-field-label" style={{ margin: 0 }}>
+                                Marka Renk Kilidi
+                              </span>
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                {["#001CA8", "#E30613", "#FFDE00", "#FFFFFF"].map((hex) => (
+                                  <span
+                                    key={hex}
+                                    style={{
+                                      width: 10,
+                                      height: 10,
+                                      borderRadius: 2,
+                                      background: hex,
+                                      border: "1px solid rgba(255,255,255,0.35)",
+                                      display: "inline-block",
+                                    }}
+                                  />
+                                ))}
+                                <input
+                                  type="checkbox"
+                                  checked={aiLockBrandPalette}
+                                  disabled={readOnly || aiBusy}
+                                  onChange={(e) => setAiLockBrandPalette(e.target.checked)}
+                                />
+                              </span>
+                            </label>
+                          </div>
+
+                          <div className="editor-ai-field">
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                marginBottom: 4,
+                              }}
+                            >
+                              <span className="editor-field-label" style={{ margin: 0 }}>
+                                Stil Referansı ({aiSelectedStyleRefIds.length > 0 ? `${aiSelectedStyleRefIds.length}/3` : "Oto 2"})
+                              </span>
+                              <label
+                                className="editor-btn editor-btn-sm editor-btn-outline"
+                                style={{ padding: "2px 8px", fontSize: 11, cursor: "pointer" }}
+                              >
+                                <input
+                                  type="file"
+                                  accept=".png,.jpg,.jpeg,.webp"
+                                  style={{ display: "none" }}
+                                  disabled={readOnly || aiStyleRefUploading}
+                                  onChange={(e) => {
+                                    const file = e.target.files?.[0] ?? null;
+                                    e.target.value = "";
+                                    void handleUploadEditorStyleRef(file);
+                                  }}
+                                />
+                                {aiStyleRefUploading ? "Yükleniyor…" : "+ Yükle"}
+                              </label>
+                            </div>
+                            {aiStyleRefs.length > 0 ? (
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 136, overflowY: "auto" }}>
+                                {aiStyleRefs.slice(0, 18).map((ref) => {
+                                  const selected = aiSelectedStyleRefIds.includes(ref.id);
+                                  return (
+                                    <button
+                                      key={ref.id}
+                                      type="button"
+                                      title={`${ref.label}${ref.category ? ` (${ref.category})` : ""}`}
+                                      onClick={() => handleToggleEditorStyleRef(ref.id)}
+                                      style={{
+                                        width: 48,
+                                        height: 60,
+                                        padding: 0,
+                                        borderRadius: 4,
+                                        overflow: "hidden",
+                                        cursor: "pointer",
+                                        border: selected
+                                          ? "2px solid #FFDE00"
+                                          : "1px solid rgba(255,255,255,0.2)",
+                                        opacity: selected ? 1 : 0.78,
+                                        background: "transparent",
+                                      }}
+                                    >
+                                      <img
+                                        src={ref.url}
+                                        alt={ref.label}
+                                        style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                                      />
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <p className="editor-field-hint" style={{ margin: 0 }}>
+                                İsteğe bağlı geçmiş ajans afişi yükleyerek marka enerjisini aktarabilirsiniz.
+                              </p>
+                            )}
+                          </div>
+                        </>
+                      )}
 
                       <div className="editor-ai-field">
                         <label

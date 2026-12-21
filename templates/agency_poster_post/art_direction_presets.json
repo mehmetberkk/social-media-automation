@@ -1,0 +1,119 @@
+{
+  "version": "3.0.0",
+  "presets": [
+    {
+      "id": "royal_blue_doodle",
+      "label_tr": "Elektrik Mavi & Doodle",
+      "description_tr": "Gerçek Final VIP arşivinin imza stili: elektrik kraliyet mavisi (#001CA8–#0022B8) zemin, bayrak kırmızısı/canlı sarı vurgu şeritleri ve el çizimi ok/doodle enerjisi.",
+      "prompt_directive_en": "Authentic Final VIP education agency poster built on a vibrant electric royal blue gradient background (#001CA8 to #0022B8, deep edge anchor #000B4F / #071A52 — NOT dull dark navy or charcoal slate). Layer crisp high-contrast white (#FFFFFF) and vivid electric yellow (#FFDE00 / #FFD400) display typography with sharp rectangular flag-red (#E30613 / #D91E2A) and vivid-yellow highlight strips tightly behind key words or lines. Add energetic hand-drawn white, yellow, and red doodle arrows, dashed curved route lines, small stars, underlines, or striped directional arrows interacting dynamically with a sharp editorial cutout student or conceptual hero object. Zero terracotta, zero brick orange, zero peach, zero champagne gold, zero brass, zero muddy brown, zero pastel beige.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout", "ai_full_art"],
+      "reference_categories": ["royal_blue_doodle"],
+      "is_primary": true
+    },
+    {
+      "id": "white_notebook_collage",
+      "label_tr": "Beyaz Defter & Dekupe Kolaj",
+      "description_tr": "Temiz beyaz ve ince kareli/çizgili defter kağıdı zemin üzerinde keskin dekupe fotoğraf, yırtık kağıt dokusu ve mavi-kırmızı-sarı vurgu blokları.",
+      "prompt_directive_en": "Crisp clean white and subtle graph/lined notebook paper background (#FFFFFF / #F7F8FA) inspired by authentic Final VIP agency collages. Combine clean die-cut student or academic object photography with tactile torn paper accents, subtle spiral-notebook edges, and bold flat geometric highlight blocks/strips in electric royal blue (#001CA8 / #071A52), vivid electric yellow (#FFDE00 / #FFD400), and flag red (#E30613 / #D91E2A). Add lively hand-drawn dashed arrows, stars, underlines, and bold-vs-light weight contrast typography. Zero terracotta, zero brick orange, zero peach, zero champagne gold, zero muddy brown, zero pastel beige.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout", "ai_full_art"],
+      "reference_categories": ["white_notebook_collage"],
+      "is_primary": true
+    },
+    {
+      "id": "red_yellow_campaign",
+      "label_tr": "Kırmızı–Sarı Duyuru & Kampanya",
+      "description_tr": "Bursluluk, kayıt avantajı, sınav takvimi ve yüksek enerjili duyurular için bayrak kırmızısı, canlı sarı ve elektrik mavisi güçlü blok kontrastı.",
+      "prompt_directive_en": "High-energy Turkish education announcement poster (scholarship, registration advantage, exam calendar energy) built strictly in electric royal blue (#001CA8 / #071A52), flag red (#E30613 / #D91E2A), vivid electric yellow (#FFDE00 / #FFD400), and crisp optical white (#FFFFFF / #F7F8FA). Feature sharp diagonal or rectangular highlight strips, clean badge/date callout geometry, crisp cutout hero subject or conceptual icon (megaphone, calendar, ribbon, stopwatch), dynamic motion lines, and bold clean Turkish typographic hierarchy. Zero tacky clip-art, zero confetti clutter, zero terracotta, zero brick orange, zero champagne gold, zero muddy brown, zero beige.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout", "ai_full_art"],
+      "reference_categories": ["red_yellow_announcement", "royal_blue_doodle"],
+      "is_primary": true
+    },
+    {
+      "id": "conceptual_flatlay",
+      "label_tr": "Konsept Masa & Flatlay",
+      "description_tr": "Elektrik mavisi veya temiz beyaz zemin üzerinde üstten/stüdyo çekimli çalışma masası, pusula, satranç, kronometre gibi akıllı metafor objeleri ve şerit vurgulu başlıklar.",
+      "prompt_directive_en": "Clean overhead flatlay or studio conceptual metaphor composition (e.g., bright crisp white desk against vibrant electric royal blue #001CA8 / #0022B8 backdrop anchored at #071A52, or crisp white #FFFFFF / #F7F8FA paper table) featuring purposeful academic props (notebooks, tablet, pencils, compass, stopwatch, glasses). Integrate sharp flag-red (#E30613 / #D91E2A) and vivid-yellow (#FFDE00 / #FFD400) highlight strips, bold striped directional arrow doodles, and crisp studio contact shadows with generous clean space for editorial Turkish typography. Zero terracotta, zero brick orange, zero warm coffee brown, zero champagne gold, zero brass, zero beige.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout", "ai_full_art"],
+      "reference_categories": ["royal_blue_doodle", "white_notebook_collage"],
+      "is_primary": true
+    },
+    {
+      "id": "special_day",
+      "label_tr": "Özel Gün & Anma",
+      "description_tr": "24 Kasım, 23 Nisan, 30 Ağustos, 10 Kasım, 1 Mayıs gibi özel günler için beyaz/elektrik mavisi ve bayrak kırmızısı ağırlıklı saygın ajans afiş sanatı.",
+      "prompt_directive_en": "Dignified contemporary Turkish special-day agency poster crafted strictly in clean white / textured paper (#FFFFFF / #F7F8FA), flag red (#E30613 / #D91E2A), electric royal blue (#001CA8 / #071A52), and restrained vivid yellow (#FFDE00 / #FFD400) accents. Combine refined editorial illustration or waving graphic ribbons, museum-poster composition, and expressive calligraphic-plus-bold Turkish typography with crisp print texture. Zero tacky clip-art, zero confetti, zero terracotta, zero brick orange, zero champagne gold, zero muddy brown, zero pastel beige.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout", "ai_full_art"],
+      "reference_categories": ["special_day"],
+      "is_primary": true
+    },
+    {
+      "id": "custom_free",
+      "label_tr": "Tam Serbest Prompt",
+      "description_tr": "Hazır stil kısıtlaması olmadan kendi yaratıcı yönlendirmenizi gerçek Final VIP marka renk DNA'sı disipliniyle uygular.",
+      "prompt_directive_en": "Follow the user's creative direction with award-winning agency composition, full-bleed framing, bold-thin typographic contrast, crisp studio/graphic craft, and cohesive electric royal blue (#001CA8 / #071A52), clean white (#FFFFFF / #F7F8FA), flag red (#E30613 / #D91E2A), and vivid electric yellow (#FFDE00 / #FFD400) brand harmony. Zero terracotta, zero brick orange, zero champagne gold, zero muddy brown, zero pastel beige.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout", "ai_full_art"],
+      "reference_categories": ["royal_blue_doodle", "white_notebook_collage"],
+      "is_primary": true
+    },
+    {
+      "id": "paper_collage",
+      "label_tr": "Kağıt Kolaj & Grafik (Klasik)",
+      "description_tr": "Geriye uyumlu beyaz defter ve yırtık kağıt kolaj preset'i.",
+      "prompt_directive_en": "Full-bleed modern white-notebook paper-collage agency art direction built strictly in electric royal blue (#001CA8 / #071A52), crisp white (#FFFFFF / #F7F8FA), vivid yellow (#FFDE00 / #FFD400), and flag red (#E30613 / #D91E2A), torn paper edges, cutout photography, red/yellow highlight strips, and hand-drawn doodle arrows. Zero terracotta, zero brick orange, zero peach, zero muddy brown, zero pastel beige.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout", "ai_full_art"],
+      "reference_categories": ["white_notebook_collage"],
+      "is_primary": false,
+      "alias_of": "white_notebook_collage"
+    },
+    {
+      "id": "editorial_magazine",
+      "label_tr": "Editoryal Dergi (Klasik)",
+      "description_tr": "Geriye uyumlu elektrik mavisi editoryal kapak preset'i.",
+      "prompt_directive_en": "Award-winning editorial agency poster grounded in electric royal blue (#001CA8 / #071A52) studio atmosphere or crisp clean white (#FFFFFF / #F7F8FA), sculpted studio light, razor-sharp vivid yellow (#FFDE00 / #FFD400) and flag-red (#E30613 / #D91E2A) highlight strips, bold typographic contrast. Zero muddy brown, zero sage green, zero pale beige.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout", "ai_full_art"],
+      "reference_categories": ["royal_blue_doodle"],
+      "is_primary": false,
+      "alias_of": "royal_blue_doodle"
+    },
+    {
+      "id": "minimal_3d",
+      "label_tr": "Minimal 3D (Klasik)",
+      "description_tr": "Geriye uyumlu konsept 3D/flatlay preset'i.",
+      "prompt_directive_en": "Crisp minimal 3D studio key-visual art direction set against electric royal blue (#001CA8 / #071A52) or clean white (#FFFFFF / #F7F8FA), matte sculptural academic forms strictly colored in crisp white (#FFFFFF), electric blue (#001CA8), vivid yellow (#FFDE00 / #FFD400), and flag red (#E30613 / #D91E2A) accents. Zero brass gold, zero champagne metal, zero bronze, zero terracotta, zero beige.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout", "ai_full_art"],
+      "reference_categories": ["conceptual_flatlay", "royal_blue_doodle"],
+      "is_primary": false,
+      "alias_of": "conceptual_flatlay"
+    },
+    {
+      "id": "cinematic_photo",
+      "label_tr": "Sinematik Fotoğraf (Klasik)",
+      "description_tr": "Geriye uyumlu elektrik mavisi konsept fotoğraf preset'i.",
+      "prompt_directive_en": "Full-bleed cinematic studio photography anchored in electric royal blue (#001CA8 / #071A52) cool atmosphere with crisp white (#FFFFFF) highlights and vivid yellow (#FFDE00 / #FFD400) or flag-red (#E30613 / #D91E2A) prop accents, clean 35-40% negative space for editorial typography. Zero warm coffee brown, zero muddy sepia, zero orange-teal cast, zero pastel sage.",
+      "default_footer_style": "minimal_transparent",
+      "recommended_footer_style": "centered_emblem",
+      "recommended_modes": ["vision_layout"],
+      "reference_categories": ["royal_blue_doodle"],
+      "is_primary": false,
+      "alias_of": "conceptual_flatlay"
+    }
+  ]
+}

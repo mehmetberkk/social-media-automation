@@ -95,6 +95,8 @@ const QA_ISSUE_LABELS_TR: Record<string, string> = {
   BADGE_CLIP: 'Başlık veya rozet kenarlarla çakışıyor.',
   CORRUPT_IMAGE: 'Görsel dosyası okunamadı veya bozuk.',
   UNKNOWN_VARIANT: 'Bilinmeyen iskelet; iskelete özgü kontroller atlandı.',
+  TURKISH_TYPO_IN_IMAGE: 'Görsele gömülü Türkçe tipografide imla veya harf hatası şüphesi var.',
+  SUBJECT_OCCLUSION: 'Dinamik metin kutusu görseldeki yüz veya ana özneyle çakışıyor.',
 }
 
 function resolveQaIssueDisplay(issue: VisualQAIssue): { code: string; label: string } {
@@ -285,6 +287,9 @@ export function BatchDetailPage() {
         theme_variant: AIBackgroundTheme
         overlay_mode: 'themed' | 'clean'
         selected_local_filename: string
+        overlay_style: 'minimal_bottom' | 'top_title_and_bottom' | 'frame_band'
+        include_outro: boolean
+        keep_original_audio: boolean
       }
     >
   >({})
@@ -330,11 +335,20 @@ export function BatchDetailPage() {
           const ov = (job.layout_overrides ?? {}) as Record<string, unknown>
           const themeRaw = String(ov.themeVariant ?? 'navy')
           const overlayRaw = String(ov.overlayMode ?? 'themed')
+          const ro = job.reel_overlay_settings
+          const styleRaw = String(ro?.overlay_style ?? payload.batch.shared_params?.overlay_style ?? 'minimal_bottom')
           next[job.id] = {
             theme_variant:
               themeRaw === 'yellow' || themeRaw === 'light' ? themeRaw : 'navy',
             overlay_mode: overlayRaw === 'clean' ? 'clean' : 'themed',
             selected_local_filename: job.background_filename ?? '',
+            overlay_style:
+              styleRaw === 'top_title_and_bottom' || styleRaw === 'frame_band'
+                ? styleRaw
+                : 'minimal_bottom',
+            include_outro: ro?.include_outro ?? (payload.batch.shared_params?.include_outro !== false),
+            keep_original_audio:
+              ro?.keep_original_audio ?? (payload.batch.shared_params?.keep_original_audio !== false),
           }
         }
       }
@@ -763,6 +777,9 @@ export function BatchDetailPage() {
       theme_variant: 'navy' as AIBackgroundTheme,
       overlay_mode: 'themed' as const,
       selected_local_filename: job.background_filename ?? '',
+      overlay_style: 'minimal_bottom' as const,
+      include_outro: true,
+      keep_original_audio: true,
     }
     setBusyJobAction((prev) => ({ ...prev, [job.id]: 'reel-settings' }))
     try {
@@ -770,6 +787,9 @@ export function BatchDetailPage() {
         theme_variant: cfg.theme_variant,
         overlay_mode: cfg.overlay_mode,
         selected_local_filename: cfg.selected_local_filename,
+        overlay_style: cfg.overlay_style,
+        include_outro: cfg.include_outro,
+        keep_original_audio: cfg.keep_original_audio,
         enqueue,
       })
       setDetail((prev) =>
@@ -1193,9 +1213,28 @@ export function BatchDetailPage() {
                     <h2 className="truncate text-sm font-medium tracking-tight text-foreground">
                       {job.branch_name}
                     </h2>
-                    <p className="truncate font-mono text-[11px] text-muted-foreground">
-                      {job.branch_handle}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="truncate font-mono text-[11px] text-muted-foreground">
+                        {job.branch_handle}
+                      </p>
+                      {detail.batch.concept_code === 'agency_poster_post' && (() => {
+                        const ov = (job.layout_overrides ?? {}) as Record<string, unknown>
+                        const mode = String(ov.agencyMode ?? detail.batch.shared_params?.agency_mode ?? 'vision_layout')
+                        const preset = String(ov.artPreset ?? detail.batch.shared_params?.art_preset ?? '')
+                        return (
+                          <>
+                            <Badge tone={mode === 'ai_full_art' ? 'amber' : 'neutral'}>
+                              {mode === 'ai_full_art' ? 'Komple AI Afiş' : 'Akıllı Serbest Tuval'}
+                            </Badge>
+                            {preset && (
+                              <span className="rounded border border-border bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                {preset}
+                              </span>
+                            )}
+                          </>
+                        )
+                      })()}
+                    </div>
                   </div>
                   <Badge tone={tone} dot>
                     {job.status_label}
@@ -1306,12 +1345,12 @@ export function BatchDetailPage() {
                     </div>
                   </div>
 
-                  {/* Reels Visual Settings (Theme, Overlay, 9:16 Local Pool) */}
+                  {/* Reels Video Overlay Settings */}
                   {isReelsBatch && (
                     <div className="space-y-2.5 rounded-md border border-border bg-elevated/40 p-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-[11px] font-semibold text-foreground">
-                          9:16 Reels Görsel &amp; Tema Ayarları
+                          9:16 Video Giydirme Ayarları
                         </span>
                         <Button
                           variant="outline"
@@ -1332,10 +1371,48 @@ export function BatchDetailPage() {
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                         <div className="space-y-1">
                           <label
+                            htmlFor={`job-${job.id}-reel-overlay-style`}
+                            className="text-[11px] font-medium text-muted-foreground"
+                          >
+                            Giydirme Stili
+                          </label>
+                          <select
+                            id={`job-${job.id}-reel-overlay-style`}
+                            disabled={isQueued || Boolean(busyAction)}
+                            value={reelSettingsDrafts[job.id]?.overlay_style ?? 'minimal_bottom'}
+                            onChange={(e) =>
+                              setReelSettingsDrafts((prev) => ({
+                                ...prev,
+                                [job.id]: {
+                                  ...(prev[job.id] ?? {
+                                    theme_variant: 'navy',
+                                    overlay_mode: 'themed',
+                                    selected_local_filename: job.background_filename ?? '',
+                                    overlay_style: 'minimal_bottom',
+                                    include_outro: true,
+                                    keep_original_audio: true,
+                                  }),
+                                  overlay_style: e.target.value as
+                                    | 'minimal_bottom'
+                                    | 'top_title_and_bottom'
+                                    | 'frame_band',
+                                },
+                              }))
+                            }
+                            className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground"
+                          >
+                            <option value="minimal_bottom">Sade Alt Giydirme</option>
+                            <option value="top_title_and_bottom">Üst Başlık + Alt Giydirme</option>
+                            <option value="frame_band">İnce Çerçeve Bandı</option>
+                          </select>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label
                             htmlFor={`job-${job.id}-reel-theme`}
                             className="text-[11px] font-medium text-muted-foreground"
                           >
-                            Tema
+                            Kapanış Teması
                           </label>
                           <select
                             id={`job-${job.id}-reel-theme`}
@@ -1349,6 +1426,9 @@ export function BatchDetailPage() {
                                     theme_variant: 'navy',
                                     overlay_mode: 'themed',
                                     selected_local_filename: job.background_filename ?? '',
+                                    overlay_style: 'minimal_bottom',
+                                    include_outro: true,
+                                    keep_original_audio: true,
                                   }),
                                   theme_variant: e.target.value as AIBackgroundTheme,
                                 },
@@ -1364,41 +1444,10 @@ export function BatchDetailPage() {
 
                         <div className="space-y-1">
                           <label
-                            htmlFor={`job-${job.id}-reel-overlay`}
-                            className="text-[11px] font-medium text-muted-foreground"
-                          >
-                            Giydirme
-                          </label>
-                          <select
-                            id={`job-${job.id}-reel-overlay`}
-                            disabled={isQueued || Boolean(busyAction)}
-                            value={reelSettingsDrafts[job.id]?.overlay_mode ?? 'themed'}
-                            onChange={(e) =>
-                              setReelSettingsDrafts((prev) => ({
-                                ...prev,
-                                [job.id]: {
-                                  ...(prev[job.id] ?? {
-                                    theme_variant: 'navy',
-                                    overlay_mode: 'themed',
-                                    selected_local_filename: job.background_filename ?? '',
-                                  }),
-                                  overlay_mode: e.target.value as 'themed' | 'clean',
-                                },
-                              }))
-                            }
-                            className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground"
-                          >
-                            <option value="themed">Temalı</option>
-                            <option value="clean">Saf Giydirme</option>
-                          </select>
-                        </div>
-
-                        <div className="space-y-1">
-                          <label
                             htmlFor={`job-${job.id}-reel-bg`}
                             className="text-[11px] font-medium text-muted-foreground"
                           >
-                            9:16 Havuz Görseli
+                            Yedek 9:16 Havuz Görseli
                           </label>
                           <select
                             id={`job-${job.id}-reel-bg`}
@@ -1416,6 +1465,9 @@ export function BatchDetailPage() {
                                     theme_variant: 'navy',
                                     overlay_mode: 'themed',
                                     selected_local_filename: '',
+                                    overlay_style: 'minimal_bottom',
+                                    include_outro: true,
+                                    keep_original_audio: true,
                                   }),
                                   selected_local_filename: e.target.value,
                                 },
@@ -1423,7 +1475,7 @@ export function BatchDetailPage() {
                             }
                             className="h-8 w-full rounded-md border border-border bg-surface px-2 text-xs text-foreground"
                           >
-                            <option value="">Otomatik / Tema Zemini</option>
+                            <option value="">Ham Video / Otomatik</option>
                             {poolBackgrounds.map((bg) => (
                               <option key={bg.filename} value={bg.filename}>
                                 {bg.filename}
@@ -1431,6 +1483,69 @@ export function BatchDetailPage() {
                             ))}
                           </select>
                         </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-4 pt-1">
+                        <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-foreground">
+                          <input
+                            type="checkbox"
+                            disabled={isQueued || Boolean(busyAction)}
+                            checked={reelSettingsDrafts[job.id]?.include_outro ?? true}
+                            onChange={(e) =>
+                              setReelSettingsDrafts((prev) => ({
+                                ...prev,
+                                [job.id]: {
+                                  ...(prev[job.id] ?? {
+                                    theme_variant: 'navy',
+                                    overlay_mode: 'themed',
+                                    selected_local_filename: job.background_filename ?? '',
+                                    overlay_style: 'minimal_bottom',
+                                    include_outro: true,
+                                    keep_original_audio: true,
+                                  }),
+                                  include_outro: e.target.checked,
+                                },
+                              }))
+                            }
+                            className="h-3.5 w-3.5 accent-foreground"
+                          />
+                          <span>2 sn Kapanış Kartı (Outro)</span>
+                        </label>
+
+                        <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-foreground">
+                          <input
+                            type="checkbox"
+                            disabled={isQueued || Boolean(busyAction)}
+                            checked={reelSettingsDrafts[job.id]?.keep_original_audio ?? true}
+                            onChange={(e) =>
+                              setReelSettingsDrafts((prev) => ({
+                                ...prev,
+                                [job.id]: {
+                                  ...(prev[job.id] ?? {
+                                    theme_variant: 'navy',
+                                    overlay_mode: 'themed',
+                                    selected_local_filename: job.background_filename ?? '',
+                                    overlay_style: 'minimal_bottom',
+                                    include_outro: true,
+                                    keep_original_audio: true,
+                                  }),
+                                  keep_original_audio: e.target.checked,
+                                },
+                              }))
+                            }
+                            className="h-3.5 w-3.5 accent-foreground"
+                          />
+                          <span>Orijinal Sesi Koru</span>
+                        </label>
+
+                        {job.reel_overlay_settings?.source_video_duration_seconds ? (
+                          <span className="ml-auto font-mono text-[10px] tabular-nums text-muted-foreground">
+                            Ham süre: {job.reel_overlay_settings.source_video_duration_seconds.toFixed(1)} sn
+                            {job.reel_overlay_settings.duration_frames
+                              ? ` · Toplam: ${(job.reel_overlay_settings.duration_frames / 30).toFixed(1)} sn`
+                              : ''}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                   )}

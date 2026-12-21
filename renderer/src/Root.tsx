@@ -1,5 +1,6 @@
 import React from "react";
 import { Composition } from "remotion";
+import { AgencyPosterPost } from "./concepts/AgencyPosterPost";
 import { BrandOverlayPost } from "./concepts/BrandOverlayPost";
 import { BrandedReelVideo } from "./concepts/BrandedReelVideo";
 import { EditorialCardPost } from "./concepts/EditorialCardPost";
@@ -88,14 +89,34 @@ const scholarshipDefaultProps: ConceptRenderProps = {
 
 const reelDefaultProps: ConceptRenderProps = {
   shared_params: {
-    intro_media_paths: [],
-    mid_image_path: "",
+    source_video_path: "",
+    overlay_style: "minimal_bottom",
+    include_outro: true,
+    keep_original_audio: true,
+    auto_hide_top_title: true,
     audio_path: "",
+    main_duration_frames: 90,
+    outro_duration_frames: 60,
+    duration_frames: 150,
   },
   text_fields: {
-    intro_banner_text: "Hedeflerine giden yolda yanındayız!",
-    mid_quote_text: "Bugün attığın her adım yarının büyük başarısını kurar.",
-    mid_quote_author: "Eğitim Kadromuz",
+    overlay_title: "2026 Yeni Dönem Duyurusu",
+    caption_hook: "Hedeflerine giden yolda yanındayız!",
+  },
+  brand_props: DEFAULT_BRAND_PROPS,
+};
+
+const agencyDefaultProps: ConceptRenderProps = {
+  shared_params: {
+    agency_mode: "vision_layout",
+    art_preset: "paper_collage",
+    footer_style: "floating_pill",
+    base_image_path: "",
+  },
+  text_fields: {
+    headline: "Geleceğini Bugünden Tasarla",
+    subheadline: "Birebir rehberlik ve yeni dönem avantajları için bize ulaşın.",
+    badge_text: "YENİ DÖNEM 2026",
   },
   brand_props: DEFAULT_BRAND_PROPS,
 };
@@ -154,6 +175,16 @@ export const CONCEPT_COMPONENT_REGISTRY: Readonly<
     height: 1350,
     defaultProps: scholarshipDefaultProps,
   },
+  AgencyPosterPost: {
+    id: "AgencyPosterPost",
+    conceptCode: "agency_poster_post",
+    component: AgencyPosterPost as unknown as React.FC<Record<string, unknown>>,
+    durationInFrames: 1,
+    fps: 30,
+    width: 1080,
+    height: 1350,
+    defaultProps: agencyDefaultProps,
+  },
   BrandedReelVideo: {
     id: "BrandedReelVideo",
     conceptCode: "branded_reel_video",
@@ -181,6 +212,26 @@ export const RemotionRoot: React.FC = () => {
           width={entry.width}
           height={entry.height}
           defaultProps={entry.defaultProps as unknown as Record<string, unknown>}
+          calculateMetadata={
+            entry.id === "BrandedReelVideo"
+              ? ({ props }) => {
+                  const sp =
+                    props &&
+                    typeof props === "object" &&
+                    "shared_params" in props &&
+                    props.shared_params &&
+                    typeof props.shared_params === "object"
+                      ? (props.shared_params as Record<string, unknown>)
+                      : {};
+                  const rawFrames = Number(sp.duration_frames);
+                  if (Number.isFinite(rawFrames) && rawFrames >= 30) {
+                    const safeFrames = Math.min(2760, Math.max(90, Math.round(rawFrames)));
+                    return { durationInFrames: safeFrames };
+                  }
+                  return { durationInFrames: entry.durationInFrames };
+                }
+              : undefined
+          }
         />
       ))}
     </>

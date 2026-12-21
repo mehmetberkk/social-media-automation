@@ -18,6 +18,7 @@ import "@fontsource/inter/latin-ext-900-italic.css";
 
 import React from "react";
 import { createRoot } from "react-dom/client";
+import { AgencyPosterPost } from "../concepts/AgencyPosterPost";
 import { BrandOverlayPost } from "../concepts/BrandOverlayPost";
 import { EditorialCardPost } from "../concepts/EditorialCardPost";
 import { ExamSchedulePost } from "../concepts/ExamSchedulePost";
@@ -26,6 +27,7 @@ import type { ConceptRenderProps } from "../types";
 import { StudioEditorApp } from "./StudioEditorApp";
 
 const EDITOR_COMPOSITIONS: Record<string, React.FC<ConceptRenderProps>> = {
+  AgencyPosterPost,
   EditorialCardPost,
   ExamSchedulePost,
   BrandOverlayPost,

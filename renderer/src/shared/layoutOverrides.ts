@@ -52,6 +52,51 @@ export type OverlayMode = "themed" | "clean";
 export type LogoToneOverride = "auto" | "light" | "dark";
 export type FontPreset = "modern" | "poster" | "editorial";
 export type DesignVariant = "top_hero" | "split_left" | "center_stage" | "bottom_band";
+export type AgencyMode = "vision_layout" | "ai_full_art";
+export type FooterStyle =
+  | "centered_emblem"
+  | "solid_bar"
+  | "floating_pill"
+  | "minimal_transparent";
+export type ScrimDirection = "top" | "bottom" | "left" | "right" | "radial" | "none";
+
+export interface FreeLayoutTextBox {
+  x_pct: number;
+  y_pct: number;
+  width_pct: number;
+  align: "left" | "center" | "right";
+}
+
+export interface FreeLayoutPalette {
+  text_color: string;
+  accent_color: string;
+  badge_bg: string;
+  badge_text: string;
+  footer_tone: "dark" | "light";
+}
+
+export interface FreeLayoutScrim {
+  direction: ScrimDirection;
+  opacity: number;
+  color: string;
+}
+
+export interface SubjectAvoidBox {
+  x_pct: number;
+  y_pct: number;
+  width_pct: number;
+  height_pct: number;
+  label?: string;
+}
+
+export interface FreeLayoutSpec {
+  text_box: FreeLayoutTextBox;
+  palette: FreeLayoutPalette;
+  scrim: FreeLayoutScrim;
+  subject_avoid_boxes?: SubjectAvoidBox[];
+  confidence?: number;
+  reasoning_tr?: string;
+}
 
 export interface LayoutOverrides {
   version: 1;
@@ -62,6 +107,10 @@ export interface LayoutOverrides {
   logoTone?: LogoToneOverride;
   fontPreset?: FontPreset;
   designVariant?: DesignVariant;
+  agencyMode?: AgencyMode;
+  artPreset?: string;
+  footerStyle?: FooterStyle;
+  freeLayout?: FreeLayoutSpec;
   photoCrop?: Partial<PhotoCropOverride>;
   blocks?: Partial<Record<EditableBlockId, Partial<BlockTransformOverride>>>;
 }

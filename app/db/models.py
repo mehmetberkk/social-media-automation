@@ -300,6 +300,8 @@ OverlayMode = Literal["themed", "clean"]
 LogoToneOverride = Literal["auto", "light", "dark"]
 FontPreset = Literal["modern", "poster", "editorial"]
 DesignVariant = Literal["top_hero", "split_left", "center_stage", "bottom_band"]
+AgencyMode = Literal["vision_layout", "ai_full_art"]
+FooterStyle = Literal["centered_emblem", "solid_bar", "floating_pill", "minimal_transparent"]
 
 
 class LayoutOverrides(BaseModel):
@@ -315,6 +317,10 @@ class LayoutOverrides(BaseModel):
     logoTone: LogoToneOverride = "auto"
     fontPreset: FontPreset = "modern"
     designVariant: DesignVariant = "top_hero"
+    agencyMode: AgencyMode | None = None
+    artPreset: str | None = None
+    footerStyle: FooterStyle | None = None
+    freeLayout: dict[str, Any] | None = None
     photoCrop: PhotoCropOverride | None = None
     blocks: dict[EditableBlockId, BlockTransformOverride] = Field(default_factory=dict)
 
@@ -336,6 +342,10 @@ class LayoutOverrides(BaseModel):
             and self.logoTone == "auto"
             and self.fontPreset == "modern"
             and self.designVariant == "top_hero"
+            and self.agencyMode is None
+            and self.artPreset is None
+            and self.footerStyle is None
+            and self.freeLayout is None
         )
 
 

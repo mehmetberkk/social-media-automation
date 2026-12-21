@@ -46,6 +46,12 @@ from app.services.background_pool import (
     pick_next_background,
     sync_layout_overrides_with_background,
 )
+from app.services.media_probe import (
+    MediaProbeError,
+    compute_reel_duration_frames,
+    find_ffprobe_bin,
+    probe_video_metadata,
+)
 from app.services.visual_qa_service import check_job_media, persist_report
 from app.services.branch_service import get_branch
 from app.services.publisher import LocalPanelPublisher, build_job_export_dir
@@ -152,10 +158,10 @@ def validate_mp4_output(
     if not target.is_file() or target.stat().st_size == 0:
         raise RenderError(f"MP4 çıktı dosyası bulunamadı veya boş: {target}")
 
-    resolved_ffprobe = ffprobe_bin or shutil.which("ffprobe")
+    resolved_ffprobe = find_ffprobe_bin(explicit_bin=ffprobe_bin)
     if not resolved_ffprobe:
         raise RenderError(
-            "MP4 çıktı doğrulaması için 'ffprobe' ikilisi PATH içinde bulunamadı."
+            "MP4 çıktı doğrulaması için 'ffprobe' ikilisi PATH veya Remotion paketleri içinde bulunamadı."
         )
 
     cmd = [
@@ -384,6 +390,7 @@ class RemotionRenderer(RendererBackend):
         "effective_logo_path",
     )
     _SHARED_ASSET_KEYS: tuple[str, ...] = (
+        "source_video_path",
         "base_image_path",
         "background_asset_path",
         "background_image",
@@ -460,6 +467,39 @@ class RemotionRenderer(RendererBackend):
 
         shared_params = staged.get("shared_params")
         if isinstance(shared_params, dict):
+            raw_source_video = shared_params.get("source_video_path")
+            if isinstance(raw_source_video, (str, Path)) and str(raw_source_video).strip():
+                source_local = self._resolve_local_file(raw_source_video)
+                if source_local is not None:
+                    try:
+                        meta = probe_video_metadata(
+                            source_local,
+                            renderer_dir=self.renderer_dir,
+                        )
+                    except MediaProbeError:
+                        meta = None
+                    if meta is not None:
+                        raw_include_outro = shared_params.get("include_outro", True)
+                        include_outro = (
+                            raw_include_outro
+                            if isinstance(raw_include_outro, bool)
+                            else str(raw_include_outro).strip().lower()
+                            not in ("false", "0", "no", "off")
+                        )
+                        main_frames, outro_frames, total_frames = compute_reel_duration_frames(
+                            meta.duration_seconds,
+                            include_outro=include_outro,
+                            fps=30,
+                        )
+                        shared_params.setdefault("source_video_duration_seconds", meta.duration_seconds)
+                        shared_params.setdefault("source_video_fps", meta.fps)
+                        shared_params.setdefault("source_video_width", meta.width)
+                        shared_params.setdefault("source_video_height", meta.height)
+                        shared_params.setdefault("source_video_has_audio", meta.has_audio)
+                        shared_params["main_duration_frames"] = main_frames
+                        shared_params["outro_duration_frames"] = outro_frames
+                        shared_params["duration_frames"] = total_frames
+
             for key in self._SHARED_ASSET_KEYS:
                 if key in shared_params:
                     shared_params[key] = stage_path_value(shared_params[key])
@@ -894,12 +934,33 @@ class RenderWorker:
             return
         job = ContentJob.from_row(row)
         variant = _extract_explicit_design_variant(job.layout_overrides_json)
+        agency_mode: str | None = None
+        free_layout: dict[str, Any] | None = None
+        if batch.concept_code == "agency_poster_post":
+            ov_obj: dict[str, Any] = {}
+            try:
+                loaded_ov = json.loads(job.layout_overrides_json or "{}")
+                if isinstance(loaded_ov, dict):
+                    ov_obj = loaded_ov
+            except json.JSONDecodeError:
+                ov_obj = {}
+            effective_shared = (
+                job.generated_props.get("shared_params")
+                if isinstance(job.generated_props.get("shared_params"), dict)
+                else batch.shared_params
+            )
+            raw_mode = ov_obj.get("agencyMode") or effective_shared.get("agency_mode") or "vision_layout"
+            agency_mode = raw_mode if raw_mode in ("vision_layout", "ai_full_art") else "vision_layout"
+            if isinstance(ov_obj.get("freeLayout"), dict):
+                free_layout = ov_obj["freeLayout"]
 
         report = check_job_media(
             target_path,
             template.media_type.value,
             variant,
             background_path=job.background_image_path,
+            agency_mode=agency_mode,
+            free_layout=free_layout,
         )
         persist_report(conn, job_id, report)
 

@@ -1531,6 +1531,8 @@ _GEMINI_UNSUPPORTED_SCHEMA_KEYS: frozenset[str] = frozenset(
         "$ref",
         "default",
         "title",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
     }
 )
 

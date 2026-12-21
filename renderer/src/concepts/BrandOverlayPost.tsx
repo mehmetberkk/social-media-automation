@@ -34,12 +34,13 @@ function hexToRgba(hex: string, alpha: number): string {
 function getHeadlineFontSize(len: number, compact = false): number {
   if (compact) {
     if (len <= 26) return 60;
-    if (len <= 48) return 48;
+    if (len <= 44) return 48;
     return 40;
   }
-  if (len <= 28) return 80;
-  if (len <= 52) return 66;
-  return 52;
+  if (len <= 26) return 78;
+  if (len <= 42) return 62;
+  if (len <= 56) return 54;
+  return 48;
 }
 
 function getSubheadlineFontSize(len: number, compact = false): number {
@@ -119,6 +120,10 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
     .trim()
     .slice(0, 80);
   const subheadline = (text_fields?.subheadline || "").trim().slice(0, 140);
+  const badgeText = (
+    (text_fields?.badge_text || "").trim() ||
+    getStringParam(shared_params, "date_badge").trim()
+  );
 
   const phone = (brand_props.phone_primary || brand_props.phone || "").trim();
   const webUrl = (brand_props.application_url || "").trim();
@@ -168,6 +173,38 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
       ? "255, 212, 0"
       : "246, 248, 252";
 
+  const renderBadge = (extraStyle?: React.CSSProperties) => {
+    if (!showTextOverlay || !badgeText) return null;
+    return (
+      <div
+        data-editor-block="badge_text"
+        style={{
+          ...computeBlockStyle(overrides, "badge_text"),
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: isYellowTheme ? NAVY : RED,
+          color: "#FFFFFF",
+          fontFamily: OSWALD_FONT_STACK,
+          fontSize: 22,
+          fontWeight: 800,
+          letterSpacing: 1.0,
+          textTransform: "uppercase",
+          whiteSpace: "nowrap",
+          maxWidth: "100%",
+          padding: "8px 22px",
+          borderRadius: 999,
+          border: "1px solid rgba(255, 255, 255, 0.22)",
+          boxShadow: "0 8px 20px rgba(0, 0, 0, 0.24)",
+          lineHeight: 1.1,
+          ...extraStyle,
+        }}
+      >
+        {badgeText}
+      </div>
+    );
+  };
+
   const renderHeadline = (
     align: "center" | "left",
     compact = false,
@@ -185,12 +222,13 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
           fontFamily: headlineFontFamily,
           fontSize: getHeadlineFontSize(headline.length, compact),
           fontWeight: isPosterOrEditorial ? 800 : 900,
-          lineHeight: 1.05,
+          lineHeight: 1.12,
           letterSpacing: isPosterOrEditorial ? 0.6 : -0.4,
           textTransform: "uppercase",
           textShadow: headlineTextShadow,
           overflowWrap: "anywhere",
           wordBreak: "break-word",
+          textWrap: "balance" as React.CSSProperties["textWrap"],
           boxSizing: "border-box",
         }}
       >
@@ -257,10 +295,10 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
           padding: compact ? "8px 18px" : "10px 24px",
           borderRadius: 999,
           backgroundColor: isNavyTheme
-            ? "rgba(7, 26, 82, 0.90)"
+            ? "rgba(7, 26, 82, 0.88)"
             : "rgba(7, 26, 82, 0.94)",
-          border: `2px solid ${YELLOW}`,
-          boxShadow: "0 8px 20px rgba(0, 0, 0, 0.25)",
+          border: "1px solid rgba(255, 212, 0, 0.36)",
+          boxShadow: "0 8px 20px rgba(0, 0, 0, 0.22)",
           boxSizing: "border-box",
         }}
       >
@@ -375,7 +413,7 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
         )}
       </div>
 
-      {/* Optional themed veil and variant-specific readability scrims (zIndex: 1) */}
+      {/* Readability scrims for BOTH themed and clean modes (zIndex: 1) */}
       {overlayMode === "themed" ? (
         <div
           style={{
@@ -388,7 +426,7 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
         />
       ) : null}
 
-      {overlayMode === "themed" && designVariant === "top_hero" ? (
+      {designVariant === "top_hero" ? (
         <>
           <div
             style={{
@@ -396,9 +434,9 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
               top: 0,
               left: 0,
               right: 0,
-              height: 460,
+              height: overlayMode === "themed" ? 480 : 410,
               zIndex: 1,
-              background: `linear-gradient(180deg, rgba(${scrimBaseRgb}, 0.88) 0%, rgba(${scrimBaseRgb}, 0.48) 64%, rgba(${scrimBaseRgb}, 0) 100%)`,
+              background: `linear-gradient(180deg, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.90 : 0.72}) 0%, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.52 : 0.34}) 60%, rgba(${scrimBaseRgb}, 0) 100%)`,
               pointerEvents: "none",
             }}
           />
@@ -408,37 +446,51 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
               bottom: 0,
               left: 0,
               right: 0,
-              height: 360,
+              height: overlayMode === "themed" ? 390 : 340,
               zIndex: 1,
-              background: `linear-gradient(0deg, rgba(${scrimBaseRgb}, 0.88) 0%, rgba(${scrimBaseRgb}, 0.44) 64%, rgba(${scrimBaseRgb}, 0) 100%)`,
+              background: `linear-gradient(0deg, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.90 : 0.78}) 0%, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.48 : 0.32}) 60%, rgba(${scrimBaseRgb}, 0) 100%)`,
               pointerEvents: "none",
             }}
           />
         </>
       ) : null}
 
-      {overlayMode === "themed" && designVariant === "split_left" ? (
-        <div
-          style={{
-            position: "absolute",
-            top: 0,
-            bottom: 0,
-            left: 0,
-            width: "64%",
-            zIndex: 1,
-            background: `linear-gradient(90deg, rgba(${scrimBaseRgb}, 0.90) 0%, rgba(${scrimBaseRgb}, 0.72) 76%, rgba(${scrimBaseRgb}, 0) 100%)`,
-            pointerEvents: "none",
-          }}
-        />
+      {designVariant === "split_left" ? (
+        <>
+          <div
+            style={{
+              position: "absolute",
+              top: 0,
+              bottom: 0,
+              left: 0,
+              width: "66%",
+              zIndex: 1,
+              background: `linear-gradient(90deg, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.92 : 0.80}) 0%, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.74 : 0.56}) 74%, rgba(${scrimBaseRgb}, 0) 100%)`,
+              pointerEvents: "none",
+            }}
+          />
+          <div
+            style={{
+              position: "absolute",
+              bottom: 0,
+              left: 0,
+              right: 0,
+              height: 260,
+              zIndex: 1,
+              background: `linear-gradient(0deg, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.84 : 0.66}) 0%, rgba(${scrimBaseRgb}, 0) 100%)`,
+              pointerEvents: "none",
+            }}
+          />
+        </>
       ) : null}
 
-      {overlayMode === "themed" && designVariant === "center_stage" ? (
+      {designVariant === "center_stage" ? (
         <div
           style={{
             position: "absolute",
             inset: 0,
             zIndex: 1,
-            background: `radial-gradient(circle at 50% 48%, rgba(${scrimBaseRgb}, 0.78) 0%, rgba(${scrimBaseRgb}, 0.45) 58%, rgba(${scrimBaseRgb}, 0.68) 100%)`,
+            background: `linear-gradient(180deg, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.72 : 0.50}) 0%, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.52 : 0.36}) 50%, rgba(${scrimBaseRgb}, ${overlayMode === "themed" ? 0.88 : 0.74}) 100%)`,
             pointerEvents: "none",
           }}
         />
@@ -464,10 +516,11 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
-              gap: 18,
+              gap: 16,
               flexShrink: 0,
             }}
           >
+            {renderBadge()}
             {renderHeadline("center", false, 940)}
             {renderSubheadline("center", false, 880)}
           </div>
@@ -505,10 +558,11 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "flex-start",
-                gap: 20,
+                gap: 18,
                 paddingTop: 18,
               }}
             >
+              {renderBadge()}
               {renderHeadline("left", true, 520)}
               {renderSubheadline("left", true, 520)}
             </div>
@@ -531,18 +585,19 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
             alignItems: "center",
           }}
         >
-          <div style={{ minHeight: 32 }} />
-
           <div
             style={{
               width: "100%",
+              flex: 1,
               maxWidth: 820,
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
-              gap: 24,
+              justifyContent: "center",
+              gap: 22,
             }}
           >
+            {renderBadge()}
             {renderHeadline("center", false, 820)}
             {renderSubheadline("center", false, 780)}
           </div>
@@ -553,42 +608,58 @@ export const BrandOverlayPost: React.FC<ConceptRenderProps> = ({
 
       {/* DESIGN VARIANT 4: BOTTOM BAND */}
       {designVariant === "bottom_band" ? (
-        <div
-          style={{
-            position: "absolute",
-            left: 0,
-            right: 0,
-            bottom: 0,
-            minHeight: "40%",
-            maxHeight: "48%",
-            zIndex: 10,
-            backgroundColor: hexToRgba(palette.background, 0.94),
-            borderTop: `6px solid ${isYellowTheme ? RED : YELLOW}`,
-            padding: "28px 60px 60px 60px",
-            display: "flex",
-            flexDirection: "column",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 16,
-            boxSizing: "border-box",
-            boxShadow: "0 -12px 32px rgba(0, 0, 0, 0.25)",
-          }}
-        >
+        <>
           <div
             style={{
-              width: "100%",
+              position: "absolute",
+              top: 60,
+              left: 60,
+              right: 60,
+              zIndex: 10,
               display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              gap: 14,
+              justifyContent: "flex-end",
             }}
           >
-            {renderHeadline("center", true, 920)}
-            {renderSubheadline("center", true, 880)}
+            {renderBadge()}
           </div>
 
-          {renderFooterLogo("center", true, true)}
-        </div>
+          <div
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 0,
+              minHeight: "40%",
+              maxHeight: "52%",
+              zIndex: 10,
+              backgroundColor: hexToRgba(palette.background, 0.95),
+              borderTop: `6px solid ${isYellowTheme ? RED : YELLOW}`,
+              padding: "26px 60px 60px 60px",
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 16,
+              boxSizing: "border-box",
+              boxShadow: "0 -12px 32px rgba(0, 0, 0, 0.28)",
+            }}
+          >
+            <div
+              style={{
+                width: "100%",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 14,
+              }}
+            >
+              {renderHeadline("center", true, 920)}
+              {renderSubheadline("center", true, 880)}
+            </div>
+
+            {renderFooterLogo("center", true, true)}
+          </div>
+        </>
       ) : null}
     </AbsoluteFill>
   );

@@ -577,6 +577,7 @@ def test_sync_four_pilot_manifests_from_templates_dir_is_idempotent(
     assert first_sync.errors == []
     assert first_sync.deactivated_codes == []
     assert {record.code for record in first_sync.synced} == {
+        "agency_poster_post",
         "brand_overlay_post",
         "editorial_card_post",
         "exam_schedule_post",
@@ -586,7 +587,7 @@ def test_sync_four_pilot_manifests_from_templates_dir_is_idempotent(
 
     second_sync = sync_templates(db_conn, TEMPLATES_DIR)
     assert second_sync.errors == []
-    assert len(list_templates(db_conn)) == 5
+    assert len(list_templates(db_conn)) == 6
 
     overlay = get_template(db_conn, "brand_overlay_post")
     assert overlay.media_type == MediaType.POST

@@ -15,6 +15,7 @@ RENDERER_DIR = BASE_DIR / "renderer"
 LOGOS_DIR = DATA_DIR / "assets" / "logos"
 BACKGROUNDS_DIR = DATA_DIR / "assets" / "backgrounds"
 PREVIEWS_DIR = DATA_DIR / "assets" / "previews"
+STYLE_REFERENCES_DIR = DATA_DIR / "assets" / "style_references"
 AI_DRAFTS_DIR = DATA_DIR / "tmp" / "ai_drafts"
 DB_PATH = DATA_DIR / "studio.db"
 
@@ -193,6 +194,7 @@ def ensure_directories(settings: Settings | None = None) -> None:
         LOGOS_DIR,
         BACKGROUNDS_DIR,
         PREVIEWS_DIR,
+        STYLE_REFERENCES_DIR,
         active.ai_drafts_dir,
         active.db_path.parent,
         active.exports_dir,

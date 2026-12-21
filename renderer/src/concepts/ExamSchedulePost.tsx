@@ -4,6 +4,7 @@ import { BranchLogoLockup } from "../shared/BranchLogoLockup";
 import { SafeZone } from "../shared/SafeZone";
 import {
   CAVEAT_FONT_STACK,
+  LOCAL_FONT_STACK,
   OSWALD_FONT_STACK,
   resolveFontFamily,
 } from "../shared/fonts";
@@ -33,23 +34,19 @@ const NAVY_DARK = "#071A52";
 
 const DEFAULT_FALLBACK_SECTIONS: ScheduleSection[] = [
   {
-    title: "2027 MSÜ",
+    title: "2026 MSÜ",
     rows: [
-      { label: "Başvuru Tarihi", date: "13 OCAK - 10 ŞUBAT 2027" },
-      { label: "Sınav Tarihi", date: "27 MART 2027" },
+      { label: "Başvuru Tarihi", date: "02 OCAK - 27 OCAK 2026" },
+      { label: "Sınav Tarihi", date: "01 MART 2026" },
     ],
   },
   {
-    title: "2027 YKS",
+    title: "2026 YKS",
     rows: [
-      { label: "Başvuru Tarihi", date: "4 ŞUBAT - 2 MART 2027" },
-      { label: "TYT Tarihi", date: "19 HAZİRAN CUMARTESİ 2027" },
-      { label: "AYT Tarihi", date: "20 HAZİRAN PAZAR 2027" },
+      { label: "Başvuru Tarihi", date: "06 ŞUBAT - 02 MART 2026" },
+      { label: "TYT Oturumu", date: "20 HAZİRAN 2026" },
+      { label: "AYT Oturumu", date: "21 HAZİRAN 2026" },
     ],
-  },
-  {
-    title: "YKS SONUÇ",
-    rows: [{ label: "Sonuç Tarihi", date: "27 TEMMUZ 2027" }],
   },
 ];
 
@@ -544,6 +541,59 @@ function splitHeadlineTokens(
   }));
 }
 
+function normalizeTitleTokens(raw: string): string[] {
+  return raw
+    .replace(/İ/g, "i")
+    .replace(/I/g, "ı")
+    .toLowerCase()
+    .replace(/[^a-z0-9ğüşıöç]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function getEffectiveSectionTitle(
+  sectionTitle: string,
+  mainHeadline: string
+): string | null {
+  const trimmedSection = sectionTitle.trim();
+  if (!trimmedSection) return null;
+  const secTokens = normalizeTitleTokens(trimmedSection);
+  const headTokens = new Set(normalizeTitleTokens(mainHeadline));
+  if (secTokens.length === 0) return null;
+
+  const overlapCount = secTokens.filter((t) => headTokens.has(t)).length;
+  const overlapRatio = overlapCount / secTokens.length;
+
+  // If the section header mostly repeats the main headline (e.g. "2026 TYT • AYT DENEME TAKVİMİ" vs "2026 DENEME TAKVİMİ")
+  if (overlapRatio >= 0.45 && headTokens.size > 0) {
+    const rawParts = trimmedSection.split(/\s+/);
+    const kept: string[] = [];
+    for (const w of rawParts) {
+      if (/^[•·|]$/.test(w)) {
+        if (kept.length > 0 && kept[kept.length - 1] !== "•") {
+          kept.push("•");
+        }
+        continue;
+      }
+      const cleaned = normalizeTitleTokens(w);
+      if (cleaned.length > 0 && cleaned.some((tok) => !headTokens.has(tok))) {
+        kept.push(w);
+      }
+    }
+    while (kept.length > 0 && /^[•·|\-–—]$/.test(kept[0])) kept.shift();
+    while (kept.length > 0 && /^[•·|\-–—]$/.test(kept[kept.length - 1])) kept.pop();
+    const uniqueWords = kept.join(" ").trim();
+
+    if (!uniqueWords) {
+      return null;
+    }
+    return uniqueWords.toLocaleUpperCase("tr-TR").includes("OTURUM")
+      ? uniqueWords
+      : `${uniqueWords} OTURUMLARI`;
+  }
+  return trimmedSection;
+}
+
 function isDetailRow(label: string): boolean {
   return /sınıf|hedef|detay|açıklama|kapsam|katılım|not/i.test(label);
 }
@@ -608,7 +658,11 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
   const grainFilterId = `exam-grain-${uid}`;
   const halftoneId = `exam-halftone-${uid}`;
 
-  const headline = (text_fields.headline || "BURSLULUK SINAVI").trim();
+  const headline = (text_fields.headline || "DENEME SINAV TAKVİMİ").trim();
+  const badgeText = (
+    (text_fields.badge_text || "").trim() ||
+    getStringParam(shared_params, "date_badge").trim()
+  );
   const allSections = resolveScheduleSections(props, headline);
 
   // Extract optional target-class / detail row if single-section poster mode
@@ -653,7 +707,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
       ? brandTaglineRaw
       : undefined);
 
-  const phoneRaw = (brand_props.phone || "").trim();
+  const phoneRaw = (brand_props.phone_primary || brand_props.phone || "").trim();
   const appUrlRaw = (brand_props.application_url || "").trim();
   const hasContactBox = showContactStrip && Boolean(phoneRaw || appUrlRaw);
 
@@ -676,15 +730,24 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
     ? `linear-gradient(170deg, #E72633 0%, ${TICKET_RED} 55%, #B6131E 100%)`
     : isYellowTheme
       ? "linear-gradient(170deg, #0E2A78 0%, #071A52 60%, #041038 100%)"
-      : `linear-gradient(170deg, #0E2A78 0%, #071A52 58%, #051340 100%)`;
+      : "linear-gradient(170deg, #0E2A78 0%, #071A52 58%, #051340 100%)";
 
-  const notchFillColor = isCleanOverlay ? "rgba(7, 26, 82, 0.45)" : palette.background;
+  const sectionCardBg = isNavyTheme
+    ? "rgba(7, 26, 82, 0.34)"
+    : "rgba(255, 255, 255, 0.08)";
+  const sectionCardBorder = "1px solid rgba(255, 255, 255, 0.16)";
+  const zebraRowOddBg = isNavyTheme
+    ? "rgba(255, 255, 255, 0.13)"
+    : "rgba(255, 255, 255, 0.11)";
+  const zebraRowEvenBg = isNavyTheme
+    ? "rgba(7, 26, 82, 0.18)"
+    : "rgba(255, 255, 255, 0.04)";
   const detailTextBg = isCleanOverlay
     ? isNavyTheme
-      ? "rgba(7, 26, 82, 0.72)"
+      ? "rgba(7, 26, 82, 0.80)"
       : isYellowTheme
-        ? "rgba(255, 212, 0, 0.88)"
-        : "rgba(246, 248, 252, 0.88)"
+        ? "rgba(255, 212, 0, 0.92)"
+        : "rgba(246, 248, 252, 0.92)"
     : "transparent";
 
   return (
@@ -723,15 +786,15 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
           background: isCleanOverlay
             ? effectiveLayout === "bottom_band"
               ? isNavyTheme
-                ? "linear-gradient(180deg, rgba(7, 26, 82, 0.08) 0%, rgba(7, 26, 82, 0.32) 48%, rgba(4, 15, 52, 0.78) 100%)"
+                ? "linear-gradient(180deg, rgba(4, 14, 48, 0.16) 0%, rgba(7, 26, 82, 0.42) 50%, rgba(4, 15, 52, 0.88) 100%)"
                 : isYellowTheme
-                  ? "linear-gradient(180deg, rgba(255, 212, 0, 0.06) 0%, rgba(255, 212, 0, 0.28) 50%, rgba(255, 212, 0, 0.78) 100%)"
-                  : "linear-gradient(180deg, rgba(246, 248, 252, 0.06) 0%, rgba(246, 248, 252, 0.30) 50%, rgba(246, 248, 252, 0.82) 100%)"
+                  ? "linear-gradient(180deg, rgba(255, 212, 0, 0.08) 0%, rgba(255, 212, 0, 0.36) 50%, rgba(255, 212, 0, 0.88) 100%)"
+                  : "linear-gradient(180deg, rgba(246, 248, 252, 0.10) 0%, rgba(246, 248, 252, 0.38) 50%, rgba(246, 248, 252, 0.90) 100%)"
               : isNavyTheme
-                ? "linear-gradient(180deg, rgba(7, 26, 82, 0.28) 0%, rgba(7, 26, 82, 0.16) 45%, rgba(4, 15, 52, 0.48) 100%)"
+                ? "linear-gradient(180deg, rgba(4, 14, 48, 0.56) 0%, rgba(7, 26, 82, 0.34) 42%, rgba(4, 15, 52, 0.80) 100%)"
                 : isYellowTheme
-                  ? "linear-gradient(180deg, rgba(255, 212, 0, 0.24) 0%, rgba(255, 212, 0, 0.12) 45%, rgba(255, 212, 0, 0.42) 100%)"
-                  : "linear-gradient(180deg, rgba(246, 248, 252, 0.26) 0%, rgba(246, 248, 252, 0.14) 45%, rgba(246, 248, 252, 0.46) 100%)"
+                  ? "linear-gradient(180deg, rgba(255, 212, 0, 0.36) 0%, rgba(255, 212, 0, 0.22) 45%, rgba(255, 212, 0, 0.72) 100%)"
+                  : "linear-gradient(180deg, rgba(246, 248, 252, 0.42) 0%, rgba(246, 248, 252, 0.26) 45%, rgba(246, 248, 252, 0.84) 100%)"
             : bgAssetSrc
               ? isNavyTheme
                 ? "linear-gradient(160deg, rgba(7, 26, 82, 0.84) 0%, rgba(7, 26, 82, 0.70) 52%, rgba(4, 15, 52, 0.90) 100%)"
@@ -854,8 +917,8 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
         format="post"
         style={{
           zIndex: 10,
-          paddingTop: 60,
-          paddingBottom: 60,
+          paddingTop: 64,
+          paddingBottom: 56,
           paddingLeft: 60,
           paddingRight: 60,
           justifyContent:
@@ -865,7 +928,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
                 ? "flex-start"
                 : "space-between",
           alignItems: "center",
-          gap: isDenseMultiSection ? 16 : 22,
+          gap: isDenseMultiSection ? 22 : 24,
           fontFamily: baseFontFamily,
         }}
       >
@@ -893,35 +956,56 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
               width: "100%",
               background: ticketGradient,
               borderRadius: 28,
-              border: isCleanOverlay
-                ? "1.5px solid rgba(255, 255, 255, 0.24)"
-                : "none",
+              border: `1.5px solid ${isNavyTheme ? "rgba(255, 212, 0, 0.30)" : "rgba(255, 212, 0, 0.42)"}`,
               boxShadow: isNavyTheme
-                ? "0 26px 56px rgba(0, 5, 28, 0.55), inset 0 1.5px 0 rgba(255, 255, 255, 0.28)"
-                : "0 22px 46px rgba(7, 26, 82, 0.28), inset 0 1.5px 0 rgba(255, 255, 255, 0.3)",
+                ? "0 26px 56px rgba(0, 5, 28, 0.58), inset 0 1.5px 0 rgba(255, 255, 255, 0.28)"
+                : "0 22px 46px rgba(7, 26, 82, 0.30), inset 0 1.5px 0 rgba(255, 255, 255, 0.26)",
               display: "flex",
               flexDirection: "column",
               overflow: "hidden",
               position: "relative",
             }}
           >
-            {/* Ticket Upper Half: Main Exam Title */}
+            {/* Ticket Upper Half: Optional Badge + Main Exam Title */}
             {showTextOverlay ? (
               <div
                 data-editor-block="headline"
                 style={{
                   padding: isDenseMultiSection
-                    ? "28px 44px 20px"
-                    : "40px 44px 28px",
+                    ? "28px 40px 18px"
+                    : "38px 44px 26px",
                   display: "flex",
                   flexDirection: "column",
                   alignItems: "center",
                   justifyContent: "center",
-                  gap: 10,
+                  gap: 12,
                   textAlign: "center",
                   ...computeBlockStyle(overrides, "headline"),
                 }}
               >
+                {badgeText ? (
+                  <div
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: isNavyTheme ? NAVY_DARK : TICKET_YELLOW,
+                      color: isNavyTheme ? TICKET_YELLOW : NAVY_DARK,
+                      fontFamily: OSWALD_FONT_STACK,
+                      fontSize: 20,
+                      fontWeight: 800,
+                      letterSpacing: 1.0,
+                      textTransform: "uppercase",
+                      padding: "6px 20px",
+                      borderRadius: 999,
+                      border: `1px solid ${isNavyTheme ? "rgba(255, 212, 0, 0.45)" : "rgba(255, 255, 255, 0.55)"}`,
+                      boxShadow: "0 6px 16px rgba(0, 0, 0, 0.22)",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {badgeText}
+                  </div>
+                ) : null}
                 <div
                   style={{
                     fontFamily: headlineFontFamily,
@@ -952,37 +1036,27 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
               </div>
             ) : null}
 
-            {/* Perforated Ticket Cut (SVG Semicircles + Dashed Line) */}
+            {/* Perforated Ticket Cut (Clean Dashed Tear Line) */}
             {showTextOverlay ? (
               <div
                 style={{
                   width: "100%",
-                  height: 36,
+                  height: 22,
                   position: "relative",
                   flexShrink: 0,
+                  display: "flex",
+                  alignItems: "center",
+                  paddingInline: 32,
+                  boxSizing: "border-box",
                 }}
               >
-                <svg
-                  width="100%"
-                  height="36"
-                  viewBox="0 0 960 36"
-                  preserveAspectRatio="none"
-                  style={{ display: "block" }}
-                  aria-hidden="true"
-                >
-                  <line
-                    x1="28"
-                    y1="18"
-                    x2="932"
-                    y2="18"
-                    stroke="rgba(255, 255, 255, 0.58)"
-                    strokeWidth="3"
-                    strokeDasharray="12 10"
-                    strokeLinecap="round"
-                  />
-                  <circle cx="0" cy="18" r="18" fill={notchFillColor} />
-                  <circle cx="960" cy="18" r="18" fill={notchFillColor} />
-                </svg>
+                <div
+                  style={{
+                    width: "100%",
+                    height: 0,
+                    borderTop: "3px dashed rgba(255, 212, 0, 0.72)",
+                  }}
+                />
               </div>
             ) : null}
 
@@ -1073,57 +1147,74 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
                     width: "100%",
                   }}
                 >
-                  {ticketSections.map((section, secIdx) => (
+                  {ticketSections.map((section, secIdx) => {
+                    const effectiveSectionTitle = getEffectiveSectionTitle(
+                      section.title,
+                      headline
+                    );
+                    return (
                     <div
                       key={`${section.title}-${secIdx}`}
                       style={{
-                        backgroundColor: "rgba(7, 26, 82, 0.24)",
-                        border: "1px solid rgba(255, 255, 255, 0.22)",
-                        borderRadius: 14,
-                        padding: totalRows > 6 ? "10px 18px" : "12px 22px",
+                        backgroundColor: sectionCardBg,
+                        border: sectionCardBorder,
+                        borderRadius: 16,
+                        padding: totalRows > 6 ? "12px 18px" : "16px 20px",
                         display: "flex",
                         flexDirection: "column",
                         gap: totalRows > 6 ? 6 : 8,
+                        boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.08)",
                       }}
                     >
-                      <div
-                        style={{
-                          fontFamily: OSWALD_FONT_STACK,
-                          color: TICKET_YELLOW,
-                          fontSize: totalRows > 6 ? 22 : 26,
-                          fontWeight: 800,
-                          letterSpacing: 0.8,
-                          textTransform: "uppercase",
-                          borderBottom: "1px solid rgba(255, 212, 0, 0.35)",
-                          paddingBottom: 4,
-                        }}
-                      >
-                        {section.title}
-                      </div>
+                      {effectiveSectionTitle ? (
+                        <div
+                          style={{
+                            fontFamily: OSWALD_FONT_STACK,
+                            color: TICKET_YELLOW,
+                            fontSize: totalRows > 6 ? 20 : 23,
+                            fontWeight: 700,
+                            letterSpacing: 1.0,
+                            textTransform: "uppercase",
+                            borderBottom: "1px solid rgba(255, 212, 0, 0.30)",
+                            paddingBottom: 6,
+                            marginBottom: 2,
+                          }}
+                        >
+                          {effectiveSectionTitle}
+                        </div>
+                      ) : null}
                       {section.rows.map((row, rowIdx) => {
                         const dateUpper = row.date
                           .trim()
                           .toLocaleUpperCase("tr-TR");
                         const labelText = row.label.trim();
                         const rowFontSize =
-                          totalRows > 7 ? 18 : totalRows > 5 ? 20 : 22;
+                          totalRows > 7 ? 18 : totalRows > 5 ? 20 : 23;
+                        const isOdd = rowIdx % 2 === 0;
                         return (
                           <div
                             key={`${labelText}-${rowIdx}`}
                             style={{
                               display: "flex",
-                              alignItems: "baseline",
+                              alignItems: "center",
                               justifyContent: "space-between",
-                              gap: 14,
+                              gap: 16,
+                              backgroundColor: isOdd ? zebraRowOddBg : zebraRowEvenBg,
+                              borderRadius: 10,
+                              padding: totalRows > 6 ? "8px 14px" : "11px 16px",
+                              border: "1px solid rgba(255, 255, 255, 0.08)",
                             }}
                           >
                             {labelText ? (
                               <span
                                 style={{
-                                  color: "rgba(255, 255, 255, 0.94)",
+                                  color: "#FFFFFF",
                                   fontSize: rowFontSize - 1,
                                   fontWeight: 700,
-                                  flexShrink: 0,
+                                  flex: 1,
+                                  minWidth: 0,
+                                  lineHeight: 1.25,
+                                  overflowWrap: "break-word",
                                 }}
                               >
                                 {labelText}
@@ -1135,9 +1226,11 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
                                 color: TICKET_YELLOW,
                                 fontSize: rowFontSize + 1,
                                 fontWeight: 800,
-                                letterSpacing: 0.4,
+                                letterSpacing: 0.5,
                                 textAlign: labelText ? "right" : "center",
-                                flex: 1,
+                                flexShrink: labelText ? 0 : 1,
+                                whiteSpace: labelText && dateUpper.length <= 28 ? "nowrap" : "normal",
+                                fontVariantNumeric: "tabular-nums",
                                 overflowWrap: "anywhere",
                               }}
                             >
@@ -1147,7 +1240,8 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
                         );
                       })}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1219,26 +1313,25 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
                 alignItems: "center",
                 justifyContent: "center",
                 gap: 18,
-                padding: "12px 26px",
-                borderRadius: 16,
-                border: isNavyTheme
-                  ? "2px solid rgba(255, 212, 0, 0.72)"
-                  : "2px solid rgba(7, 26, 82, 0.28)",
+                padding: "12px 28px",
+                borderRadius: 999,
+                border: `1.5px solid ${isNavyTheme ? "rgba(255, 212, 0, 0.48)" : "rgba(7, 26, 82, 0.24)"}`,
                 backgroundColor: isNavyTheme
-                  ? "rgba(255, 255, 255, 0.08)"
-                  : "rgba(255, 255, 255, 0.85)",
+                  ? "rgba(7, 26, 82, 0.92)"
+                  : "rgba(255, 255, 255, 0.94)",
                 boxShadow: isNavyTheme
-                  ? "0 10px 26px rgba(0, 5, 28, 0.35)"
-                  : "0 8px 20px rgba(7, 26, 82, 0.08)",
+                  ? "0 10px 26px rgba(0, 5, 28, 0.40)"
+                  : "0 8px 20px rgba(7, 26, 82, 0.14)",
               }}
             >
               <span
                 style={{
-                  fontFamily: CAVEAT_FONT_STACK,
-                  fontSize: 32,
+                  fontFamily: LOCAL_FONT_STACK,
+                  fontSize: 22,
                   fontWeight: 700,
+                  letterSpacing: 0.2,
                   color: isNavyTheme ? TICKET_YELLOW : TICKET_RED,
-                  lineHeight: 1.1,
+                  lineHeight: 1.2,
                 }}
               >
                 Başvuru için Hemen Bizi Arayın!
@@ -1285,8 +1378,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
             alignItems: "center",
             width: "100%",
             flexShrink: 0,
-            marginTop:
-              effectiveLayout === "top_hero" && !explicitDetail ? "auto" : 0,
+            paddingTop: 6,
             ...computeBlockStyle(overrides, "footer_logo"),
           }}
         >
@@ -1294,7 +1386,7 @@ export const ExamSchedulePost: React.FC<ConceptRenderProps> = (props) => {
             branch={brand_props}
             tone={resolvedLogoTone}
             corporateTitle={corporateTitleOverride}
-            logoMaxHeight={isDenseMultiSection ? 78 : 94}
+            logoMaxHeight={isDenseMultiSection ? 82 : 94}
           />
         </div>
       </SafeZone>

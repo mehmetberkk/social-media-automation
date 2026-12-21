@@ -65,13 +65,24 @@ from app.routes.dashboard import (
     query_dashboard_cards,
     resolve_job_folder_target,
 )
-from app.services import background_pool, visual_qa_service
+from app.services import (
+    art_direction_service,
+    background_pool,
+    style_reference_service,
+    vision_layout_service,
+    visual_qa_service,
+)
 from app.services.background_pool import (
     VALID_BACKGROUND_EXTENSIONS,
     bind_manual_background_for_job,
     is_background_compatible_with_variant,
     list_concept_backgrounds,
     parse_background_preset,
+)
+from app.services.media_probe import (
+    MediaProbeError,
+    compute_reel_duration_frames,
+    generate_synthetic_vertical_video,
 )
 from app.services.render_worker import RenderError
 from app.services.export_service import (
@@ -179,6 +190,10 @@ class ReelJobSettingsRequest(BaseModel):
     logo_tone: Literal["auto", "light", "dark"] | None = None
     font_preset: Literal["modern", "poster", "editorial"] | None = None
     selected_local_filename: str | None = None
+    overlay_style: Literal["minimal_bottom", "top_title_and_bottom", "frame_band"] | None = None
+    include_outro: bool | None = None
+    keep_original_audio: bool | None = None
+    auto_hide_top_title: bool | None = None
     enqueue: bool = False
 
 
@@ -545,6 +560,23 @@ def _serialize_batch_job(
         else None
     )
 
+    effective_shared = (
+        job.generated_props.get("shared_params")
+        if isinstance(job.generated_props.get("shared_params"), dict)
+        else batch.shared_params
+    )
+    reel_overlay_settings: dict[str, Any] | None = None
+    if manifest.media_type == MediaType.REELS:
+        reel_overlay_settings = {
+            "overlay_style": str(effective_shared.get("overlay_style") or "minimal_bottom"),
+            "include_outro": bool(effective_shared.get("include_outro", True)),
+            "keep_original_audio": bool(effective_shared.get("keep_original_audio", True)),
+            "auto_hide_top_title": bool(effective_shared.get("auto_hide_top_title", True)),
+            "source_video_path": str(effective_shared.get("source_video_path") or ""),
+            "source_video_duration_seconds": effective_shared.get("source_video_duration_seconds"),
+            "duration_frames": effective_shared.get("duration_frames"),
+        }
+
     return {
         "id": job.id,
         "batch_id": job.batch_id,
@@ -563,6 +595,7 @@ def _serialize_batch_job(
         "background_image_path": job.background_image_path,
         "background_filename": bg_filename,
         "layout_overrides": parsed_overrides,
+        "reel_overlay_settings": reel_overlay_settings,
         "is_video": is_video_path(job.output_media_path),
         "warnings": warnings,
         "error_message": job.error_message,
@@ -918,16 +951,40 @@ def api_run_job_visual_qa(
             )
         media_type = manifest.media_type.value
         variant = None
+        overrides_obj: dict[str, Any] = {}
         try:
-            variant = (json.loads(job.layout_overrides_json or "{}") or {}).get("designVariant")
+            loaded_ov = json.loads(job.layout_overrides_json or "{}")
+            if isinstance(loaded_ov, dict):
+                overrides_obj = loaded_ov
+                variant = loaded_ov.get("designVariant")
         except (json.JSONDecodeError, AttributeError):
             variant = None
+
+        effective_shared = (
+            job.generated_props.get("shared_params")
+            if isinstance(job.generated_props.get("shared_params"), dict)
+            else batch.shared_params
+        )
+        agency_mode = None
+        free_layout = overrides_obj.get("freeLayout") if isinstance(overrides_obj.get("freeLayout"), dict) else None
+        if batch.concept_code == "agency_poster_post":
+            raw_mode = overrides_obj.get("agencyMode") or effective_shared.get("agency_mode") or "vision_layout"
+            agency_mode = raw_mode if raw_mode in ("vision_layout", "ai_full_art") else "vision_layout"
 
         if media_type != "POST":
             report = visual_qa_service.check_job_media(media_path, media_type, variant)
         elif mode == "vision":
             try:
-                report = visual_qa_service.run_vision_check(media_path, variant)
+                report = visual_qa_service.run_vision_check(
+                    media_path,
+                    variant,
+                    agency_mode=agency_mode,
+                    expected_headline=(
+                        str(job.text_fields.get("headline") or effective_shared.get("shared_headline") or "")
+                        or None
+                    ),
+                    settings=ctx.settings,
+                )
             except visual_qa_service.VisualQAVisionError as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
         else:
@@ -936,6 +993,8 @@ def api_run_job_visual_qa(
                 media_type,
                 variant,
                 background_path=job.background_image_path,
+                agency_mode=agency_mode,
+                free_layout=free_layout,
             )
         visual_qa_service.persist_report(conn, job_id, report)
 
@@ -1185,6 +1244,10 @@ def _build_sample_preview_data(
                 val = branch.brand_tagline or "Türkiye’nin eğitim markası"
             elif field.name == "intro_banner_text":
                 val = "Hayallerine giden yolda seninleyiz!"
+            elif field.name == "overlay_title":
+                val = "2026 Yeni Dönem Duyurusu"
+            elif field.name == "caption_hook":
+                val = "Şubemizde yeni dönem kayıt fırsatları başladı!"
             elif field.name == "mid_quote_text":
                 val = "Bugün attığın her adım yarının büyük başarısını kurar."
             elif field.name == "mid_quote_author":
@@ -1362,13 +1425,43 @@ async def api_generate_template_sample_preview(
         if is_video_tpl:
             video_out = concept_preview_dir / "sample.mp4"
             poster_out = concept_preview_dir / "poster.jpg"
-            # 4 saniyelik hızlı örnek Reels (0-119 kare @ 30fps) + 45. kare poster
+            render_frame_range: str | None = "0-119"
+            if clean_code == "branded_reel_video":
+                sp = props.setdefault("shared_params", {})
+                if not str(sp.get("source_video_path") or "").strip():
+                    synth_path = (ctx.campaign_assets_dir / "sample_raw_vertical.mp4").resolve()
+                    try:
+                        if (
+                            getattr(renderer, "produces_real_media", True)
+                            and (not synth_path.is_file() or synth_path.stat().st_size == 0)
+                        ):
+                            generate_synthetic_vertical_video(
+                                synth_path,
+                                duration_seconds=3.0,
+                                width=1080,
+                                height=1920,
+                                fps=30,
+                            )
+                        if synth_path.is_file() and synth_path.stat().st_size > 0:
+                            sp["source_video_path"] = str(synth_path)
+                    except MediaProbeError:
+                        pass
+                main_f, outro_f, total_f = compute_reel_duration_frames(
+                    3.0,
+                    include_outro=bool(sp.get("include_outro", True)),
+                    fps=30,
+                )
+                sp["source_video_duration_seconds"] = 3.0
+                sp["main_duration_frames"] = main_f
+                sp["outro_duration_frames"] = outro_f
+                sp["duration_frames"] = total_f
+                render_frame_range = None
             renderer.render(
                 job=dummy_job,
                 template=tpl,
                 props=props,
                 output_path=video_out,
-                frame_range="0-119",
+                frame_range=render_frame_range,
             )
             renderer.render_still_frame(
                 job=dummy_job,
@@ -2130,14 +2223,56 @@ def api_update_reel_job_settings(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         with conn:
-            conn.execute(
-                """
-                UPDATE content_jobs
-                SET layout_overrides_json = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (new_overrides_json, now.isoformat(), job_id),
-            )
+            generated_props = dict(job.generated_props or {})
+            shared_props = dict(generated_props.get("shared_params") or batch.shared_params or {})
+            shared_changed = False
+            if payload.overlay_style is not None:
+                shared_props["overlay_style"] = payload.overlay_style
+                shared_changed = True
+            if payload.include_outro is not None:
+                shared_props["include_outro"] = payload.include_outro
+                shared_changed = True
+            if payload.keep_original_audio is not None:
+                shared_props["keep_original_audio"] = payload.keep_original_audio
+                shared_changed = True
+            if payload.auto_hide_top_title is not None:
+                shared_props["auto_hide_top_title"] = payload.auto_hide_top_title
+                shared_changed = True
+
+            if shared_changed:
+                raw_dur = shared_props.get("source_video_duration_seconds")
+                if isinstance(raw_dur, (int, float)) and raw_dur > 0:
+                    main_f, outro_f, total_f = compute_reel_duration_frames(
+                        float(raw_dur),
+                        include_outro=bool(shared_props.get("include_outro", True)),
+                        fps=manifest.fps or 30,
+                    )
+                    shared_props["main_duration_frames"] = main_f
+                    shared_props["outro_duration_frames"] = outro_f
+                    shared_props["duration_frames"] = total_f
+                generated_props["shared_params"] = shared_props
+                conn.execute(
+                    """
+                    UPDATE content_jobs
+                    SET layout_overrides_json = ?, generated_props_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_overrides_json,
+                        json.dumps(generated_props, ensure_ascii=False),
+                        now.isoformat(),
+                        job_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE content_jobs
+                    SET layout_overrides_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_overrides_json, now.isoformat(), job_id),
+                )
 
         if payload.enqueue:
             refreshed_row = conn.execute(
@@ -2304,6 +2439,14 @@ class AIBackgroundGenerateRequest(BaseModel):
     user_idea_tr: str = ""
     count: int = Field(default=1, ge=1, le=4)
     custom_prompt: str | None = None
+    agency_mode: Literal["vision_layout", "ai_full_art"] | None = None
+    art_preset: str | None = None
+    headline_tr: str | None = None
+    subtext_tr: str | None = None
+    brand_colors: list[str] | None = None
+    lock_brand_palette: bool = True
+    style_reference_ids: list[str] = Field(default_factory=list)
+    use_style_references: bool = False
 
 
 class AIBackgroundEditRequest(BaseModel):
@@ -2314,6 +2457,10 @@ class AIBackgroundEditRequest(BaseModel):
     concept_code: str
     layout: str
     theme: str
+    agency_mode: Literal["vision_layout", "ai_full_art"] | None = None
+    art_preset: str | None = None
+    brand_colors: list[str] | None = None
+    lock_brand_palette: bool = True
 
 
 class AISaveDraftToPoolRequest(BaseModel):
@@ -2356,10 +2503,23 @@ def api_generate_ai_backgrounds(
             user_idea_tr=payload.user_idea_tr,
             count=payload.count,
             custom_prompt=payload.custom_prompt,
+            agency_mode=payload.agency_mode,
+            art_preset=payload.art_preset,
+            headline_tr=payload.headline_tr,
+            subtext_tr=payload.subtext_tr,
+            brand_colors=payload.brand_colors,
+            lock_brand_palette=payload.lock_brand_palette,
+            style_reference_ids=payload.style_reference_ids,
+            use_style_references=payload.use_style_references,
+            style_references_dir=ctx.style_references_dir,
             settings=ctx.settings,
             drafts_dir=_resolve_ai_drafts_dir(ctx),
             templates_dir=ctx.templates_dir,
         )
+    except style_reference_service.StyleReferenceValidationError as exc:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+    except style_reference_service.StyleReferenceNotFoundError as exc:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
     except GoogleAIConfigError as exc:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
     except GoogleAIValidationError as exc:
@@ -2388,6 +2548,10 @@ def api_edit_ai_background(
             concept_code=payload.concept_code,
             layout=payload.layout,
             theme=payload.theme,
+            agency_mode=payload.agency_mode,
+            art_preset=payload.art_preset,
+            brand_colors=payload.brand_colors,
+            lock_brand_palette=payload.lock_brand_palette,
             settings=ctx.settings,
             drafts_dir=_resolve_ai_drafts_dir(ctx),
             templates_dir=ctx.templates_dir,
@@ -2457,3 +2621,253 @@ def api_save_ai_draft_to_pool(
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     return JSONResponse(content=saved)
+
+
+@router.get("/agency/presets")
+def api_get_agency_presets(
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """`agency_poster_post` için JSON tabanlı sanat yönetimi (art direction) stillerini döndürür."""
+    try:
+        presets = art_direction_service.list_art_direction_presets(
+            templates_dir=ctx.templates_dir
+        )
+    except art_direction_service.ArtDirectionRegistryError as exc:
+        return JSONResponse(status_code=500, content={"detail": str(exc)})
+    return JSONResponse(content={"presets": presets})
+
+
+@router.get("/agency/style-references")
+def api_list_style_references(
+    category: str | None = Query(default=None),
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """`data/assets/style_references/` içindeki manifest destekli tekil ajans referans görsellerini listeler."""
+    refs = style_reference_service.list_style_references(
+        style_refs_dir=ctx.style_references_dir,
+        category=category,
+    )
+    categories: dict[str, int] = {}
+    for ref in refs:
+        cat = str(ref.get("category") or "custom")
+        categories[cat] = categories.get(cat, 0) + 1
+    return JSONResponse(
+        content={
+            "references": refs,
+            "count": len(refs),
+            "categories": categories,
+        }
+    )
+
+
+@router.get("/agency/style-references/{ref_id}/file")
+def api_get_style_reference_file(
+    ref_id: str,
+    ctx: AppContext = Depends(get_ctx),
+) -> FileResponse:
+    """Stil referans görselini path-traversal korumasıyla sunar."""
+    try:
+        target = style_reference_service.resolve_style_reference_path(
+            ref_id, style_refs_dir=ctx.style_references_dir, must_exist=True
+        )
+    except style_reference_service.StyleReferenceValidationError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except style_reference_service.StyleReferenceNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(path=target, media_type=_guess_media_type(target))
+
+
+@router.post("/agency/style-references/sync-archive")
+def api_sync_style_references_archive(
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """`data/assets/agency_archive/` içindeki görselleri tek tıkla referans havuzuna senkronlar."""
+    archive_dir = ctx.base_dir / "data" / "assets" / "agency_archive"
+    manifest = style_reference_service.sync_archive(
+        archive_dir=archive_dir,
+        style_refs_dir=ctx.style_references_dir,
+    )
+    refs = style_reference_service.list_style_references(
+        style_refs_dir=ctx.style_references_dir
+    )
+    return JSONResponse(
+        content={
+            "ok": True,
+            "total_references": manifest.get("total_references", len(refs)),
+            "category_counts": manifest.get("category_counts", {}),
+            "skipped_duplicates": manifest.get("skipped_duplicates", 0),
+            "skipped_low_quality": manifest.get("skipped_low_quality", 0),
+            "references": refs,
+            "count": len(refs),
+        }
+    )
+
+
+@router.post("/agency/style-references")
+async def api_upload_style_reference(
+    file: UploadFile = File(...),
+    label: str | None = None,
+    category: str | None = None,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Güvenli PNG/JPG/WEBP stil referansı yükler (boyut/uzantı/görsel ve traversal korumalı)."""
+    raw_bytes = await file.read(style_reference_service.MAX_STYLE_REF_BYTES + 1)
+    try:
+        created = style_reference_service.save_style_reference(
+            original_filename=file.filename or "",
+            raw_bytes=raw_bytes,
+            label=label,
+            category=category,
+            style_refs_dir=ctx.style_references_dir,
+        )
+    except style_reference_service.StyleReferenceValidationError as exc:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+    refs = style_reference_service.list_style_references(
+        style_refs_dir=ctx.style_references_dir
+    )
+    return JSONResponse(
+        status_code=201,
+        content={"ok": True, "reference": created, "references": refs, "count": len(refs)},
+    )
+
+
+@router.delete("/agency/style-references/{ref_id}")
+def api_delete_style_reference(
+    ref_id: str,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Seçilen stil referans görselini güvenli biçimde siler."""
+    try:
+        result = style_reference_service.delete_style_reference(
+            ref_id, style_refs_dir=ctx.style_references_dir
+        )
+    except style_reference_service.StyleReferenceValidationError as exc:
+        return JSONResponse(status_code=403, content={"detail": str(exc)})
+    except style_reference_service.StyleReferenceNotFoundError as exc:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+    refs = style_reference_service.list_style_references(
+        style_refs_dir=ctx.style_references_dir
+    )
+    return JSONResponse(
+        content={**result, "references": refs, "count": len(refs)}
+    )
+
+
+@router.post("/jobs/{job_id}/analyze-layout")
+def api_analyze_job_layout(
+    job_id: int,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """İşin seçili görseli üzerinde Vision / Pillow yerleşim analizini çalıştırıp `layout_overrides_json` içine kaydeder."""
+    with open_db(ctx) as conn:
+        row = conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="İş bulunamadı.")
+        job = ContentJob.from_row(row)
+        batch, _template, manifest = _load_batch_and_manifest(conn, job.batch_id)
+
+        effective_shared = (
+            job.generated_props.get("shared_params")
+            if isinstance(job.generated_props.get("shared_params"), dict)
+            else batch.shared_params
+        )
+        raw_image = (
+            (job.background_image_path or "").strip()
+            or str(effective_shared.get("base_image_path") or "").strip()
+        )
+        if not raw_image:
+            raise HTTPException(
+                status_code=400,
+                detail="Yerleşim analizi için iş üzerinde seçili bir arka plan veya afiş görseli bulunmalıdır.",
+            )
+
+        candidate_path = Path(raw_image)
+        if not candidate_path.is_absolute():
+            candidate_path = (ctx.base_dir / candidate_path).resolve()
+        else:
+            candidate_path = candidate_path.resolve()
+
+        if not candidate_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Analiz edilecek görsel dosyası bulunamadı: {Path(raw_image).name}",
+            )
+
+        headline = str(
+            job.text_fields.get("headline")
+            or effective_shared.get("shared_headline")
+            or ""
+        ).strip()
+        subtext = str(
+            job.text_fields.get("subheadline")
+            or effective_shared.get("shared_subtext")
+            or ""
+        ).strip() or None
+
+        branch = get_branch(conn, job.branch_id)
+        raw_lock = effective_shared.get("lock_brand_palette", True)
+        lock_brand_palette = (
+            raw_lock
+            if isinstance(raw_lock, bool)
+            else str(raw_lock).strip().lower() not in ("false", "0", "no", "off")
+        )
+        free_layout = vision_layout_service.analyze_image_for_layout(
+            candidate_path,
+            headline=headline,
+            subtext=subtext,
+            lock_brand_palette=lock_brand_palette,
+            primary_color=branch.primary_color,
+            secondary_color=branch.secondary_color,
+            settings=ctx.settings,
+        )
+
+        existing_ov: dict[str, Any] = {}
+        try:
+            loaded = json.loads(job.layout_overrides_json or "{}")
+            if isinstance(loaded, dict):
+                existing_ov = dict(loaded)
+        except json.JSONDecodeError:
+            existing_ov = {}
+
+        existing_ov["version"] = 1
+        existing_ov.setdefault(
+            "agencyMode",
+            effective_shared.get("agency_mode")
+            if effective_shared.get("agency_mode") in ("vision_layout", "ai_full_art")
+            else "vision_layout",
+        )
+        if effective_shared.get("art_preset") and "artPreset" not in existing_ov:
+            existing_ov["artPreset"] = str(effective_shared["art_preset"])
+        if effective_shared.get("footer_style") and "footerStyle" not in existing_ov:
+            existing_ov["footerStyle"] = str(effective_shared["footer_style"])
+        existing_ov["freeLayout"] = free_layout
+
+        # Doğrulama: katı LayoutOverrides şemasından geçir
+        validated_ov = parse_layout_overrides(existing_ov)
+        serialized_ov = json.dumps(
+            validated_ov.model_dump(mode="json", exclude_none=True)
+            if validated_ov is not None
+            else existing_ov,
+            ensure_ascii=False,
+        )
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with conn:
+            conn.execute(
+                "UPDATE content_jobs SET layout_overrides_json = ?, updated_at = ? WHERE id = ?",
+                (serialized_ov, now_iso, job_id),
+            )
+
+        job_items = _load_batch_jobs(conn, job.batch_id)
+        item = next(i for i in job_items if i["job"].id == job_id)
+        serialized_job = _serialize_batch_job(item["job"], item["branch"], manifest, batch, ctx)
+
+    return JSONResponse(
+        content={
+            "ok": True,
+            "job_id": job_id,
+            "free_layout": free_layout,
+            "layout_overrides": serialized_job["layout_overrides"],
+            "job": serialized_job,
+        }
+    )

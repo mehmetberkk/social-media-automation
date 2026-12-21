@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import UploadFile
 
 LOGO_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".svg"})
+VIDEO_OVERLAY_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov", ".webm"})
 CAMPAIGN_ASSET_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".aac"}
 )
@@ -35,7 +36,11 @@ async def save_upload_file(
     if not upload.filename or not upload.filename.strip():
         raise UploadValidationError("Yüklenen dosya adı boş olamaz.")
 
-    ext = Path(upload.filename).suffix.lower()
+    raw_name = upload.filename.replace("\\", "/")
+    if ".." in Path(raw_name).parts or "\x00" in upload.filename:
+        raise UploadValidationError("Güvenlik nedeniyle geçersiz dosya adı reddedildi.")
+
+    ext = Path(raw_name).suffix.lower()
     if ext not in allowed_extensions:
         allowed_text = ", ".join(sorted(allowed_extensions))
         raise UploadValidationError(

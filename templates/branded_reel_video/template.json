@@ -1,8 +1,8 @@
 {
   "code": "branded_reel_video",
-  "name": "Markalı 3 Sahneli Reels Videosu",
+  "name": "Hazır Video Giydirme (Reels Overlay)",
   "version": "1.0.0",
-  "description": "Giriş klipleri + bant metni, tema fotoğrafı + alıntı ve şube logosu/slogan kapanışından oluşan 18 saniyelik 1080x1920 Reels şablonu.",
+  "description": "Tek bir ham videoyu (.mp4, .mov, .webm) seçilen tüm şubelerin logoları, iletişim şeridi ve opsiyonel 2 sn kurumsal kapanış (Outro) kartıyla giydiren 1080x1920 Reels şablonu.",
   "media_type": "reels",
   "renderer_composition_id": "BrandedReelVideo",
   "width": 1080,
@@ -11,22 +11,44 @@
   "duration_frames": 540,
   "shared_fields": [
     {
-      "name": "intro_media_paths",
-      "label": "Giriş Medya Dosyaları",
-      "type": "asset_list",
-      "required": false,
-      "placeholder": "data/assets/reel_intro_1.mp4"
-    },
-    {
-      "name": "mid_image_path",
-      "label": "Orta Sahne Tema Görseli",
+      "name": "source_video_path",
+      "label": "Ham Video Dosyası (.mp4, .mov, .webm)",
       "type": "asset_path",
       "required": false,
-      "placeholder": "data/assets/reel_mid.jpg"
+      "placeholder": "data/campaign_assets/reel_raw.mp4"
+    },
+    {
+      "name": "overlay_style",
+      "label": "Giydirme Stili",
+      "type": "select",
+      "options": ["minimal_bottom", "top_title_and_bottom", "frame_band"],
+      "required": false,
+      "default": "minimal_bottom"
+    },
+    {
+      "name": "include_outro",
+      "label": "2 sn Kapanış Kartı (Outro) Ekle",
+      "type": "bool",
+      "required": false,
+      "default": true
+    },
+    {
+      "name": "keep_original_audio",
+      "label": "Ham Videonun Orijinal Sesini Koru",
+      "type": "bool",
+      "required": false,
+      "default": true
+    },
+    {
+      "name": "auto_hide_top_title",
+      "label": "Üst Başlığı 4 sn Sonra Yumuşakça Gizle",
+      "type": "bool",
+      "required": false,
+      "default": true
     },
     {
       "name": "audio_path",
-      "label": "Arka Plan Müziği (Opsiyonel)",
+      "label": "Ek Arka Plan Müziği (Opsiyonel)",
       "type": "asset_path",
       "required": false,
       "placeholder": "data/assets/music.mp3"
@@ -34,28 +56,20 @@
   ],
   "text_fields": [
     {
-      "name": "intro_banner_text",
-      "label": "Giriş Bant Metni",
+      "name": "overlay_title",
+      "label": "Üst Konu Başlığı (Opsiyonel)",
       "type": "text",
       "max_chars": 60,
-      "required": true,
-      "placeholder": "Hayallerine giden yolda seninleyiz!"
-    },
-    {
-      "name": "mid_quote_text",
-      "label": "Orta Sahne Alıntı / Mesaj",
-      "type": "textarea",
-      "max_chars": 120,
-      "required": true,
-      "placeholder": "Bugün attığın her adım yarının büyük başarısını kurar."
-    },
-    {
-      "name": "mid_quote_author",
-      "label": "Alıntı Sahibi",
-      "type": "text",
-      "max_chars": 45,
       "required": false,
-      "placeholder": "Eğitim Kadromuz"
+      "placeholder": "2026 Yeni Dönem Duyurusu"
+    },
+    {
+      "name": "caption_hook",
+      "label": "Paylaşım Açıklaması Kancası",
+      "type": "text",
+      "max_chars": 90,
+      "required": true,
+      "placeholder": "Hedeflerine giden yolda seninleyiz!"
     }
   ],
   "branch_bindings": [

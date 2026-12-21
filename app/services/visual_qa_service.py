@@ -15,6 +15,20 @@ EXPECTED_WIDTH = 1080
 EXPECTED_HEIGHT = 1350
 SAFE_MARGIN_PX = 60
 
+# Instagram Reels 9:16 (1080x1920) güvenli alan ve arayüz tehlikeli bölge sabitleri
+REELS_WIDTH = 1080
+REELS_HEIGHT = 1920
+REELS_SAFE_TOP = 220
+REELS_SAFE_BOTTOM = 420
+REELS_SAFE_LEFT = 60
+REELS_SAFE_RIGHT = 140
+MIN_REELS_SAFE_LUMA_STDDEV = 20.0
+MIN_REELS_SAFE_CONTRAST_RATIO = 0.06
+MAX_REELS_BOTTOM_STRONG_EDGE_RATIO = 0.04
+MAX_REELS_BOTTOM_CARD_EDGE_RATIO = 0.025
+MAX_REELS_BOTTOM_CARD_STDDEV = 60.0
+MAX_REELS_RIGHT_STRONG_EDGE_RATIO = 0.12
+
 VALID_DESIGN_VARIANTS: frozenset[str] = frozenset(
     {"top_hero", "split_left", "center_stage", "bottom_band"}
 )
@@ -77,14 +91,22 @@ def _edge_clip_ratio(
     return min(1.0, max(strong_edges / total, strip_contrast * 0.6))
 
 
-def evaluate_poster_image(image_path: Path | str, design_variant: str) -> dict[str, Any]:
+def evaluate_poster_image(
+    image_path: Path | str,
+    design_variant: str,
+    *,
+    agency_mode: str | None = None,
+    free_layout: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Render edilmiş 1080x1350 afiş JPG/PNG dosyasını rubrik kurallarına göre denetler."""
     path = Path(image_path)
     variant = (design_variant or "").strip()
+    is_agency_full_art = agency_mode == "ai_full_art"
+    is_agency_vision = agency_mode == "vision_layout"
     failures: list[str] = []
     warnings: list[str] = []
 
-    if variant not in VALID_DESIGN_VARIANTS:
+    if not is_agency_full_art and not is_agency_vision and variant not in VALID_DESIGN_VARIANTS:
         warnings.append(f"Bilinmeyen designVariant: '{variant}'")
 
     if not path.is_file() or path.stat().st_size == 0:
@@ -147,7 +169,7 @@ def evaluate_poster_image(image_path: Path | str, design_variant: str) -> dict[s
         center_crop, CENTER_CONTRAST_DELTA
     )
 
-    if variant in CENTER_CHECK_VARIANTS:
+    if not is_agency_full_art and not is_agency_vision and variant in CENTER_CHECK_VARIANTS:
         if (
             center_stddev < MIN_CENTER_LUMA_STDDEV
             or center_contrast_ratio < MIN_CENTER_CONTRAST_RATIO
@@ -157,13 +179,31 @@ def evaluate_poster_image(image_path: Path | str, design_variant: str) -> dict[s
                 f"(stddev={center_stddev:.2f}, contrast_ratio={center_contrast_ratio:.4f})."
             )
 
-    # 2. Alt logo bandı kontrolü (x: %20-%80, y: %82-%96)
-    logo_box = (
-        int(width * 0.20),
-        int(height * 0.82),
-        int(width * 0.80),
-        int(height * 0.96),
-    )
+    if is_agency_vision and isinstance(free_layout, dict):
+        from app.services.vision_layout_service import compute_text_avoid_overlap
+
+        overlaps = compute_text_avoid_overlap(free_layout)
+        if overlaps:
+            failures.append(
+                "SUBJECT_OCCLUSION: Metin kutusu görseldeki ana özne/yüz bölgesiyle çakışıyor "
+                f"(ratio={overlaps[0]['overlap_ratio']:.2f})."
+            )
+
+    # 2. Alt logo bandı kontrolü (ajans serbest tuvalde sol/sağ yatay imza: x %5-%95, y %86-%98.5; klasik şablonlarda x %20-%80, y %82-%96)
+    if is_agency_full_art or is_agency_vision:
+        logo_box = (
+            int(width * 0.05),
+            int(height * 0.86),
+            int(width * 0.95),
+            int(height * 0.985),
+        )
+    else:
+        logo_box = (
+            int(width * 0.20),
+            int(height * 0.82),
+            int(width * 0.80),
+            int(height * 0.96),
+        )
     logo_crop = gray.crop(logo_box)
     logo_stddev = float(ImageStat.Stat(logo_crop).stddev[0])
     logo_contrast_ratio, logo_median = _contrast_ratio_from_hist(
@@ -233,7 +273,7 @@ def evaluate_poster_image(image_path: Path | str, design_variant: str) -> dict[s
         for edge_name, ratio in edge_clip_ratios.items()
         if ratio > MAX_BOUNDARY_HIGH_CONTRAST_RATIO
     ]
-    if overflow_edges:
+    if not is_agency_full_art and not is_agency_vision and overflow_edges:
         failures.append(
             "EDGE_OVERFLOW: 60px güvenli alan dışında yüksek kontrastlı kenar taşması "
             f"tespit edildi ({', '.join(overflow_edges)})."
@@ -254,6 +294,151 @@ def evaluate_poster_image(image_path: Path | str, design_variant: str) -> dict[s
         "status": "PASS" if not failures else "FAIL",
         "image_path": str(path),
         "design_variant": variant,
+        "resolution": [width, height],
+        "metrics": metrics,
+        "failures": failures,
+        "warnings": warnings,
+    }
+
+
+def _strong_edge_ratio(edge_crop: Image.Image, threshold: int = 110) -> float:
+    hist = edge_crop.histogram()
+    total = sum(hist)
+    if total == 0:
+        return 0.0
+    strong = sum(count for val, count in enumerate(hist) if val > threshold)
+    return strong / total
+
+
+def evaluate_reels_frame(
+    image_path: Path | str,
+    scene_label: str = "",
+) -> dict[str, Any]:
+    """Render edilmiş 1080x1920 (9:16) Reels karesini Instagram SafeZone rubriğine göre denetler."""
+    path = Path(image_path)
+    label = (scene_label or "").strip() or "reels"
+    failures: list[str] = []
+    warnings: list[str] = []
+
+    if not path.is_file() or path.stat().st_size == 0:
+        return {
+            "status": "FAIL",
+            "format": "reels",
+            "image_path": str(path),
+            "design_variant": label,
+            "resolution": None,
+            "metrics": {},
+            "failures": ["CORRUPT_IMAGE: Dosya bulunamadı veya boş."],
+            "warnings": warnings,
+        }
+
+    try:
+        with Image.open(path) as img:
+            img.load()
+            width, height = img.size
+            rgb = img.convert("RGB")
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        return {
+            "status": "FAIL",
+            "format": "reels",
+            "image_path": str(path),
+            "design_variant": label,
+            "resolution": None,
+            "metrics": {},
+            "failures": [f"CORRUPT_IMAGE: Görsel okunamadı ({exc})."],
+            "warnings": warnings,
+        }
+
+    if (width, height) != (REELS_WIDTH, REELS_HEIGHT):
+        failures.append(
+            f"INVALID_RESOLUTION: Beklenen {REELS_WIDTH}x{REELS_HEIGHT} (9:16 Reels), "
+            f"bulunan {width}x{height}."
+        )
+        return {
+            "status": "FAIL",
+            "format": "reels",
+            "image_path": str(path),
+            "design_variant": label,
+            "resolution": [width, height],
+            "metrics": {},
+            "failures": failures,
+            "warnings": warnings,
+        }
+
+    gray = rgb.convert("L")
+    full_edges = gray.filter(ImageFilter.FIND_EDGES)
+
+    # 1. Güvenli merkez alan (x: 60..940, y: 220..1500) doluluk/kontrast kontrolü
+    safe_box = (
+        REELS_SAFE_LEFT,
+        REELS_SAFE_TOP,
+        width - REELS_SAFE_RIGHT,
+        height - REELS_SAFE_BOTTOM,
+    )
+    safe_crop = gray.crop(safe_box)
+    safe_stddev = float(ImageStat.Stat(safe_crop).stddev[0])
+    safe_contrast_ratio, _ = _contrast_ratio_from_hist(safe_crop, CENTER_CONTRAST_DELTA)
+    safe_edge_mean = float(ImageStat.Stat(full_edges.crop(safe_box)).mean[0])
+
+    if (
+        safe_stddev < MIN_REELS_SAFE_LUMA_STDDEV
+        or safe_contrast_ratio < MIN_REELS_SAFE_CONTRAST_RATIO
+    ):
+        failures.append(
+            "REELS_EMPTY_SAFE_ZONE: Güvenli merkez alan (x:60-940, y:220-1500) boş veya tekdüze "
+            f"(stddev={safe_stddev:.2f}, contrast_ratio={safe_contrast_ratio:.4f})."
+        )
+
+    # 2. Alt tehlikeli Instagram UI bölgesi (y: 1500..1920) çakışma/okunurluk kontrolü
+    bottom_ui_box = (REELS_SAFE_LEFT, height - REELS_SAFE_BOTTOM, width - REELS_SAFE_RIGHT, height)
+    bottom_ui_gray = gray.crop(bottom_ui_box)
+    bottom_ui_edges = full_edges.crop(bottom_ui_box)
+    bottom_ui_stddev = float(ImageStat.Stat(bottom_ui_gray).stddev[0])
+    bottom_ui_contrast_ratio, _ = _contrast_ratio_from_hist(bottom_ui_gray, LOGO_CONTRAST_DELTA)
+    bottom_ui_strong_edge = _strong_edge_ratio(bottom_ui_edges, threshold=110)
+
+    if bottom_ui_strong_edge > MAX_REELS_BOTTOM_STRONG_EDGE_RATIO or (
+        bottom_ui_strong_edge > MAX_REELS_BOTTOM_CARD_EDGE_RATIO
+        and bottom_ui_stddev > MAX_REELS_BOTTOM_CARD_STDDEV
+    ):
+        failures.append(
+            "REELS_BOTTOM_UI_OVERLAP: Alt Instagram UI bölgesinde (y:1500-1920) yüksek keskinlikte "
+            f"metin/kart çakışma riski (strong_edge_ratio={bottom_ui_strong_edge:.4f}, "
+            f"stddev={bottom_ui_stddev:.2f})."
+        )
+
+    # 3. Sağ Instagram aksiyon bölgesi (x: 940..1080, y: 900..1500) uyarı kontrolü
+    right_ui_box = (width - REELS_SAFE_RIGHT, 900, width, height - REELS_SAFE_BOTTOM)
+    right_ui_strong_edge = _strong_edge_ratio(full_edges.crop(right_ui_box), threshold=110)
+    if right_ui_strong_edge > MAX_REELS_RIGHT_STRONG_EDGE_RATIO:
+        warnings.append(
+            "REELS_RIGHT_UI_RISK: Sağ Reels arayüz bölgesinde (x:940-1080, y:900-1500) "
+            f"keskin öğe yoğunluğu yüksek (strong_edge_ratio={right_ui_strong_edge:.4f})."
+        )
+
+    metrics = {
+        "file_size_bytes": path.stat().st_size,
+        "format": "reels",
+        "safe_zone": {
+            "top": REELS_SAFE_TOP,
+            "bottom": REELS_SAFE_BOTTOM,
+            "left": REELS_SAFE_LEFT,
+            "right": REELS_SAFE_RIGHT,
+        },
+        "safe_center_luma_stddev": round(safe_stddev, 2),
+        "safe_center_contrast_ratio": round(safe_contrast_ratio, 4),
+        "safe_center_edge_mean": round(safe_edge_mean, 2),
+        "bottom_ui_luma_stddev": round(bottom_ui_stddev, 2),
+        "bottom_ui_contrast_ratio": round(bottom_ui_contrast_ratio, 4),
+        "bottom_ui_strong_edge_ratio": round(bottom_ui_strong_edge, 4),
+        "right_ui_strong_edge_ratio": round(right_ui_strong_edge, 4),
+    }
+
+    return {
+        "status": "PASS" if not failures else "FAIL",
+        "format": "reels",
+        "image_path": str(path),
+        "design_variant": label,
         "resolution": [width, height],
         "metrics": metrics,
         "failures": failures,
@@ -290,6 +475,11 @@ QA_ISSUE_LABELS_TR: dict[str, str] = {
     "BADGE_CLIP": "Başlık veya rozet kenarlarla çakışıyor.",
     "CORRUPT_IMAGE": "Görsel dosyası okunamadı veya bozuk.",
     "UNKNOWN_VARIANT": "Bilinmeyen iskelet; iskelete özgü kontroller atlandı.",
+    "REELS_EMPTY_SAFE_ZONE": "Reels güvenli merkez alanı boş veya tekdüze görünüyor.",
+    "REELS_BOTTOM_UI_OVERLAP": "Alt Reels arayüz bölgesinde (y:1500–1920) içerik çakışma riski var.",
+    "REELS_RIGHT_UI_RISK": "Sağ Reels arayüz bölgesinde (x:940–1080) yüksek kenar yoğunluğu var.",
+    "TURKISH_TYPO_IN_IMAGE": "Görsele gömülü Türkçe tipografide imla veya harf (Ç, Ğ, İ, Ö, Ş, Ü) hatası şüphesi var.",
+    "SUBJECT_OCCLUSION": "Dinamik metin kutusu görseldeki yüz veya ana özneyle çakışıyor.",
 }
 
 _ISSUE_SUGGESTIONS_TR: dict[str, str] = {
@@ -309,6 +499,11 @@ _ISSUE_SUGGESTIONS_TR: dict[str, str] = {
     "BADGE_CLIP": "Rozet konumunu veya metin uzunluğunu düzenleyin.",
     "CORRUPT_IMAGE": "İşi yeniden render edin.",
     "UNKNOWN_VARIANT": "Editörden geçerli bir iskelet seçin.",
+    "REELS_EMPTY_SAFE_ZONE": "Metin kartı, başlık veya arka plan görselini Reels güvenli merkez alanına dengeli yerleştirin.",
+    "REELS_BOTTOM_UI_OVERLAP": "Metin/logo bloklarını y:1500 üstünde tutun ve alt bölgeye yumuşak gradient perde uygulayın.",
+    "REELS_RIGHT_UI_RISK": "Kritik öğeleri sağ 140px Reels aksiyon alanının dışında konumlandırın.",
+    "TURKISH_TYPO_IN_IMAGE": "AI görseli Türkçe yazım düzeltme talimatıyla tek cümle revize edin veya Mod A (Akıllı Serbest Tuval) kullanın.",
+    "SUBJECT_OCCLUSION": "Editörde 'Görsele Göre Yeniden Konumlandır' düğmesine basın veya X/Y kaydırıcılarıyla metni boş alana taşıyın.",
 }
 
 AUTO_FIX_YEAR_FIELDS: tuple[str, ...] = (
@@ -415,6 +610,8 @@ def check_poster_image(
     design_variant: str | None,
     *,
     background_path: Path | str | None = None,
+    agency_mode: str | None = None,
+    free_layout: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """4:5 afiş çıktısını denetler ve standart rapor şemasını döndürür."""
     from app.services.background_pool import (
@@ -423,17 +620,23 @@ def check_poster_image(
     )
 
     variant = (design_variant or "").strip()
-    if not variant and background_path:
+    if not agency_mode and not variant and background_path:
         preset = parse_background_preset(background_path)
         if preset is not None:
             variant = preset["designVariant"]
 
-    raw = evaluate_poster_image(image_path, variant)
+    raw = evaluate_poster_image(
+        image_path,
+        variant,
+        agency_mode=agency_mode,
+        free_layout=free_layout,
+    )
     issues = [_make_issue("FAIL", item) for item in raw["failures"]]
     issues += [_make_issue("WARN", item) for item in raw["warnings"]]
 
     if (
-        background_path
+        not agency_mode
+        and background_path
         and variant in VALID_DESIGN_VARIANTS
         and not is_background_compatible_with_variant(background_path, variant)  # type: ignore[arg-type]
     ):
@@ -454,6 +657,27 @@ def check_poster_image(
 
     metrics = dict(raw.get("metrics") or {})
     metrics["design_variant"] = variant
+    if agency_mode:
+        metrics["agency_mode"] = agency_mode
+    metrics["resolution"] = raw.get("resolution")
+    return build_report(status, issues, metrics, source=REPORT_SOURCE_PIXEL)
+
+
+def check_reels_frame(
+    image_path: Path | str,
+    scene_label: str = "",
+) -> dict[str, Any]:
+    """9:16 Reels karesini denetler ve standart QA rapor şemasını döndürür."""
+    raw = evaluate_reels_frame(image_path, scene_label)
+    issues = [_make_issue("FAIL", item) for item in raw["failures"]]
+    issues += [_make_issue("WARN", item) for item in raw["warnings"]]
+    if any(i["severity"] == "FAIL" for i in issues):
+        status = "FAIL"
+    elif issues:
+        status = "WARN"
+    else:
+        status = "PASS"
+    metrics = dict(raw.get("metrics") or {})
     metrics["resolution"] = raw.get("resolution")
     return build_report(status, issues, metrics, source=REPORT_SOURCE_PIXEL)
 
@@ -464,6 +688,8 @@ def check_job_media(
     design_variant: str | None,
     *,
     background_path: Path | str | None = None,
+    agency_mode: str | None = None,
+    free_layout: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Medya türüne göre denetler: POST → piksel denetimi, REELS/MP4 → SKIPPED."""
     if media_type != "POST":
@@ -473,8 +699,20 @@ def check_job_media(
             {"reason": "Bu medya türü için görsel QA henüz desteklenmiyor."},
         )
     if not image_path:
-        return check_poster_image("", design_variant, background_path=background_path)
-    return check_poster_image(image_path, design_variant, background_path=background_path)
+        return check_poster_image(
+            "",
+            design_variant,
+            background_path=background_path,
+            agency_mode=agency_mode,
+            free_layout=free_layout,
+        )
+    return check_poster_image(
+        image_path,
+        design_variant,
+        background_path=background_path,
+        agency_mode=agency_mode,
+        free_layout=free_layout,
+    )
 
 
 def persist_report(
@@ -581,6 +819,8 @@ def run_vision_check(
     image_path: Path | str | None,
     design_variant: str | None,
     *,
+    agency_mode: str | None = None,
+    expected_headline: str | None = None,
     settings: Any | None = None,
     client: Any | None = None,
 ) -> dict[str, Any]:
@@ -612,12 +852,27 @@ def run_vision_check(
 
     from app.services.google_ai_service import _sanitize_error_message, create_genai_client
 
-    prompt = (
-        "Aşağıdaki 1080x1350 afişi Türkçe rubriğe göre denetle. "
-        f"designVariant: {design_variant or 'bilinmiyor'}.\n\nRUBRİK ÖZETİ:\n{load_rubric_summary()}\n\n"
-        "score_10 (0-10), status (PASS/WARN/FAIL), red_flags (kod listesi: DEAD_CENTER_VOID, "
-        "EMPTY_LOGO_BAND, EDGE_OVERFLOW, BACKGROUND_VARIANT_MISMATCH vb.) ve suggestions_tr (Türkçe öneriler) döndür."
-    )
+    if agency_mode == "ai_full_art":
+        prompt = (
+            "Aşağıdaki 1080x1350 'Komple AI Ajans Afişi' (ai_full_art) çıktısını Türkçe kalite ve "
+            "yazım doğruluğu açısından denetle.\n"
+            f"Beklenen ana başlık (varsa): {expected_headline or '-'}\n"
+            "Özellikle kontrol et:\n"
+            "1) Görselin içindeki gömülü Türkçe kelimelerde imla, bozuk karakter veya eksik noktalama/harf "
+            "(Ç, Ğ, İ, Ö, Ş, Ü) varsa red_flags içine 'TURKISH_TYPO_IN_IMAGE' ekle.\n"
+            "2) En alt %16 kurumsal logo/iletişim bandı görselin ana tipografisini veya ana öznesini kesiyorsa "
+            "red_flags içine 'EDGE_OVERFLOW' veya 'SUBJECT_OCCLUSION' ekle.\n"
+            "3) Alt logo ve kurum türü (KURS) okunaksızsa 'EMPTY_LOGO_BAND' ekle.\n"
+            "4) DEAD_CENTER_VOID kuralını bu serbest sanat afişinde uygulama.\n"
+            "score_10 (0-10), status (PASS/WARN/FAIL), red_flags ve suggestions_tr döndür."
+        )
+    else:
+        prompt = (
+            "Aşağıdaki 1080x1350 afişi Türkçe rubriğe göre denetle. "
+            f"designVariant: {design_variant or 'bilinmiyor'}.\n\nRUBRİK ÖZETİ:\n{load_rubric_summary()}\n\n"
+            "score_10 (0-10), status (PASS/WARN/FAIL), red_flags (kod listesi: DEAD_CENTER_VOID, "
+            "EMPTY_LOGO_BAND, EDGE_OVERFLOW, BACKGROUND_VARIANT_MISMATCH, SUBJECT_OCCLUSION vb.) ve suggestions_tr (Türkçe öneriler) döndür."
+        )
     api_key = active.gemini_api_key.get_secret_value().strip()
     try:
         active_client = client or create_genai_client(active)
