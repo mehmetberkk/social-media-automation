@@ -1,16 +1,27 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Crosshair,
+  Eraser,
   Image as ImageIcon,
   Loader2,
   Lock,
+  Maximize2,
+  Minimize2,
+  Move,
   Plus,
   RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
+  Undo2,
   Wand2,
+  X,
+  ZoomIn,
 } from 'lucide-react'
 import {
   api,
@@ -24,6 +35,7 @@ import {
   type CustomTemplateRecipe,
   type FooterStyle,
   type HeadlineHighlight,
+  type PreviewRegionBox,
   type StudioTemplate,
   type StyleReferenceItem,
 } from '@/lib/api'
@@ -127,6 +139,41 @@ const PROOF_SOURCE_LABELS: Record<string, string> = {
   local_mock: 'Yerel Mock Prova ($0)',
   local_deterministic: 'Yerel Deterministik Prova ($0)',
   local_fallback: 'Yerel Yedek Prova',
+  ai_edit: 'Bölgesel AI Düzenleme',
+  mock_edit: 'Mock Düzenleme ($0)',
+  local_reframe: 'Anlık Kadraj ($0)',
+}
+
+interface ProofHistoryEntry {
+  previewFilename: string | null
+  previewImagePath: string | null
+  previewUrl: string
+  rawPreviewUrl: string | null
+  proofSource: string | null
+  previewToken: number
+}
+
+const AI_EDIT_QUICK_CHIPS: Array<{ label: string; instruction: string }> = [
+  {
+    label: 'Alt logo alanını boşalt',
+    instruction:
+      'Alt %16 logo güvenli alanındaki nesne ve yazıları temizleyip zemini sadeleştir',
+  },
+  {
+    label: 'Konuyu yukarı taşı',
+    instruction:
+      'Ana konuyu ve kişileri yukarı taşıyarak alt %16 logo alanını tamamen boş bırak',
+  },
+  {
+    label: 'Başlığı belirginleştir',
+    instruction:
+      'Başlık tipografisini daha okunaklı, keskin ve yüksek kontrastlı hale getir',
+  },
+]
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min
+  return Math.max(min, Math.min(max, value))
 }
 
 function slugifyFieldKey(raw: string, existingKeys: Set<string>): string {
@@ -220,10 +267,40 @@ export function CustomTemplateWizard({
   const [fallbackReason, setFallbackReason] = useState<string | null>(null)
 
   const [previewFilename, setPreviewFilename] = useState<string | null>(null)
+  const [previewImagePath, setPreviewImagePath] = useState<string | null>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [rawPreviewUrl, setRawPreviewUrl] = useState<string | null>(null)
   const [proofSource, setProofSource] = useState<string | null>(null)
   const [previewToken, setPreviewToken] = useState<number>(0)
+  const [proofHistory, setProofHistory] = useState<ProofHistoryEntry[]>([])
   const [revisionNote, setRevisionNote] = useState('')
+
+  const [lightboxOpen, setLightboxOpen] = useState(false)
+  const [lightboxTab, setLightboxTab] = useState<'edit' | 'reframe'>('edit')
+  const [lightboxZoomMode, setLightboxZoomMode] = useState<'fit' | 'actual'>('fit')
+  const [showSafeZoneGuide, setShowSafeZoneGuide] = useState(true)
+  const [drawRegionMode, setDrawRegionMode] = useState(true)
+  const [regionBox, setRegionBox] = useState<PreviewRegionBox | null>(null)
+  const [draftRegionBox, setDraftRegionBox] = useState<PreviewRegionBox | null>(null)
+  const [editInstruction, setEditInstruction] = useState('')
+  const [editingPreview, setEditingPreview] = useState(false)
+  const [reframingPreview, setReframingPreview] = useState(false)
+  const [reframeScale, setReframeScale] = useState(1.0)
+  const [reframeOffsetX, setReframeOffsetX] = useState(0)
+  const [reframeOffsetY, setReframeOffsetY] = useState(0)
+  const [isPanning, setIsPanning] = useState(false)
+
+  const canvasRef = useRef<HTMLDivElement | null>(null)
+  const pointerInteractionRef = useRef<{
+    mode: 'draw' | 'pan'
+    startX: number
+    startY: number
+    startPctX: number
+    startPctY: number
+    initOffsetX: number
+    initOffsetY: number
+    rect: DOMRect
+  } | null>(null)
 
   const [activateImmediately, setActivateImmediately] = useState(true)
 
@@ -270,7 +347,10 @@ export function CustomTemplateWizard({
 
   // Initialize form state when opened
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setLightboxOpen(false)
+      return
+    }
     setStep(1)
     setRevisionNote('')
     setDesignProvider('mock')
@@ -278,6 +358,17 @@ export function CustomTemplateWizard({
     setFallbackReason(null)
     setPreviewToken(Date.now())
     setStyleRefCategory('all')
+    setProofHistory([])
+    setLightboxOpen(false)
+    setLightboxZoomMode('fit')
+    setShowSafeZoneGuide(true)
+    setDrawRegionMode(true)
+    setRegionBox(null)
+    setDraftRegionBox(null)
+    setEditInstruction('')
+    setReframeScale(1.0)
+    setReframeOffsetX(0)
+    setReframeOffsetY(0)
 
     if (mode === 'edit' && initialTemplate) {
       const initRecipe = initialTemplate.recipe ? cloneRecipe(initialTemplate.recipe) : null
@@ -303,7 +394,9 @@ export function CustomTemplateWizard({
       setSelectedStyleRefIds([...(initRecipe?.style_reference_ids ?? [])].slice(0, 3))
       setRecipe(initRecipe)
       setPreviewFilename(null)
+      setPreviewImagePath(null)
       setPreviewUrl(initialTemplate.sample_preview_url ?? initialTemplate.preview_url ?? null)
+      setRawPreviewUrl(null)
       setProofSource(null)
       setActivateImmediately(
         Boolean(initialTemplate.is_active && initialTemplate.visual_approved),
@@ -318,13 +411,36 @@ export function CustomTemplateWizard({
       setSelectedStyleRefIds([])
       setRecipe(null)
       setPreviewFilename(null)
+      setPreviewImagePath(null)
       setPreviewUrl(null)
+      setRawPreviewUrl(null)
       setProofSource(null)
       setActivateImmediately(true)
     }
   }, [open, mode, initialTemplate])
 
-  const busy = drafting || previewing || saving
+  const busy = drafting || previewing || saving || editingPreview || reframingPreview
+
+  const isEditableVisualMode =
+    recipe?.engine_mode === 'ai_full_art' || recipe?.engine_mode === 'vision_layout'
+
+  // Esc closes ONLY the Lightbox, never the underlying wizard Sheet
+  useEffect(() => {
+    if (!lightboxOpen) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      event.stopImmediatePropagation()
+      if (!editingPreview && !reframingPreview && !previewing) {
+        setLightboxOpen(false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown, true)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true)
+    }
+  }, [lightboxOpen, editingPreview, reframingPreview, previewing])
 
   const validStyleRefSet = useMemo(
     () => new Set(styleRefs.map((r) => r.id)),
@@ -436,8 +552,11 @@ export function CustomTemplateWizard({
       setFallbackUsed(Boolean(res.fallback_used))
       setFallbackReason(res.fallback_reason ?? null)
       setPreviewFilename(null)
+      setPreviewImagePath(null)
       setPreviewUrl(mode === 'edit' ? previewUrl : null)
+      setRawPreviewUrl(null)
       setProofSource(null)
+      setProofHistory([])
       setStep(2)
     } catch (err) {
       await notify({
@@ -480,6 +599,36 @@ export function CustomTemplateWizard({
     setStep(2)
   }
 
+  const pushCurrentProofToHistory = () => {
+    if (!previewUrl) return
+    const snapshot: ProofHistoryEntry = {
+      previewFilename,
+      previewImagePath,
+      previewUrl,
+      rawPreviewUrl,
+      proofSource,
+      previewToken,
+    }
+    setProofHistory((prev) => [...prev, snapshot].slice(-5))
+  }
+
+  const handleUndoProof = () => {
+    if (busy || proofHistory.length === 0) return
+    const previous = proofHistory[proofHistory.length - 1]
+    setProofHistory((prev) => prev.slice(0, -1))
+    setPreviewFilename(previous.previewFilename)
+    setPreviewImagePath(previous.previewImagePath)
+    setPreviewUrl(previous.previewUrl)
+    setRawPreviewUrl(previous.rawPreviewUrl)
+    setProofSource(previous.proofSource)
+    setPreviewToken(previous.previewToken || Date.now())
+    setRegionBox(null)
+    setDraftRegionBox(null)
+    setReframeScale(1.0)
+    setReframeOffsetX(0)
+    setReframeOffsetY(0)
+  }
+
   const handleGenerateProof = async (withRevision?: string) => {
     if (busy || !recipe) return
     const trimmedRev = withRevision?.trim() ?? ''
@@ -501,13 +650,23 @@ export function CustomTemplateWizard({
         sample_values: recipe.sample_values,
         revision_note: trimmedRev || null,
       })
+      if (previewUrl) {
+        pushCurrentProofToHistory()
+      }
       setRecipe(cloneRecipe(res.recipe))
       setPreviewFilename(res.preview_filename)
+      setPreviewImagePath(res.preview_image_path ?? res.preview_filename)
       setPreviewUrl(res.preview_url)
+      setRawPreviewUrl(res.raw_preview_url ?? null)
       setProofSource(res.proof_source)
       setPreviewToken(Date.now())
       setFallbackUsed(Boolean(res.fallback_used))
       setFallbackReason(res.fallback_reason ?? null)
+      setRegionBox(null)
+      setDraftRegionBox(null)
+      setReframeScale(1.0)
+      setReframeOffsetX(0)
+      setReframeOffsetY(0)
       if (trimmedRev) {
         setRevisionNote('')
       }
@@ -523,6 +682,222 @@ export function CustomTemplateWizard({
     } finally {
       setPreviewing(false)
     }
+  }
+
+  const openLightbox = () => {
+    if (!previewUrl || previewing) return
+    setLightboxTab(recipe?.engine_mode === 'vision_layout' ? 'reframe' : 'edit')
+    setLightboxZoomMode('fit')
+    setShowSafeZoneGuide(true)
+    setDrawRegionMode(true)
+    setDraftRegionBox(null)
+    setLightboxOpen(true)
+  }
+
+  const handleApplyRegionalEdit = async () => {
+    if (busy || !recipe) return
+    if (!previewImagePath) {
+      await notify({
+        title: 'Çalışma provası gerekli',
+        description:
+          'Düzenleme yapabilmek için önce "Örnek Prova Üret" ile güncel bir çalışma provası oluşturun.',
+        tone: 'warning',
+      })
+      return
+    }
+    const cleanInstruction = editInstruction.trim()
+    if (cleanInstruction.length < 3) {
+      await notify({
+        title: 'Talimat çok kısa',
+        description: 'Düzenleme talimatı en az 3 karakter olmalıdır.',
+        rows: [
+          { label: 'Girilen', value: `${cleanInstruction.length} karakter` },
+          { label: 'Minimum', value: '3 karakter' },
+        ],
+        tone: 'warning',
+      })
+      return
+    }
+
+    setEditingPreview(true)
+    try {
+      const res = await api.editTemplatePreview({
+        preview_image_path: previewImagePath,
+        recipe,
+        edit_instruction_tr: cleanInstruction,
+        region_box: regionBox,
+        name: name.trim() || 'Özel Şablon',
+        sample_values: recipe.sample_values,
+      })
+      pushCurrentProofToHistory()
+      const nextFilename =
+        res.preview_filename ??
+        res.preview_image_path.split(/[\\/]/).pop() ??
+        null
+      setPreviewFilename(nextFilename)
+      setPreviewImagePath(res.preview_image_path)
+      setPreviewUrl(res.preview_url)
+      setRawPreviewUrl(res.raw_preview_url ?? null)
+      setProofSource(res.preview_source)
+      setPreviewToken(Date.now())
+      setRegionBox(null)
+      setDraftRegionBox(null)
+      setReframeScale(1.0)
+      setReframeOffsetX(0)
+      setReframeOffsetY(0)
+    } catch (err) {
+      await notify({
+        title: 'Görsel düzenlenemedi',
+        description:
+          err instanceof ApiError
+            ? humanizeWarning(err.message)
+            : 'Bölgesel AI düzenleme sırasında beklenmeyen bir hata oluştu.',
+        tone: 'error',
+      })
+    } finally {
+      setEditingPreview(false)
+    }
+  }
+
+  const handleApplyReframe = async () => {
+    if (busy || !recipe) return
+    if (!previewImagePath) {
+      await notify({
+        title: 'Çalışma provası gerekli',
+        description:
+          'Kadraj uygulayabilmek için önce "Örnek Prova Üret" ile güncel bir çalışma provası oluşturun.',
+        tone: 'warning',
+      })
+      return
+    }
+
+    setReframingPreview(true)
+    try {
+      const res = await api.reframeTemplatePreview({
+        preview_image_path: previewImagePath,
+        recipe,
+        scale: Number(reframeScale.toFixed(2)),
+        offset_x: Number(reframeOffsetX.toFixed(1)),
+        offset_y: Number(reframeOffsetY.toFixed(1)),
+        name: name.trim() || 'Özel Şablon',
+        sample_values: recipe.sample_values,
+      })
+      pushCurrentProofToHistory()
+      const nextFilename =
+        res.preview_filename ??
+        res.preview_image_path.split(/[\\/]/).pop() ??
+        null
+      setPreviewFilename(nextFilename)
+      setPreviewImagePath(res.preview_image_path)
+      setPreviewUrl(res.preview_url)
+      setRawPreviewUrl(res.raw_preview_url ?? null)
+      setProofSource(res.preview_source)
+      setPreviewToken(Date.now())
+      setReframeScale(1.0)
+      setReframeOffsetX(0)
+      setReframeOffsetY(0)
+    } catch (err) {
+      await notify({
+        title: 'Kadraj uygulanamadı',
+        description:
+          err instanceof ApiError
+            ? humanizeWarning(err.message)
+            : 'Anlık kadraj uygulanırken hata oluştu.',
+        tone: 'error',
+      })
+    } finally {
+      setReframingPreview(false)
+    }
+  }
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isEditableVisualMode || busy || !previewUrl) return
+    const rect = canvasRef.current?.getBoundingClientRect()
+    if (!rect || rect.width <= 0 || rect.height <= 0) return
+
+    if (lightboxTab === 'edit') {
+      if (!drawRegionMode) return
+      const pctX = clampNumber(((e.clientX - rect.left) / rect.width) * 100, 0, 100)
+      const pctY = clampNumber(((e.clientY - rect.top) / rect.height) * 100, 0, 100)
+      pointerInteractionRef.current = {
+        mode: 'draw',
+        startX: e.clientX,
+        startY: e.clientY,
+        startPctX: pctX,
+        startPctY: pctY,
+        initOffsetX: reframeOffsetX,
+        initOffsetY: reframeOffsetY,
+        rect,
+      }
+      setDraftRegionBox({ x: pctX, y: pctY, width: 0, height: 0 })
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } else {
+      pointerInteractionRef.current = {
+        mode: 'pan',
+        startX: e.clientX,
+        startY: e.clientY,
+        startPctX: 0,
+        startPctY: 0,
+        initOffsetX: reframeOffsetX,
+        initOffsetY: reframeOffsetY,
+        rect,
+      }
+      setIsPanning(true)
+      e.currentTarget.setPointerCapture(e.pointerId)
+    }
+  }
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const state = pointerInteractionRef.current
+    if (!state) return
+    const { mode: interMode, startX, startY, startPctX, startPctY, initOffsetX, initOffsetY, rect } =
+      state
+
+    if (interMode === 'draw') {
+      const currX = clampNumber(((e.clientX - rect.left) / rect.width) * 100, 0, 100)
+      const currY = clampNumber(((e.clientY - rect.top) / rect.height) * 100, 0, 100)
+      const x = Math.min(startPctX, currX)
+      const y = Math.min(startPctY, currY)
+      const width = Math.abs(currX - startPctX)
+      const height = Math.abs(currY - startPctY)
+      setDraftRegionBox({ x, y, width, height })
+    } else {
+      const dxPct = ((e.clientX - startX) / Math.max(1, rect.width)) * 100
+      const dyPct = ((e.clientY - startY) / Math.max(1, rect.height)) * 100
+      setReframeOffsetX(
+        clampNumber(Math.round((initOffsetX + dxPct) * 10) / 10, -40, 40),
+      )
+      setReframeOffsetY(
+        clampNumber(Math.round((initOffsetY + dyPct) * 10) / 10, -40, 40),
+      )
+    }
+  }
+
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const state = pointerInteractionRef.current
+    if (!state) return
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      }
+    } catch {
+      // ignore release failure
+    }
+
+    if (state.mode === 'draw' && draftRegionBox) {
+      if (draftRegionBox.width >= 2 && draftRegionBox.height >= 2) {
+        setRegionBox({
+          x: Math.round(draftRegionBox.x * 10) / 10,
+          y: Math.round(draftRegionBox.y * 10) / 10,
+          width: Math.round(Math.min(100 - draftRegionBox.x, draftRegionBox.width) * 10) / 10,
+          height: Math.round(Math.min(100 - draftRegionBox.y, draftRegionBox.height) * 10) / 10,
+        })
+      }
+      setDraftRegionBox(null)
+    } else if (state.mode === 'pan') {
+      setIsPanning(false)
+    }
+    pointerInteractionRef.current = null
   }
 
   const handleAddField = () => {
@@ -763,10 +1138,41 @@ export function CustomTemplateWizard({
     [agencyPresets],
   )
 
+  const activeLightboxUrl = useMemo(() => {
+    if (!previewUrl) return null
+    const hasPendingReframe =
+      reframeScale !== 1 || reframeOffsetX !== 0 || reframeOffsetY !== 0
+    if (
+      isEditableVisualMode &&
+      lightboxTab === 'reframe' &&
+      rawPreviewUrl &&
+      hasPendingReframe
+    ) {
+      return withCacheToken(rawPreviewUrl, previewToken) ?? rawPreviewUrl
+    }
+    return withCacheToken(previewUrl, previewToken) ?? previewUrl
+  }, [
+    previewUrl,
+    rawPreviewUrl,
+    previewToken,
+    isEditableVisualMode,
+    lightboxTab,
+    reframeScale,
+    reframeOffsetX,
+    reframeOffsetY,
+  ])
+
+  const activeBoxOverlay = draftRegionBox ?? regionBox
+
   return (
-    <Sheet
-      open={open}
-      onClose={() => void handleCloseAttempt()}
+    <>
+      <Sheet
+        open={open}
+        onClose={() => {
+          if (!lightboxOpen) {
+            void handleCloseAttempt()
+          }
+        }}
       title={mode === 'edit' ? `Özel Şablonu Düzenle: ${initialTemplate?.name ?? ''}` : 'Yeni Özel Şablon Oluştur'}
       description="Türkçe konseptinizi tarif edin; yapay zeka şablon reçetesini hazırlasın, örnek provasından geçirip kalıcı kaydedin."
       size="xl"
@@ -1584,11 +1990,24 @@ export function CustomTemplateWizard({
                     <span className="text-[11px]">Prova üretiliyor...</span>
                   </div>
                 ) : previewUrl ? (
-                  <img
-                    src={withCacheToken(previewUrl, previewToken) ?? previewUrl}
-                    alt={`${name || 'Özel şablon'} örnek provası`}
-                    className="h-full w-full object-cover"
-                  />
+                  <button
+                    type="button"
+                    onClick={openLightbox}
+                    aria-label="Örnek provayı büyüt ve düzenle"
+                    className="group relative block h-full w-full cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-foreground"
+                  >
+                    <img
+                      src={withCacheToken(previewUrl, previewToken) ?? previewUrl}
+                      alt={`${name || 'Özel şablon'} örnek provası`}
+                      className="h-full w-full object-cover"
+                    />
+                    <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-zinc-950/45 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-950/90 px-3 py-1.5 text-[11px] font-medium text-zinc-100 shadow-lg">
+                        <span>Büyüt &amp; Düzenle</span>
+                        <ZoomIn className="h-3.5 w-3.5 text-zinc-200" />
+                      </span>
+                    </span>
+                  </button>
                 ) : (
                   <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 p-3 text-center text-muted-foreground">
                     <ImageIcon className="h-5 w-5" />
@@ -1598,6 +2017,12 @@ export function CustomTemplateWizard({
                   </div>
                 )}
               </div>
+
+              {previewUrl && !previewing && (
+                <p className="text-center text-[10px] text-muted-foreground">
+                  Tam ekran inceleme ve düzenleme stüdyosu için görsele tıklayın.
+                </p>
+              )}
 
               <Button
                 type="button"
@@ -1753,6 +2178,513 @@ export function CustomTemplateWizard({
           </div>
         </div>
       )}
-    </Sheet>
+      </Sheet>
+
+      {lightboxOpen &&
+        previewUrl &&
+        recipe &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Prova İnceleme ve Düzenleme Stüdyosu"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[120] flex flex-col bg-zinc-950/95 font-sans text-zinc-100 backdrop-blur-sm"
+          >
+            {/* Top Toolbar */}
+            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-950 px-4 py-3 sm:px-6">
+              <div className="flex items-center gap-3">
+                <span className="text-sm font-semibold tracking-tight text-zinc-100">
+                  Prova İnceleme &amp; Düzenleme Stüdyosu
+                </span>
+                <span className="hidden rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-400 sm:inline-block">
+                  {recipe.format === 'REELS' ? '9:16 Reels (1080×1920)' : '4:5 Post (1080×1350)'}
+                </span>
+                {proofSource && (
+                  <span className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300">
+                    {PROOF_SOURCE_LABELS[proofSource] ?? proofSource}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxZoomMode((m) => (m === 'fit' ? 'actual' : 'fit'))
+                  }
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors',
+                    lightboxZoomMode === 'actual'
+                      ? 'border-zinc-200 bg-zinc-100 text-zinc-950'
+                      : 'border-zinc-800 bg-zinc-900 text-zinc-200 hover:border-zinc-700',
+                  )}
+                >
+                  {lightboxZoomMode === 'fit' ? (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      <span>%100 Yakınlaştır</span>
+                    </>
+                  ) : (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      <span>Sığdır</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowSafeZoneGuide((v) => !v)}
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors',
+                    showSafeZoneGuide
+                      ? 'border-[#FFDE00]/60 bg-zinc-900 text-zinc-100'
+                      : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200',
+                  )}
+                >
+                  <span className="h-2 w-2 rounded-full bg-[#FFDE00]" aria-hidden="true" />
+                  <span>Alt %14 Logo Güvenli Alan</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy || proofHistory.length === 0}
+                  onClick={handleUndoProof}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                  <span>Geri Al ({proofHistory.length})</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={editingPreview || reframingPreview || previewing}
+                  onClick={() => setLightboxOpen(false)}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-zinc-800 disabled:opacity-45"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>Kapat (Esc)</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Body: Left/Center Large Canvas + Right Control Column */}
+            <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_380px]">
+              {/* Left / Center Canvas Stage */}
+              <div className="relative flex min-h-0 items-center justify-center overflow-auto bg-zinc-950 p-4 sm:p-6">
+                <div
+                  ref={canvasRef}
+                  onPointerDown={handleCanvasPointerDown}
+                  onPointerMove={handleCanvasPointerMove}
+                  onPointerUp={handleCanvasPointerUp}
+                  onPointerCancel={handleCanvasPointerUp}
+                  className={cn(
+                    'relative shrink-0 overflow-hidden rounded-lg border border-zinc-800 shadow-2xl select-none touch-none',
+                    recipe.art_preset === 'white_notebook_collage'
+                      ? 'bg-[#F7F8FA]'
+                      : 'bg-[#001CA8]',
+                    recipe.format === 'REELS' ? 'aspect-[9/16]' : 'aspect-[4/5]',
+                    lightboxZoomMode === 'actual'
+                      ? 'w-[1080px]'
+                      : recipe.format === 'REELS'
+                        ? 'h-[min(78vh,740px)] max-w-full'
+                        : 'h-[min(78vh,680px)] max-w-full',
+                    isEditableVisualMode &&
+                      lightboxTab === 'edit' &&
+                      drawRegionMode &&
+                      'cursor-crosshair',
+                    isEditableVisualMode &&
+                      lightboxTab === 'reframe' &&
+                      (isPanning ? 'cursor-grabbing' : 'cursor-grab'),
+                  )}
+                >
+                  {activeLightboxUrl && (
+                    <img
+                      src={activeLightboxUrl}
+                      alt={`${name || 'Özel şablon'} büyütülmüş provası`}
+                      draggable={false}
+                      style={
+                        isEditableVisualMode && lightboxTab === 'reframe'
+                          ? {
+                              transform: `translate(${reframeOffsetX}%, ${reframeOffsetY}%) scale(${reframeScale})`,
+                              transformOrigin: 'center center',
+                            }
+                          : undefined
+                      }
+                      className="pointer-events-none h-full w-full object-cover will-change-transform"
+                    />
+                  )}
+
+                  {/* Regional Selection Overlay (Tab 1) */}
+                  {isEditableVisualMode &&
+                    lightboxTab === 'edit' &&
+                    activeBoxOverlay &&
+                    activeBoxOverlay.width > 0 &&
+                    activeBoxOverlay.height > 0 && (
+                      <div
+                        style={{
+                          left: `${activeBoxOverlay.x}%`,
+                          top: `${activeBoxOverlay.y}%`,
+                          width: `${activeBoxOverlay.width}%`,
+                          height: `${activeBoxOverlay.height}%`,
+                        }}
+                        className="pointer-events-none absolute border-2 border-dashed border-[#FFDE00] bg-[#FFDE00]/15 ring-1 ring-[#E30613]"
+                      >
+                        <span className="absolute -top-5 left-0 rounded bg-zinc-950/90 px-1.5 py-0.5 font-mono text-[10px] text-[#FFDE00]">
+                          %{Math.round(activeBoxOverlay.x)}, %{Math.round(activeBoxOverlay.y)} ·{' '}
+                          {Math.round(activeBoxOverlay.width)}×{Math.round(activeBoxOverlay.height)}
+                        </span>
+                      </div>
+                    )}
+
+                  {/* Fixed Bottom 14% Logo Safe-Zone Guide */}
+                  {showSafeZoneGuide && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-x-0 bottom-0 h-[14%] border-t-2 border-dashed border-[#FFDE00] bg-zinc-950/20"
+                    >
+                      <span className="absolute -top-5 right-2 rounded border border-[#FFDE00]/50 bg-zinc-950/90 px-2 py-0.5 text-[10px] font-medium text-[#FFDE00]">
+                        Alt %14 Logo Güvenli Alan
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Active Busy Overlay */}
+                  {(editingPreview || reframingPreview || previewing) && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-zinc-950/65 backdrop-blur-[1px]">
+                      <Loader2 className="h-6 w-6 animate-spin text-zinc-100" />
+                      <span className="text-xs font-medium text-zinc-100">
+                        {editingPreview
+                          ? 'Bölgesel düzenleme uygulanıyor...'
+                          : reframingPreview
+                            ? 'Kadraj uygulanıyor ($0)...'
+                            : 'Örnek prova hazırlanıyor...'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right Control Column */}
+              <aside className="flex min-h-0 flex-col border-t border-zinc-800 bg-zinc-900/80 lg:border-t-0 lg:border-l">
+                {isEditableVisualMode ? (
+                  <>
+                    {/* 2-Tab Selector */}
+                    <div className="grid grid-cols-2 gap-1.5 border-b border-zinc-800 p-3">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setLightboxTab('edit')}
+                        className={cn(
+                          'flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-medium transition-colors',
+                          lightboxTab === 'edit'
+                            ? 'bg-zinc-100 text-zinc-950'
+                            : 'bg-zinc-950/60 text-zinc-400 hover:text-zinc-100',
+                        )}
+                      >
+                        <Wand2 className="h-3.5 w-3.5" />
+                        <span>Bölgesel AI Düzenle</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setLightboxTab('reframe')}
+                        className={cn(
+                          'flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-medium transition-colors',
+                          lightboxTab === 'reframe'
+                            ? 'bg-zinc-100 text-zinc-950'
+                            : 'bg-zinc-950/60 text-zinc-400 hover:text-zinc-100',
+                        )}
+                      >
+                        <Move className="h-3.5 w-3.5" />
+                        <span>Anlık Kadraj ($0)</span>
+                      </button>
+                    </div>
+
+                    <div className="flex-1 space-y-4 overflow-y-auto p-4">
+                      {!previewImagePath && (
+                        <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3">
+                          <p className="text-[11px] leading-relaxed text-amber-200">
+                            Kayıtlı eski önizleme görüntüleniyor. Düzenleme veya kadraj uygulamak için önce güncel çalışma provası üretin.
+                          </p>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleGenerateProof()}
+                            className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white disabled:opacity-50"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            <span>Çalışma Provası Oluştur</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {lightboxTab === 'edit' ? (
+                        <div className="space-y-4">
+                          {/* Region status + draw controls */}
+                          <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-medium text-zinc-300">
+                                Hedef Alan
+                              </span>
+                              <span className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono text-[10px] text-zinc-200">
+                                {regionBox
+                                  ? `Seçili alan: %${Math.round(regionBox.x)}, %${Math.round(regionBox.y)}`
+                                  : 'Tüm görsel'}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setDrawRegionMode((v) => !v)}
+                                className={cn(
+                                  'inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors',
+                                  drawRegionMode
+                                    ? 'border-[#FFDE00]/60 bg-zinc-900 text-zinc-100'
+                                    : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200',
+                                )}
+                              >
+                                <Crosshair className="h-3.5 w-3.5" />
+                                <span>Bölge Seç (Kutu Çiz)</span>
+                              </button>
+
+                              {regionBox && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setRegionBox(null)}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+                                >
+                                  <Eraser className="h-3.5 w-3.5" />
+                                  <span>Seçimi Temizle</span>
+                                </button>
+                              )}
+                            </div>
+
+                            <p className="text-[11px] text-zinc-400">
+                              Görsel üzerinde fareyle sürükleyerek yalnızca değiştirmek istediğiniz bölgeyi işaretleyebilirsiniz.
+                            </p>
+                          </div>
+
+                          {/* Quick preset chips */}
+                          <div className="space-y-2">
+                            <span className="block text-[11px] font-medium text-zinc-300">
+                              Hızlı Kısayollar
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {AI_EDIT_QUICK_CHIPS.map((chip) => (
+                                <button
+                                  key={chip.label}
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setEditInstruction(chip.instruction)}
+                                  className="cursor-pointer rounded-full border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-200 transition-colors hover:border-zinc-500 hover:bg-zinc-800"
+                                >
+                                  {chip.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Turkish instruction input */}
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor="lightbox-edit-instruction"
+                              className="block text-xs font-medium text-zinc-200"
+                            >
+                              Düzenleme Talimatı (Türkçe)
+                            </label>
+                            <textarea
+                              id="lightbox-edit-instruction"
+                              rows={4}
+                              disabled={busy}
+                              value={editInstruction}
+                              maxLength={1000}
+                              onChange={(e) => setEditInstruction(e.target.value)}
+                              placeholder="Örn: Sağdaki öğrenciyi hafif yukarı taşı, alt logo şeridindeki kitapları kaldır."
+                              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-zinc-600 focus:outline-none"
+                            />
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={busy || !previewImagePath}
+                            onClick={() => void handleApplyRegionalEdit()}
+                            className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-md bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            {editingPreview ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Wand2 className="h-3.5 w-3.5" />
+                            )}
+                            <span>AI ile Görseli Düzenle</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-4">
+                          {recipe.engine_mode === 'ai_full_art' && (
+                            <p className="rounded-md border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-[11px] leading-relaxed text-zinc-300">
+                              Tam Sanat Afişi modunda başlık görsele gömülü olduğu için kaydırma başlığı da taşır; yalnızca nesneyi taşımak için Bölgesel AI Düzenle sekmesini kullanın.
+                            </p>
+                          )}
+
+                          {recipe.engine_mode === 'vision_layout' && rawPreviewUrl && (
+                            <p className="rounded-md border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
+                              Görseli doğrudan tuval üstünde sürükleyip Alt %14 Logo Güvenli Alan çizgisine göre hizalayabilirsiniz. Uygulandığında başlık ve alt imza sabit kalır.
+                            </p>
+                          )}
+
+                          <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3.5">
+                            {/* Zoom slider (100% - 150%) */}
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-xs">
+                                <label
+                                  htmlFor="reframe-scale-range"
+                                  className="flex items-center gap-1.5 font-medium text-zinc-200"
+                                >
+                                  <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
+                                  <span>Yakınlaştır</span>
+                                </label>
+                                <span className="font-mono text-[11px] text-zinc-300">
+                                  {Math.round(reframeScale * 100)}%
+                                </span>
+                              </div>
+                              <input
+                                id="reframe-scale-range"
+                                type="range"
+                                min={100}
+                                max={150}
+                                step={1}
+                                disabled={busy}
+                                value={Math.round(reframeScale * 100)}
+                                onChange={(e) =>
+                                  setReframeScale(Number(e.target.value) / 100)
+                                }
+                                className="w-full accent-zinc-100"
+                              />
+                            </div>
+
+                            {/* Horizontal offset X (-40..+40) */}
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-xs">
+                                <label
+                                  htmlFor="reframe-x-range"
+                                  className="font-medium text-zinc-200"
+                                >
+                                  Yatay Konum (X)
+                                </label>
+                                <span className="font-mono text-[11px] text-zinc-300">
+                                  {reframeOffsetX > 0 ? `+${reframeOffsetX}%` : `${reframeOffsetX}%`}
+                                </span>
+                              </div>
+                              <input
+                                id="reframe-x-range"
+                                type="range"
+                                min={-40}
+                                max={40}
+                                step={1}
+                                disabled={busy}
+                                value={reframeOffsetX}
+                                onChange={(e) => setReframeOffsetX(Number(e.target.value))}
+                                className="w-full accent-zinc-100"
+                              />
+                            </div>
+
+                            {/* Vertical offset Y (-40..+40) */}
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-xs">
+                                <label
+                                  htmlFor="reframe-y-range"
+                                  className="font-medium text-zinc-200"
+                                >
+                                  Dikey Konum (Y)
+                                </label>
+                                <span className="font-mono text-[11px] text-zinc-300">
+                                  {reframeOffsetY > 0 ? `+${reframeOffsetY}%` : `${reframeOffsetY}%`}
+                                </span>
+                              </div>
+                              <input
+                                id="reframe-y-range"
+                                type="range"
+                                min={-40}
+                                max={40}
+                                step={1}
+                                disabled={busy}
+                                value={reframeOffsetY}
+                                onChange={(e) => setReframeOffsetY(Number(e.target.value))}
+                                className="w-full accent-zinc-100"
+                              />
+                            </div>
+
+                            <button
+                              type="button"
+                              disabled={
+                                busy ||
+                                (reframeScale === 1 &&
+                                  reframeOffsetX === 0 &&
+                                  reframeOffsetY === 0)
+                              }
+                              onClick={() => {
+                                setReframeScale(1.0)
+                                setReframeOffsetX(0)
+                                setReframeOffsetY(0)
+                              }}
+                              className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              <span>Sıfırla</span>
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={busy || !previewImagePath}
+                            onClick={() => void handleApplyReframe()}
+                            className="inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-md bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            {reframingPreview ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5" />
+                            )}
+                            <span>Kadrajı Uygula ($0)</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <div className="space-y-3 p-5">
+                    <p className="text-xs font-semibold text-zinc-100">
+                      Prova İnceleme Modu
+                    </p>
+                    <p className="text-xs leading-relaxed text-zinc-400">
+                      Bu şablon{' '}
+                      <code className="font-mono text-zinc-200">
+                        {recipe.engine_mode}
+                      </code>{' '}
+                      motorunu kullandığı için tam ekran yakınlaştırma ve{' '}
+                      <span className="text-zinc-200">Alt %14 Logo Güvenli Alan</span>{' '}
+                      kontrolü etkindir.
+                    </p>
+                    <p className="text-[11px] leading-relaxed text-zinc-500">
+                      Bölgesel AI görsel düzenleme ve anlık kadraj araçları{' '}
+                      <code className="font-mono">ai_full_art</code> ve{' '}
+                      <code className="font-mono">vision_layout</code> görsel modlarında kullanılır.
+                    </p>
+                  </div>
+                )}
+              </aside>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </>
   )
 }

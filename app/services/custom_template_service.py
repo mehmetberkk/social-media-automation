@@ -11,10 +11,11 @@ import tempfile
 import uuid
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app import config as app_config
@@ -47,9 +48,13 @@ HeadlineHighlight = Literal["none", "red_strip", "yellow_strip"]
 FooterStyle = Literal["centered_emblem", "minimal_transparent", "floating_pill", "solid_bar"]
 FieldType = Literal["text", "textarea", "list", "number", "date"]
 
+_DEFAULT_CUSTOM_TEMPLATE_PREVIEWS_DIR: Path = app_config.CUSTOM_TEMPLATE_PREVIEWS_DIR
+CUSTOM_TEMPLATE_PREVIEWS_DIR: Path = app_config.CUSTOM_TEMPLATE_PREVIEWS_DIR
+
 _FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 _PREVIEW_FILENAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}\.(jpg|jpeg|png|webp)$", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_VALID_PREVIEW_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 _DEFAULT_MAX_CHARS_BY_TYPE: dict[str, int] = {
     "text": 80,
@@ -149,6 +154,31 @@ class CustomTemplatePreviewNotFoundError(CustomTemplateError):
     """Geçici önizleme dosyası bulunamadığında fırlatılır (404)."""
 
     status_code: int = 404
+
+
+class CustomTemplatePreviewPathError(CustomTemplateError, ValueError):
+    """Geçersiz önizleme düzenleme/kadraj dosya yolu veya var olmayan kaynak hatası (400)."""
+
+    status_code: int = 400
+
+
+class PreviewRegionBox(BaseModel):
+    """Görsel düzenleme için yüzde koordinatlı (0..100) bölgesel seçim kutusu."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    x: float = Field(..., ge=0.0, le=100.0)
+    y: float = Field(..., ge=0.0, le=100.0)
+    width: float = Field(..., gt=0.0, le=100.0)
+    height: float = Field(..., gt=0.0, le=100.0)
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> PreviewRegionBox:
+        if (self.x + self.width) > 100.5 or (self.y + self.height) > 100.5:
+            raise ValueError(
+                "Seçim kutusu (x + width, y + height) %100 görsel sınırını aşamaz."
+            )
+        return self
 
 
 class CustomTemplateFieldSpec(BaseModel):
@@ -1058,6 +1088,85 @@ def _atomic_write_bytes(target_path: Path, payload: bytes) -> None:
         raise
 
 
+def _resolve_custom_previews_root(custom_previews_dir: Path | None = None) -> Path:
+    if custom_previews_dir is not None:
+        return Path(custom_previews_dir).resolve()
+    if CUSTOM_TEMPLATE_PREVIEWS_DIR != _DEFAULT_CUSTOM_TEMPLATE_PREVIEWS_DIR:
+        return Path(CUSTOM_TEMPLATE_PREVIEWS_DIR).resolve()
+    return Path(app_config.CUSTOM_TEMPLATE_PREVIEWS_DIR).resolve()
+
+
+def _format_preview_image_path(target_path: Path, *, base_dir: Path | None = None) -> str:
+    resolved_base = Path(base_dir if base_dir is not None else app_config.BASE_DIR).resolve()
+    resolved_target = target_path.resolve()
+    if resolved_target.is_relative_to(resolved_base):
+        return resolved_target.relative_to(resolved_base).as_posix()
+    return resolved_target.name
+
+
+def _resolve_safe_preview_path(
+    preview_image_path: str | Path,
+    *,
+    custom_previews_dir: Path | None = None,
+    base_dir: Path | None = None,
+    prefer_raw: bool = True,
+) -> Path:
+    """Düzenleme ve kadraj işlemleri için `CUSTOM_TEMPLATE_PREVIEWS_DIR` altında güvenli kaynak yol çözer.
+
+    - `..`, harici mutlak yollar, yetkisiz dizinler veya var olmayan dosyalar için `400` fırlatır.
+    - Çift logo oluşumunu engellemek için eşleşen `<stem>_raw.jpg` varsa onu döndürür.
+    """
+    raw = str(preview_image_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise CustomTemplatePreviewPathError("Önizleme dosya yolu boş veya geçersiz.")
+
+    normalized_slashes = raw.replace("\\", "/")
+    if ".." in normalized_slashes.split("/") or ".." in raw:
+        raise CustomTemplatePreviewPathError(
+            "Geçersiz önizleme yolu: üst dizin geçişine ('..') izin verilmez."
+        )
+
+    root = _resolve_custom_previews_root(custom_previews_dir)
+    resolved_base = Path(base_dir if base_dir is not None else app_config.BASE_DIR).resolve()
+    raw_path = Path(raw)
+
+    if raw_path.is_absolute():
+        candidate = raw_path.resolve()
+    elif len(Path(normalized_slashes).parts) == 1:
+        candidate = (root / normalized_slashes).resolve()
+    else:
+        rel_parts = Path(normalized_slashes).parts
+        base_candidate = (resolved_base / raw_path).resolve()
+        if base_candidate.is_relative_to(root):
+            candidate = base_candidate
+        elif rel_parts[:3] == ("data", "tmp", "custom_template_previews") and len(rel_parts) == 4:
+            candidate = (root / rel_parts[3]).resolve()
+        else:
+            candidate = base_candidate
+
+    if not candidate.is_relative_to(root) or candidate.parent != root:
+        raise CustomTemplatePreviewPathError(
+            "Yetkisiz önizleme yolu: yalnızca geçici özel şablon önizleme dizini altındaki dosyalar düzenlenebilir."
+        )
+    if candidate.suffix.lower() not in _VALID_PREVIEW_SUFFIXES:
+        raise CustomTemplatePreviewPathError("Desteklenmeyen önizleme dosya uzantısı.")
+    if not candidate.is_file():
+        raise CustomTemplatePreviewPathError(
+            f"Düzenlenecek önizleme dosyası bulunamadı: '{candidate.name}'."
+        )
+
+    if prefer_raw and not candidate.stem.endswith("_raw"):
+        raw_candidate = (candidate.parent / f"{candidate.stem}_raw.jpg").resolve()
+        if (
+            raw_candidate.is_relative_to(root)
+            and raw_candidate.parent == root
+            and raw_candidate.is_file()
+        ):
+            return raw_candidate
+
+    return candidate
+
+
 def resolve_custom_preview_path(
     filename: str,
     *,
@@ -1076,11 +1185,7 @@ def resolve_custom_preview_path(
     ):
         raise CustomTemplatePreviewForbiddenError("Yetkisiz özel şablon önizleme dosya yolu.")
 
-    root = Path(
-        custom_previews_dir
-        if custom_previews_dir is not None
-        else app_config.CUSTOM_TEMPLATE_PREVIEWS_DIR
-    ).resolve()
+    root = _resolve_custom_previews_root(custom_previews_dir)
     candidate = (root / raw).resolve()
     if not candidate.is_relative_to(root) or candidate.parent != root:
         raise CustomTemplatePreviewForbiddenError("Yetkisiz özel şablon önizleme dosya yolu.")
@@ -1236,6 +1341,100 @@ def _extract_proof_copy(
     return headline_text, subtext_text, list_items[:6]
 
 
+def _is_light_recipe_background(recipe: CustomTemplateRecipe) -> bool:
+    return (
+        recipe.art_preset == "white_notebook_collage"
+        or (recipe.format == "REELS" and recipe.overlay_defaults.theme_variant == "light")
+    )
+
+
+def _composite_branch_footer(
+    img: Image.Image,
+    branch: BranchAccount,
+    *,
+    footer_style: FooterStyle = "centered_emblem",
+    is_light_bg: bool = False,
+    base_dir: Path | None = None,
+) -> Image.Image:
+    """Reçetenin `footer_style` seçimine göre alt %14 deterministik şube imza bandını basar."""
+    if footer_style == "centered_emblem":
+        return _composite_centered_emblem_signature(
+            img, branch, is_light_bg=is_light_bg, base_dir=base_dir
+        )
+
+    width, height = img.size
+    canvas = img.convert("RGBA")
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ov_draw = ImageDraw.Draw(overlay)
+    band_top = int(height * 0.855)
+
+    if footer_style == "solid_bar":
+        bar_fill = (255, 255, 255, 248) if is_light_bg else (7, 26, 82, 248)
+        ov_draw.rectangle([0, band_top, width, height], fill=bar_fill)
+    elif footer_style == "floating_pill":
+        pill_fill = (248, 250, 252, 225) if is_light_bg else (7, 26, 82, 215)
+        pill_border = (0, 28, 168, 90) if is_light_bg else (255, 222, 0, 140)
+        ov_draw.rounded_rectangle(
+            [48, band_top + 10, width - 48, height - 18],
+            radius=28,
+            fill=pill_fill,
+            outline=pill_border,
+            width=2,
+        )
+    else:  # minimal_transparent
+        for y in range(band_top, height):
+            progress = (y - band_top) / max(1, height - band_top)
+            alpha = int(95 * progress)
+            fill = (248, 250, 252, alpha) if is_light_bg else (4, 14, 52, alpha)
+            ov_draw.line([(0, y), (width, y)], fill=fill)
+
+    canvas = Image.alpha_composite(canvas, overlay)
+    draw = ImageDraw.Draw(canvas)
+    center_x = width // 2
+
+    use_dark_text = is_light_bg and footer_style in ("solid_bar", "floating_pill", "minimal_transparent")
+    raw_logo = (
+        branch.logo_dark_path if (use_dark_text and branch.logo_dark_path) else branch.logo_path
+    ) or branch.logo_path
+    logo_bottom_y = band_top + 20
+    if raw_logo and str(raw_logo).strip():
+        cand = Path(str(raw_logo).strip())
+        if not cand.is_absolute() and base_dir is not None:
+            cand = base_dir / cand
+        if cand.is_file():
+            try:
+                with Image.open(cand) as logo_img:
+                    rgba_logo = logo_img.convert("RGBA")
+                    target_h = 46 if footer_style == "floating_pill" else 52
+                    ratio = target_h / max(1, rgba_logo.height)
+                    target_w = max(1, min(240, int(rgba_logo.width * ratio)))
+                    resized = rgba_logo.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                    paste_x = center_x - (target_w // 2)
+                    paste_y = band_top + 18
+                    canvas.paste(resized, (paste_x, paste_y), resized)
+                    logo_bottom_y = paste_y + target_h + 6
+            except (UnidentifiedImageError, OSError, ValueError):
+                pass
+
+    text_color = (7, 26, 82, 255) if use_dark_text else (255, 255, 255, 255)
+    eyebrow_color = (7, 26, 82, 210) if use_dark_text else (255, 222, 0, 240)
+    eyebrow = (branch.brand_tagline or "final eğitim kurumları").strip()
+    eyebrow_font = _load_tr_font(18, bold=False)
+    eb_box = draw.textbbox((0, 0), eyebrow, font=eyebrow_font)
+    eb_w = eb_box[2] - eb_box[0]
+    eb_y = max(band_top + 20, logo_bottom_y)
+    draw.text((center_x - eb_w // 2, eb_y), eyebrow, font=eyebrow_font, fill=eyebrow_color)
+
+    branch_font = _load_tr_font(26, bold=True)
+    b_name = (branch.display_name or "Final VIP Kurs").strip()
+    b_box = draw.textbbox((0, 0), b_name, font=branch_font)
+    b_w = b_box[2] - b_box[0]
+    b_y = eb_y + (eb_box[3] - eb_box[1]) + 5
+    draw.text((center_x - b_w // 2, b_y), b_name, font=branch_font, fill=text_color)
+
+    return canvas.convert("RGB")
+
+
 def _composite_centered_emblem_signature(
     img: Image.Image,
     branch: BranchAccount,
@@ -1342,19 +1541,200 @@ def _draw_headline_with_highlight(
     return curr_y
 
 
-def _render_local_pillow_proof(
+def _encode_jpeg_bytes(img: Image.Image, *, quality: int = 92) -> bytes:
+    buf = BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def _composite_vision_text_overlay(
+    canvas: Image.Image,
+    recipe: CustomTemplateRecipe,
+    *,
+    name: str,
+    sample_values: Mapping[str, Any],
+    is_light_bg: bool = False,
+) -> Image.Image:
+    """`vision_layout` modu için sabit konumlu üst scrim + Türkçe tipografi katmanını basar."""
+    width, height = canvas.size
+    headline_text, subtext_text, _ = _extract_proof_copy(recipe, sample_values, name)
+    rgba = canvas.convert("RGBA")
+    scrim = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    scrim_draw = ImageDraw.Draw(scrim)
+    scrim_h = min(640, int(height * 0.42))
+    scrim_rgb = (248, 250, 252) if is_light_bg else (4, 14, 52)
+    for y in range(0, scrim_h):
+        alpha = int(165 * (1.0 - y / max(1, scrim_h)))
+        scrim_draw.line([(0, y), (width, y)], fill=(*scrim_rgb, alpha))
+    composited = Image.alpha_composite(rgba, scrim).convert("RGB")
+    draw = ImageDraw.Draw(composited)
+
+    margin_x = 76
+    usable_w = width - (margin_x * 2)
+    head_y = 220 if height >= 1600 else 92
+    head_font = _load_tr_font(62 if height < 1600 else 56, bold=True)
+    head_lines = _wrap_text_to_width(draw, headline_text, head_font, usable_w - 28, max_lines=3)
+    text_rgb = (0, 28, 168) if is_light_bg else (255, 255, 255)
+    sub_rgb = (30, 41, 59) if is_light_bg else (241, 245, 249)
+    next_y = _draw_headline_with_highlight(
+        draw,
+        head_lines,
+        x=margin_x,
+        y=head_y,
+        font=head_font,
+        highlight=recipe.headline_highlight,
+        default_text_color=text_rgb,
+    )
+    sub_font = _load_tr_font(28, bold=False)
+    sub_lines = _wrap_text_to_width(draw, subtext_text, sub_font, usable_w, max_lines=2)
+    curr_y = next_y + 14
+    for sline in sub_lines:
+        draw.text((margin_x, curr_y), sline, font=sub_font, fill=sub_rgb)
+        curr_y += 38
+    return composited
+
+
+def _composite_recipe_preview(
+    raw_img: Image.Image,
+    recipe: CustomTemplateRecipe,
+    *,
+    name: str,
+    sample_values: Mapping[str, Any],
+    branch: BranchAccount,
+    is_light_bg: bool | None = None,
+    base_dir: Path | None = None,
+) -> Image.Image:
+    """Ham görsel üzerine (`vision_layout` metni +) sabit alt şube imzasını basar."""
+    light_flag = _is_light_recipe_background(recipe) if is_light_bg is None else is_light_bg
+    working = raw_img.convert("RGB")
+    if recipe.engine_mode == "vision_layout":
+        working = _composite_vision_text_overlay(
+            working,
+            recipe,
+            name=name,
+            sample_values=sample_values,
+            is_light_bg=light_flag,
+        )
+    return _composite_branch_footer(
+        working,
+        branch,
+        footer_style=recipe.footer_style,
+        is_light_bg=light_flag,
+        base_dir=base_dir,
+    )
+
+
+def _render_local_visual_raw_canvas(
+    recipe: CustomTemplateRecipe,
+    *,
+    name: str,
+    sample_values: Mapping[str, Any],
+) -> Image.Image:
+    """`ai_full_art` ve `vision_layout` için logosuz yerel/mock ham görsel katmanını üretir."""
+    width, height = (1080, 1920) if recipe.format == "REELS" else (1080, 1350)
+    is_light_bg = _is_light_recipe_background(recipe)
+    is_yellow_bg = recipe.format == "REELS" and recipe.overlay_defaults.theme_variant == "yellow"
+
+    if is_light_bg:
+        top_rgb, bot_rgb = (255, 255, 255), (240, 244, 250)
+        text_rgb = (0, 28, 168)
+        sub_rgb = (30, 41, 59)
+        accent_rgb = (219, 234, 254)
+    elif is_yellow_bg:
+        top_rgb, bot_rgb = (255, 222, 0), (242, 194, 0)
+        text_rgb = (7, 26, 82)
+        sub_rgb = (15, 23, 42)
+        accent_rgb = (254, 240, 138)
+    else:
+        top_rgb, bot_rgb = (0, 34, 184), (7, 26, 82)
+        text_rgb = (255, 255, 255)
+        sub_rgb = (226, 232, 240)
+        accent_rgb = (29, 78, 216)
+
+    img = Image.new("RGB", (width, height), top_rgb)
+    draw = ImageDraw.Draw(img)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        r = int(top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * t)
+        g = int(top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * t)
+        b = int(top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * t)
+        draw.line([(0, y), (width, y)], fill=(r, g, b))
+
+    # Üst/orta alanda kadraj kaydırmada belirgin görsel referans sağlayan temiz stüdyo vurgusu
+    # (Alt %16 imza bölgesi bilinçli olarak tamamen temiz bırakılır)
+    draw.ellipse(
+        [int(width * 0.52), int(height * 0.36), int(width * 0.96), int(height * 0.72)],
+        outline=accent_rgb,
+        width=6,
+    )
+    draw.ellipse(
+        [int(width * 0.60), int(height * 0.42), int(width * 0.88), int(height * 0.66)],
+        fill=accent_rgb,
+    )
+
+    if recipe.engine_mode == "ai_full_art":
+        headline_text, subtext_text, _ = _extract_proof_copy(recipe, sample_values, name)
+        margin_x = 76
+        usable_w = width - (margin_x * 2)
+        badge_font = _load_tr_font(22, bold=True)
+        badge_label = f"{'9:16 REELS' if recipe.format == 'REELS' else '4:5 POST'} • AI_FULL_ART"
+        badge_y = 225 if recipe.format == "REELS" else 76
+        b_box = draw.textbbox((0, 0), badge_label, font=badge_font)
+        draw.rectangle(
+            [margin_x, badge_y, margin_x + (b_box[2] - b_box[0]) + 32, badge_y + 46],
+            fill=(227, 6, 19),
+        )
+        draw.text((margin_x + 16, badge_y + 10), badge_label, font=badge_font, fill=(255, 255, 255))
+
+        head_font = _load_tr_font(62 if recipe.format == "POST" else 56, bold=True)
+        head_lines = _wrap_text_to_width(draw, headline_text, head_font, usable_w - 36, max_lines=3)
+        next_y = _draw_headline_with_highlight(
+            draw,
+            head_lines,
+            x=margin_x,
+            y=badge_y + 80,
+            font=head_font,
+            highlight=recipe.headline_highlight,
+            default_text_color=text_rgb,
+        )
+        sub_font = _load_tr_font(28, bold=False)
+        sub_lines = _wrap_text_to_width(draw, subtext_text, sub_font, usable_w, max_lines=3)
+        curr_y = next_y + 16
+        for sline in sub_lines:
+            draw.text((margin_x, curr_y), sline, font=sub_font, fill=sub_rgb)
+            curr_y += 38
+
+    return img
+
+
+def _render_local_pillow_proof_layers(
     recipe: CustomTemplateRecipe,
     *,
     name: str,
     sample_values: Mapping[str, Any],
     branch: BranchAccount,
     base_dir: Path | None = None,
-) -> tuple[bytes, int, int]:
+) -> tuple[Image.Image | None, Image.Image, int, int]:
+    """Yerel Pillow prova katmanlarını üretir; `ai_full_art`/`vision_layout` için logosuz ham katman da döndürür."""
+    if recipe.engine_mode in ("ai_full_art", "vision_layout"):
+        raw_img = _render_local_visual_raw_canvas(
+            recipe,
+            name=name,
+            sample_values=sample_values,
+        )
+        final_img = _composite_recipe_preview(
+            raw_img,
+            recipe,
+            name=name,
+            sample_values=sample_values,
+            branch=branch,
+            base_dir=base_dir,
+        )
+        w, h = final_img.size
+        return raw_img, final_img, w, h
+
     width, height = (1080, 1920) if recipe.format == "REELS" else (1080, 1350)
-    is_light_bg = (
-        recipe.art_preset == "white_notebook_collage"
-        or (recipe.format == "REELS" and recipe.overlay_defaults.theme_variant == "light")
-    )
+    is_light_bg = _is_light_recipe_background(recipe)
     is_yellow_bg = recipe.format == "REELS" and recipe.overlay_defaults.theme_variant == "yellow"
 
     if is_light_bg:
@@ -1460,14 +1840,32 @@ def _render_local_pillow_proof(
             fill=text_rgb,
         )
 
-    composited = _composite_centered_emblem_signature(
-        img, branch, is_light_bg=is_light_bg, base_dir=base_dir
+    composited = _composite_branch_footer(
+        img,
+        branch,
+        footer_style=recipe.footer_style,
+        is_light_bg=is_light_bg,
+        base_dir=base_dir,
     )
-    from io import BytesIO
+    return None, composited, width, height
 
-    buf = BytesIO()
-    composited.save(buf, format="JPEG", quality=92)
-    return buf.getvalue(), width, height
+
+def _render_local_pillow_proof(
+    recipe: CustomTemplateRecipe,
+    *,
+    name: str,
+    sample_values: Mapping[str, Any],
+    branch: BranchAccount,
+    base_dir: Path | None = None,
+) -> tuple[bytes, int, int]:
+    _, final_img, width, height = _render_local_pillow_proof_layers(
+        recipe,
+        name=name,
+        sample_values=sample_values,
+        branch=branch,
+        base_dir=base_dir,
+    )
+    return _encode_jpeg_bytes(final_img), width, height
 
 
 def _composite_live_ai_proof(
@@ -1479,9 +1877,7 @@ def _composite_live_ai_proof(
     branch: BranchAccount,
     base_dir: Path | None = None,
 ) -> tuple[bytes, int, int]:
-    """Canlı AI görselini 1080×1350 profiline oturtup alt %14 `centered_emblem` imzasıyla birleştirir."""
-    from io import BytesIO
-
+    """Canlı AI görselini 1080×1350 profiline oturtup alt %14 imza bandıyla birleştirir."""
     with Image.open(BytesIO(raw_png_bytes)) as src_img:
         canvas = ImageOps.fit(
             src_img.convert("RGB"),
@@ -1489,41 +1885,56 @@ def _composite_live_ai_proof(
             method=Image.Resampling.LANCZOS,
         )
 
-    if recipe.engine_mode == "vision_layout":
-        headline_text, subtext_text, _ = _extract_proof_copy(recipe, sample_values, name)
-        rgba = canvas.convert("RGBA")
-        scrim = Image.new("RGBA", (1080, 1350), (0, 0, 0, 0))
-        scrim_draw = ImageDraw.Draw(scrim)
-        for y in range(0, 560):
-            alpha = int(165 * (1.0 - y / 560.0))
-            scrim_draw.line([(0, y), (1080, y)], fill=(4, 14, 52, alpha))
-        canvas = Image.alpha_composite(rgba, scrim).convert("RGB")
-        draw = ImageDraw.Draw(canvas)
-        head_font = _load_tr_font(62, bold=True)
-        head_lines = _wrap_text_to_width(draw, headline_text, head_font, 900, max_lines=3)
-        next_y = _draw_headline_with_highlight(
-            draw,
-            head_lines,
-            x=76,
-            y=92,
-            font=head_font,
-            highlight=recipe.headline_highlight,
-            default_text_color=(255, 255, 255),
-        )
-        sub_font = _load_tr_font(28, bold=False)
-        sub_lines = _wrap_text_to_width(draw, subtext_text, sub_font, 920, max_lines=2)
-        curr_y = next_y + 14
-        for sline in sub_lines:
-            draw.text((76, curr_y), sline, font=sub_font, fill=(241, 245, 249))
-            curr_y += 38
-
-    # Hem ai_full_art hem vision_layout canlı provaları 1080x1350 + alt %14 centered_emblem kompozitinden geçer (C1)
-    composited = _composite_centered_emblem_signature(
-        canvas, branch, is_light_bg=False, base_dir=base_dir
+    composited = _composite_recipe_preview(
+        canvas,
+        recipe,
+        name=name,
+        sample_values=sample_values,
+        branch=branch,
+        is_light_bg=False,
+        base_dir=base_dir,
     )
-    out = BytesIO()
-    composited.save(out, format="JPEG", quality=92)
-    return out.getvalue(), 1080, 1350
+    return _encode_jpeg_bytes(composited), 1080, 1350
+
+
+def _save_preview_pair(
+    *,
+    raw_img: Image.Image | None,
+    final_img: Image.Image,
+    custom_previews_dir: Path | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Son önizlemeyi (`<stem>.jpg`) ve varsa logosuz ham görseli (`<stem>_raw.jpg`) atomik kaydeder."""
+    preview_id = f"prev_{uuid.uuid4().hex[:12]}"
+    preview_filename = f"{preview_id}.jpg"
+    target_path = resolve_custom_preview_path(
+        preview_filename,
+        custom_previews_dir=custom_previews_dir,
+        must_exist=False,
+    )
+    _atomic_write_bytes(target_path, _encode_jpeg_bytes(final_img))
+
+    raw_preview_url: str | None = None
+    if raw_img is not None:
+        raw_filename = f"{preview_id}_raw.jpg"
+        raw_target_path = resolve_custom_preview_path(
+            raw_filename,
+            custom_previews_dir=custom_previews_dir,
+            must_exist=False,
+        )
+        _atomic_write_bytes(raw_target_path, _encode_jpeg_bytes(raw_img))
+        raw_preview_url = f"/api/v1/templates/custom-previews/{raw_filename}"
+
+    out_w, out_h = final_img.size
+    return {
+        "preview_id": preview_id,
+        "preview_filename": preview_filename,
+        "preview_image_path": _format_preview_image_path(target_path, base_dir=base_dir),
+        "preview_url": f"/api/v1/templates/custom-previews/{preview_filename}",
+        "raw_preview_url": raw_preview_url,
+        "width": out_w,
+        "height": out_h,
+    }
 
 
 def generate_recipe_proof_preview(
@@ -1591,9 +2002,8 @@ def generate_recipe_proof_preview(
         and active_recipe.engine_mode in ("ai_full_art", "vision_layout")
     )
 
-    proof_bytes: bytes
-    out_w: int
-    out_h: int
+    raw_img: Image.Image | None = None
+    final_img: Image.Image
     proof_source: str
 
     if use_live_ai:
@@ -1646,19 +2056,26 @@ def generate_recipe_proof_preview(
                 settings=active_settings,
                 must_exist=True,
             )
-            proof_bytes, out_w, out_h = _composite_live_ai_proof(
-                draft_path.read_bytes(),
+            with Image.open(draft_path) as src_img:
+                raw_img = ImageOps.fit(
+                    src_img.convert("RGB"),
+                    (1080, 1350),
+                    method=Image.Resampling.LANCZOS,
+                )
+            final_img = _composite_recipe_preview(
+                raw_img,
                 active_recipe,
                 name=clean_name,
                 sample_values=merged_samples,
                 branch=branch,
+                is_light_bg=False,
                 base_dir=base_dir,
             )
             proof_source = "live_gemini"
         except Exception as exc:
             fallback_used = True
             fallback_reason = str(exc)[:280]
-            proof_bytes, out_w, out_h = _render_local_pillow_proof(
+            raw_img, final_img, _, _ = _render_local_pillow_proof_layers(
                 active_recipe,
                 name=clean_name,
                 sample_values=merged_samples,
@@ -1667,7 +2084,7 @@ def generate_recipe_proof_preview(
             )
             proof_source = "local_fallback"
     else:
-        proof_bytes, out_w, out_h = _render_local_pillow_proof(
+        raw_img, final_img, _, _ = _render_local_pillow_proof_layers(
             active_recipe,
             name=clean_name,
             sample_values=merged_samples,
@@ -1680,28 +2097,357 @@ def generate_recipe_proof_preview(
             else "local_deterministic"
         )
 
-    preview_id = f"prev_{uuid.uuid4().hex[:12]}"
-    preview_filename = f"{preview_id}.jpg"
-    target_path = resolve_custom_preview_path(
-        preview_filename,
+    saved = _save_preview_pair(
+        raw_img=raw_img,
+        final_img=final_img,
         custom_previews_dir=custom_previews_dir,
-        must_exist=False,
+        base_dir=base_dir,
     )
-    _atomic_write_bytes(target_path, proof_bytes)
 
     return {
         "ok": True,
-        "preview_id": preview_id,
-        "preview_filename": preview_filename,
-        "preview_url": f"/api/v1/templates/custom-previews/{preview_filename}",
-        "width": out_w,
-        "height": out_h,
+        **saved,
         "recipe": active_recipe.model_dump(mode="json"),
         "sample_values": merged_samples,
         "provider": active_settings.llm_provider,
         "proof_source": proof_source,
         "fallback_used": fallback_used,
         "fallback_reason": fallback_reason,
+    }
+
+
+render_custom_template_preview = generate_recipe_proof_preview
+
+
+def _apply_mock_preview_edit(
+    source_img: Image.Image,
+    *,
+    is_light_bg: bool,
+    region_box: PreviewRegionBox | None,
+) -> Image.Image:
+    """`STUDIO_LLM_PROVIDER=mock` iken ($0) alt güvenli alan temizliği + hafif ton/bölge uyarlaması yapar."""
+    width, height = source_img.size
+    working = source_img.convert("RGB")
+
+    # 1. Hedef bölge seçiliyse o bölgeye hafif parlaklık/kontrast vurgusu uygula; değilse genel tonu hafifçe dengeler
+    if region_box is not None:
+        x1 = max(0, min(width - 1, int(round((region_box.x / 100.0) * width))))
+        y1 = max(0, min(height - 1, int(round((region_box.y / 100.0) * height))))
+        x2 = max(x1 + 1, min(width, int(round(((region_box.x + region_box.width) / 100.0) * width))))
+        y2 = max(y1 + 1, min(height, int(round(((region_box.y + region_box.height) / 100.0) * height))))
+        crop = working.crop((x1, y1, x2, y2))
+        crop = ImageEnhance.Contrast(crop).enhance(1.08)
+        crop = ImageEnhance.Brightness(crop).enhance(1.04)
+        working.paste(crop, (x1, y1))
+    else:
+        working = ImageEnhance.Contrast(working).enhance(1.05)
+
+    # 2. Alt %16 logo güvenli alanını temizleyen yumuşak stüdyo gradyan geçişi (logosuz!)
+    rgba = working.convert("RGBA")
+    sweep = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    sweep_draw = ImageDraw.Draw(sweep)
+    band_top = int(height * 0.84)
+    target_rgb = (247, 248, 250) if is_light_bg else (0, 28, 168)
+    for y in range(band_top, height):
+        progress = (y - band_top) / max(1, height - band_top)
+        alpha = int(135 * progress)
+        sweep_draw.line([(0, y), (width, y)], fill=(*target_rgb, alpha))
+    return Image.alpha_composite(rgba, sweep).convert("RGB")
+
+
+def edit_custom_template_preview(
+    *,
+    preview_image_path: str | Path,
+    recipe: CustomTemplateRecipe | Mapping[str, Any],
+    edit_instruction_tr: str,
+    region_box: PreviewRegionBox | Mapping[str, Any] | None = None,
+    name: str = "Özel Şablon",
+    sample_values: Mapping[str, Any] | None = None,
+    conn: sqlite3.Connection | None = None,
+    settings: Settings | None = None,
+    client: Any | None = None,
+    custom_previews_dir: Path | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Bölgesel veya genel talimatla önizleme görselini düzenler ve temiz alt imza kompozitini yeniden basar."""
+    try:
+        active_recipe = (
+            recipe
+            if isinstance(recipe, CustomTemplateRecipe)
+            else CustomTemplateRecipe.model_validate(dict(recipe))
+        )
+    except ValidationError as exc:
+        raise CustomTemplateValidationError(f"Geçersiz şablon reçetesi: {exc}") from exc
+
+    clean_instruction = re.sub(r"\s+", " ", str(edit_instruction_tr or "")).strip()
+    if len(clean_instruction) < 3:
+        raise CustomTemplateValidationError(
+            "Düzenleme talimatı (edit_instruction_tr) en az 3 karakter olmalıdır."
+        )
+    if len(clean_instruction) > 1000:
+        raise CustomTemplateValidationError(
+            "Düzenleme talimatı en fazla 1000 karakter olabilir."
+        )
+
+    validated_box: PreviewRegionBox | None = None
+    if region_box is not None:
+        try:
+            validated_box = (
+                region_box
+                if isinstance(region_box, PreviewRegionBox)
+                else PreviewRegionBox.model_validate(dict(region_box))
+            )
+        except ValidationError as exc:
+            raise CustomTemplateValidationError(f"Geçersiz bölge koordinatı: {exc}") from exc
+
+    source_path = _resolve_safe_preview_path(
+        preview_image_path,
+        custom_previews_dir=custom_previews_dir,
+        base_dir=base_dir,
+        prefer_raw=True,
+    )
+
+    target_w, target_h = (1080, 1920) if active_recipe.format == "REELS" else (1080, 1350)
+    aspect_ratio: Literal["4:5", "9:16"] = "9:16" if active_recipe.format == "REELS" else "4:5"
+    active_settings = settings or get_settings()
+    clean_name = str(name or "").strip() or "Özel Şablon"
+    merged_samples: dict[str, Any] = {
+        **dict(active_recipe.sample_values),
+        **dict(sample_values or {}),
+    }
+    branch = _pick_sample_branch_for_proof(conn)
+    is_light_bg = _is_light_recipe_background(active_recipe)
+
+    if validated_box is not None:
+        x1 = round(validated_box.x, 1)
+        x2 = round(min(100.0, validated_box.x + validated_box.width), 1)
+        y1 = round(validated_box.y, 1)
+        y2 = round(min(100.0, validated_box.y + validated_box.height), 1)
+        positional_prompt = (
+            f"Keep overall style, subject identity, and typography intact; "
+            f"focus the edit on region x={x1}%-{x2}%, y={y1}%-{y2}%; "
+            f"apply this edit instruction (Turkish): '{clean_instruction}'; "
+            "keep the bottom 16% clean for the deterministic branch footer."
+        )
+    else:
+        positional_prompt = (
+            f"Keep overall style, subject identity, and typography intact; "
+            f"apply this edit instruction (Turkish): '{clean_instruction}'; "
+            "keep the bottom 16% clean for the deterministic branch footer."
+        )
+
+    if active_settings.llm_provider == "gemini":
+        palette_clause = (
+            f" {google_ai_service.build_brand_palette_lock_clause()}"
+            if active_recipe.lock_brand_palette
+            else ""
+        )
+        if active_recipe.engine_mode == "vision_layout":
+            mode_clause = (
+                " Preserve ZERO embedded text, ZERO letters, ZERO watermarks, and ZERO logos."
+            )
+        else:
+            mode_clause = (
+                " Keep all Turkish diacritics (Ç, Ğ, İ, Ö, Ş, Ü, ç, ğ, ı, ö, ş, ü) accurate; "
+                "ZERO fake logos, ZERO watermarks."
+            )
+        full_prompt = f"{positional_prompt}{mode_clause}{palette_clause}".strip()
+        mime_type = (
+            "image/png" if source_path.suffix.lower() == ".png" else "image/jpeg"
+        )
+        try:
+            edited_png = google_ai_service.edit_image_bytes_with_prompt(
+                source_path.read_bytes(),
+                full_prompt,
+                aspect_ratio=aspect_ratio,
+                mime_type=mime_type,
+                settings=active_settings,
+                client=client,
+            )
+        except google_ai_service.GoogleAIConfigError as exc:
+            raise CustomTemplateError(str(exc), status_code=400) from exc
+        except google_ai_service.GoogleAIValidationError as exc:
+            raise CustomTemplateValidationError(str(exc)) from exc
+        except google_ai_service.GoogleAIExternalError as exc:
+            raise CustomTemplateError(str(exc), status_code=502) from exc
+
+        with Image.open(BytesIO(edited_png)) as ai_img:
+            edited_raw_img = ImageOps.fit(
+                ai_img.convert("RGB"),
+                (target_w, target_h),
+                method=Image.Resampling.LANCZOS,
+            )
+        preview_source = "ai_edit"
+    else:
+        try:
+            with Image.open(source_path) as src_img:
+                fitted = ImageOps.fit(
+                    src_img.convert("RGB"),
+                    (target_w, target_h),
+                    method=Image.Resampling.LANCZOS,
+                )
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise CustomTemplatePreviewPathError(
+                f"Önizleme görseli okunamadı: {exc}"
+            ) from exc
+        edited_raw_img = _apply_mock_preview_edit(
+            fitted,
+            is_light_bg=is_light_bg,
+            region_box=validated_box,
+        )
+        preview_source = "mock_edit"
+
+    final_img = _composite_recipe_preview(
+        edited_raw_img,
+        active_recipe,
+        name=clean_name,
+        sample_values=merged_samples,
+        branch=branch,
+        is_light_bg=is_light_bg,
+        base_dir=base_dir,
+    )
+    saved = _save_preview_pair(
+        raw_img=edited_raw_img,
+        final_img=final_img,
+        custom_previews_dir=custom_previews_dir,
+        base_dir=base_dir,
+    )
+    return {
+        "ok": True,
+        **saved,
+        "preview_source": preview_source,
+    }
+
+
+def _sample_edge_fill_color(
+    img: Image.Image,
+    *,
+    is_light_bg: bool,
+    lock_brand_palette: bool,
+) -> tuple[int, int, int]:
+    """Kadraj kaydırmada tuval dışı boşluklar için baskın/Marka DNA veya kenar rengini döndürür."""
+    if is_light_bg:
+        return (247, 248, 250)
+    if lock_brand_palette:
+        return (0, 28, 168)
+    w, h = img.size
+    samples: list[tuple[int, int, int]] = []
+    for x in range(0, w, max(1, w // 12)):
+        samples.append(img.getpixel((x, 0))[:3])
+        samples.append(img.getpixel((x, h - 1))[:3])
+    if not samples:
+        return (0, 28, 168)
+    avg_r = sum(c[0] for c in samples) // len(samples)
+    avg_g = sum(c[1] for c in samples) // len(samples)
+    avg_b = sum(c[2] for c in samples) // len(samples)
+    return (avg_r, avg_g, avg_b)
+
+
+def reframe_custom_template_preview(
+    *,
+    preview_image_path: str | Path,
+    recipe: CustomTemplateRecipe | Mapping[str, Any],
+    scale: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    name: str = "Özel Şablon",
+    sample_values: Mapping[str, Any] | None = None,
+    conn: sqlite3.Connection | None = None,
+    custom_previews_dir: Path | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """$0 maliyetli saf Pillow kadraj/ölçek kaydırma uygular ve başlık/alt imzayı sabit konumda yeniden basar."""
+    import math
+
+    try:
+        active_recipe = (
+            recipe
+            if isinstance(recipe, CustomTemplateRecipe)
+            else CustomTemplateRecipe.model_validate(dict(recipe))
+        )
+    except ValidationError as exc:
+        raise CustomTemplateValidationError(f"Geçersiz şablon reçetesi: {exc}") from exc
+
+    for label, val, lo, hi in (
+        ("scale", scale, 1.0, 1.6),
+        ("offset_x", offset_x, -40.0, 40.0),
+        ("offset_y", offset_y, -40.0, 40.0),
+    ):
+        if not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise CustomTemplateValidationError(f"'{label}' geçerli bir sayı olmalıdır.")
+        if float(val) < lo or float(val) > hi:
+            raise CustomTemplateValidationError(
+                f"'{label}' değeri {lo} ile {hi} arasında olmalıdır (girilen: {val})."
+            )
+
+    source_path = _resolve_safe_preview_path(
+        preview_image_path,
+        custom_previews_dir=custom_previews_dir,
+        base_dir=base_dir,
+        prefer_raw=True,
+    )
+
+    target_w, target_h = (1080, 1920) if active_recipe.format == "REELS" else (1080, 1350)
+    clean_name = str(name or "").strip() or "Özel Şablon"
+    merged_samples: dict[str, Any] = {
+        **dict(active_recipe.sample_values),
+        **dict(sample_values or {}),
+    }
+    branch = _pick_sample_branch_for_proof(conn)
+    is_light_bg = _is_light_recipe_background(active_recipe)
+
+    try:
+        with Image.open(source_path) as src_img:
+            base_img = ImageOps.fit(
+                src_img.convert("RGB"),
+                (target_w, target_h),
+                method=Image.Resampling.LANCZOS,
+            )
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise CustomTemplatePreviewPathError(
+            f"Kadrajlanacak önizleme görseli okunamadı: {exc}"
+        ) from exc
+
+    scaled_w = max(1, int(round(target_w * float(scale))))
+    scaled_h = max(1, int(round(target_h * float(scale))))
+    scaled_img = (
+        base_img.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
+        if (scaled_w, scaled_h) != (target_w, target_h)
+        else base_img
+    )
+
+    fill_rgb = _sample_edge_fill_color(
+        base_img,
+        is_light_bg=is_light_bg,
+        lock_brand_palette=active_recipe.lock_brand_palette,
+    )
+    reframed_raw = Image.new("RGB", (target_w, target_h), fill_rgb)
+    paste_x = int(round((target_w - scaled_w) / 2.0 + (float(offset_x) / 100.0) * target_w))
+    paste_y = int(round((target_h - scaled_h) / 2.0 + (float(offset_y) / 100.0) * target_h))
+    reframed_raw.paste(scaled_img, (paste_x, paste_y))
+
+    final_img = _composite_recipe_preview(
+        reframed_raw,
+        active_recipe,
+        name=clean_name,
+        sample_values=merged_samples,
+        branch=branch,
+        is_light_bg=is_light_bg,
+        base_dir=base_dir,
+    )
+    saved = _save_preview_pair(
+        raw_img=reframed_raw,
+        final_img=final_img,
+        custom_previews_dir=custom_previews_dir,
+        base_dir=base_dir,
+    )
+    return {
+        "ok": True,
+        **saved,
+        "preview_source": "local_reframe",
+        "scale": float(scale),
+        "offset_x": float(offset_x),
+        "offset_y": float(offset_y),
     }
 
 

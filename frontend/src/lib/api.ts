@@ -167,7 +167,9 @@ export interface PreviewDraftResponse {
   ok: boolean
   preview_id: string
   preview_filename: string
+  preview_image_path?: string | null
   preview_url: string
+  raw_preview_url?: string | null
   width: number
   height: number
   recipe: CustomTemplateRecipe
@@ -176,6 +178,44 @@ export interface PreviewDraftResponse {
   proof_source: string
   fallback_used: boolean
   fallback_reason: string | null
+}
+
+export interface PreviewRegionBox {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface EditTemplatePreviewRequest {
+  preview_image_path: string
+  recipe: CustomTemplateRecipe
+  edit_instruction_tr: string
+  region_box?: PreviewRegionBox | null
+  name?: string
+  sample_values?: Record<string, unknown>
+}
+
+export interface ReframeTemplatePreviewRequest {
+  preview_image_path: string
+  recipe: CustomTemplateRecipe
+  scale: number
+  offset_x: number
+  offset_y: number
+  name?: string
+  sample_values?: Record<string, unknown>
+}
+
+export interface PreviewMutationResponse {
+  ok: boolean
+  preview_id?: string
+  preview_filename?: string
+  preview_image_path: string
+  preview_url: string
+  raw_preview_url: string | null
+  preview_source: 'ai_edit' | 'mock_edit' | 'local_reframe' | string
+  width?: number
+  height?: number
 }
 
 export interface CreateCustomTemplateRequest {
@@ -1241,6 +1281,26 @@ export const api = {
 
   previewTemplateDraft(payload: PreviewTemplateDraftRequest): Promise<PreviewDraftResponse> {
     return requestJson('/api/v1/templates/preview-draft', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  editTemplatePreview(
+    payload: EditTemplatePreviewRequest,
+  ): Promise<PreviewMutationResponse> {
+    return requestJson('/api/v1/templates/preview-edit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  reframeTemplatePreview(
+    payload: ReframeTemplatePreviewRequest,
+  ): Promise<PreviewMutationResponse> {
+    return requestJson('/api/v1/templates/preview-reframe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

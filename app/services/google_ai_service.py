@@ -1201,6 +1201,36 @@ def generate_background_candidates(
     return results
 
 
+def edit_image_bytes_with_prompt(
+    source_bytes: bytes,
+    edit_prompt: str,
+    *,
+    aspect_ratio: Literal["4:5", "9:16"] = "4:5",
+    mime_type: str = "image/png",
+    settings: Settings | None = None,
+    client: Any | None = None,
+) -> bytes:
+    """Mevcut görsel baytları üzerinde Nano Banana image-edit çağrısı yapar ve PNG baytları döndürür."""
+    if not source_bytes:
+        raise GoogleAIValidationError("Düzenlenecek kaynak görsel verisi boş.")
+    clean_prompt = re.sub(r"\s+", " ", str(edit_prompt or "")).strip()
+    if not clean_prompt:
+        raise GoogleAIValidationError("Düzenleme talimatı boş olamaz.")
+
+    active = settings or get_settings()
+    active_client = client or create_genai_client(active)
+    api_key = active.gemini_api_key.get_secret_value().strip()
+    image_model = (active.gemini_image_model or "gemini-2.5-flash-image").strip()
+    image_part = types.Part.from_bytes(data=source_bytes, mime_type=mime_type)
+    return _generate_single_image_bytes(
+        active_client,
+        image_model=image_model,
+        contents=[image_part, clean_prompt],
+        aspect_ratio=aspect_ratio,
+        api_key=api_key,
+    )
+
+
 def edit_background_draft(
     draft_id: str,
     instruction_tr: str,
@@ -1236,8 +1266,6 @@ def edit_background_draft(
         settings=active,
         must_exist=True,
     )
-    active_client = client or create_genai_client(active)
-    api_key = active.gemini_api_key.get_secret_value().strip()
     image_model = (active.gemini_image_model or "gemini-2.5-flash-image").strip()
     resolved_ratio = resolve_concept_aspect_ratio(
         clean_code,
@@ -1281,13 +1309,13 @@ def edit_background_draft(
             f"Preserve the theme palette: {THEME_PALETTES[clean_theme]['description']}. "
             f"{negative_rule}{palette_clause}"
         )
-    image_part = types.Part.from_bytes(data=source_bytes, mime_type="image/png")
-    png_bytes = _generate_single_image_bytes(
-        active_client,
-        image_model=image_model,
-        contents=[image_part, edit_prompt],
+    png_bytes = edit_image_bytes_with_prompt(
+        source_bytes,
+        edit_prompt,
         aspect_ratio=resolved_ratio,
-        api_key=api_key,
+        mime_type="image/png",
+        settings=active,
+        client=client,
     )
 
     new_draft_id = f"draft_{uuid.uuid4().hex[:12]}"

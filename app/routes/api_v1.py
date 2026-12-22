@@ -240,6 +240,43 @@ class PreviewTemplateDraftRequest(BaseModel):
     revision_note: str | None = None
 
 
+class PreviewTemplateEditRequest(BaseModel):
+    """Adım 2 prova görseli bölgesel AI düzenleme isteği."""
+
+    preview_image_path: str = Field(..., min_length=1)
+    recipe: dict[str, Any]
+    edit_instruction_tr: str = Field(..., min_length=3, max_length=1000)
+    region_box: custom_template_service.PreviewRegionBox | None = None
+    name: str = "Özel Şablon"
+    sample_values: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("preview_image_path", "edit_instruction_tr", mode="before")
+    @classmethod
+    def _strip_fields(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class PreviewTemplateReframeRequest(BaseModel):
+    """Adım 2 prova görseli $0 anlık kadraj ve konum kaydırma isteği."""
+
+    preview_image_path: str = Field(..., min_length=1)
+    recipe: dict[str, Any]
+    scale: float = Field(default=1.0, ge=1.0, le=1.6)
+    offset_x: float = Field(default=0.0, ge=-40.0, le=40.0)
+    offset_y: float = Field(default=0.0, ge=-40.0, le=40.0)
+    name: str = "Özel Şablon"
+    sample_values: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("preview_image_path", mode="before")
+    @classmethod
+    def _strip_path(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
 class CreateCustomTemplateRequest(BaseModel):
     """Yeni özel şablon kalıcı kayıt isteği."""
 
@@ -1457,6 +1494,56 @@ def api_preview_template_draft(
                 ai_drafts_dir=_resolve_ai_drafts_dir(ctx),
                 style_references_dir=ctx.style_references_dir,
                 templates_dir=ctx.templates_dir,
+                base_dir=ctx.base_dir,
+            )
+    except custom_template_service.CustomTemplateError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
+
+
+@router.post("/templates/preview-edit")
+def api_edit_template_preview(
+    payload: PreviewTemplateEditRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Geçici prova görseli üzerinde bölgesel AI (veya mock $0) image-to-image düzenleme uygular."""
+    try:
+        with open_db(ctx) as conn:
+            result = custom_template_service.edit_custom_template_preview(
+                preview_image_path=payload.preview_image_path,
+                recipe=payload.recipe,
+                edit_instruction_tr=payload.edit_instruction_tr,
+                region_box=payload.region_box,
+                name=payload.name,
+                sample_values=payload.sample_values,
+                conn=conn,
+                settings=ctx.settings,
+                custom_previews_dir=ctx.custom_template_previews_dir,
+                base_dir=ctx.base_dir,
+            )
+    except custom_template_service.CustomTemplateError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
+
+
+@router.post("/templates/preview-reframe")
+def api_reframe_template_preview(
+    payload: PreviewTemplateReframeRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Geçici prova görseli üzerinde $0 yerel kadraj/yakınlaştırma uygular."""
+    try:
+        with open_db(ctx) as conn:
+            result = custom_template_service.reframe_custom_template_preview(
+                preview_image_path=payload.preview_image_path,
+                recipe=payload.recipe,
+                scale=payload.scale,
+                offset_x=payload.offset_x,
+                offset_y=payload.offset_y,
+                name=payload.name,
+                sample_values=payload.sample_values,
+                conn=conn,
+                custom_previews_dir=ctx.custom_template_previews_dir,
                 base_dir=ctx.base_dir,
             )
     except custom_template_service.CustomTemplateError as exc:

@@ -1340,3 +1340,268 @@ def test_t029_custom_post_editor_200_and_custom_reels_409_overlay_defaults(
             "theme_variant": "yellow",
         }
         assert r_props["layout_overrides"]["themeVariant"] == "yellow"
+
+
+# ---------------------------------------------------------------------------
+# Görsel Prova Lightbox: _raw.jpg saklama, bölgesel AI düzenleme ve $0 kadraj
+# ---------------------------------------------------------------------------
+
+
+def test_preview_edit_with_region_box_preserves_raw_and_blocks_traversal(
+    tmp_path: Path,
+) -> None:
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=False)
+    with TestClient(env["app"]) as client:
+        conn = get_connection(env["db_path"])
+        try:
+            _seed_branches(conn, env["logos_dir"], count=1)
+        finally:
+            conn.close()
+
+        draft_res = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Bölgesel Düzenleme Testi",
+                "format": "POST",
+                "engine_preference": "ai_full_art",
+                "brief_tr": "Elektrik mavi zemin üzerinde tam sanat afiş tasarımı.",
+            },
+        )
+        assert draft_res.status_code == 200
+        recipe = draft_res.json()["recipe"]
+
+        prev_res = client.post(
+            "/api/v1/templates/preview-draft",
+            json={
+                "name": "Bölgesel Düzenleme Testi",
+                "brief_tr": "Elektrik mavi zemin üzerinde tam sanat afiş tasarımı.",
+                "recipe": recipe,
+            },
+        )
+        assert prev_res.status_code == 200, prev_res.text
+        prev_data = prev_res.json()
+        assert prev_data["raw_preview_url"]
+        assert prev_data["preview_image_path"]
+
+        initial_stem = Path(prev_data["preview_filename"]).stem
+        initial_raw = env["custom_previews_dir"] / f"{initial_stem}_raw.jpg"
+        initial_final = env["custom_previews_dir"] / f"{initial_stem}.jpg"
+        assert initial_raw.is_file()
+        assert initial_final.is_file()
+        assert initial_raw.read_bytes() != initial_final.read_bytes()
+
+        # Geçerli preview_image_path + region_box ile preview-edit (mock $0)
+        edit_res = client.post(
+            "/api/v1/templates/preview-edit",
+            json={
+                "preview_image_path": prev_data["preview_image_path"],
+                "recipe": recipe,
+                "edit_instruction_tr": "Sağdaki öğrenciyi yukarı taşı ve alt logo alanını temizle",
+                "region_box": {"x": 40.0, "y": 20.0, "width": 45.0, "height": 50.0},
+            },
+        )
+        assert edit_res.status_code == 200, edit_res.text
+        edit_data = edit_res.json()
+        assert edit_data["preview_source"] == "mock_edit"
+        assert edit_data["preview_image_path"] != prev_data["preview_image_path"]
+        assert edit_data["raw_preview_url"]
+
+        new_stem = Path(edit_data["preview_filename"]).stem
+        new_raw = env["custom_previews_dir"] / f"{new_stem}_raw.jpg"
+        new_final = env["custom_previews_dir"] / f"{new_stem}.jpg"
+        assert new_raw.is_file()
+        assert new_final.is_file()
+        assert new_raw.read_bytes() != new_final.read_bytes()
+
+        with Image.open(new_raw) as im_raw, Image.open(new_final) as im_final:
+            assert im_raw.size == (1080, 1350)
+            assert im_final.size == (1080, 1350)
+
+        assert client.get(edit_data["preview_url"]).status_code == 200
+        assert client.get(edit_data["raw_preview_url"]).status_code == 200
+
+        # ../ path-traversal, harici mutlak yol ve var olmayan dosya -> 400
+        for bad_path in (
+            "../.env",
+            "../../.env",
+            "data/tmp/custom_template_previews/../../.env",
+            str(env["env_file"]),
+            "prev_missing_file_000.jpg",
+        ):
+            bad_res = client.post(
+                "/api/v1/templates/preview-edit",
+                json={
+                    "preview_image_path": bad_path,
+                    "recipe": recipe,
+                    "edit_instruction_tr": "Alt alanı temizle",
+                },
+            )
+            assert bad_res.status_code == 400, (bad_path, bad_res.status_code, bad_res.text)
+
+        # Kısa talimat ve sınır dışı region_box -> 422
+        assert (
+            client.post(
+                "/api/v1/templates/preview-edit",
+                json={
+                    "preview_image_path": prev_data["preview_image_path"],
+                    "recipe": recipe,
+                    "edit_instruction_tr": "ab",
+                },
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/templates/preview-edit",
+                json={
+                    "preview_image_path": prev_data["preview_image_path"],
+                    "recipe": recipe,
+                    "edit_instruction_tr": "Bölgeyi düzenle",
+                    "region_box": {"x": 80.0, "y": 10.0, "width": 40.0, "height": 20.0},
+                },
+            ).status_code
+            == 422
+        )
+
+    # Gemini sağlayıcısı açıkken logosuz _raw.jpg ile Nano Banana hattının çağrıldığını doğrula
+    gemini_settings = env["settings"].model_copy(
+        update={"llm_provider": "gemini", "gemini_api_key": "fake-key"}
+    )
+    captured_prompts: list[str] = []
+    captured_source_bytes: list[bytes] = []
+
+    def _fake_nano_banana(source_bytes: bytes, edit_prompt: str, **kwargs: Any) -> bytes:
+        captured_source_bytes.append(source_bytes)
+        captured_prompts.append(edit_prompt)
+        return _make_png_bytes((10, 40, 175), (540, 675))
+
+    with patch(
+        "app.services.custom_template_service.google_ai_service.edit_image_bytes_with_prompt",
+        side_effect=_fake_nano_banana,
+    ):
+        ai_res = custom_template_service.edit_custom_template_preview(
+            preview_image_path=prev_data["preview_image_path"],
+            recipe=recipe,
+            edit_instruction_tr="Alt kısmı sadeleştir",
+            region_box={"x": 40.0, "y": 20.0, "width": 45.0, "height": 50.0},
+            settings=gemini_settings,
+            custom_previews_dir=env["custom_previews_dir"],
+            base_dir=env["root"],
+        )
+    assert ai_res["preview_source"] == "ai_edit"
+    assert len(captured_prompts) == 1
+    assert "x=40.0%-85.0%" in captured_prompts[0]
+    assert "y=20.0%-70.0%" in captured_prompts[0]
+    assert "bottom 16%" in captured_prompts[0]
+    assert captured_source_bytes[0] == initial_raw.read_bytes()
+
+
+def test_preview_reframe_scale_offset_preserves_dimensions_and_rejects_invalid(
+    tmp_path: Path,
+) -> None:
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=False)
+    with TestClient(env["app"]) as client:
+        conn = get_connection(env["db_path"])
+        try:
+            _seed_branches(conn, env["logos_dir"], count=1)
+        finally:
+            conn.close()
+
+        draft_res = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Kadraj Testi",
+                "format": "POST",
+                "engine_preference": "vision_layout",
+                "brief_tr": "Serbest tuval afişi, öğrenci görseli üstte hizalı olsun.",
+            },
+        )
+        assert draft_res.status_code == 200
+        recipe = draft_res.json()["recipe"]
+
+        prev_res = client.post(
+            "/api/v1/templates/preview-draft",
+            json={
+                "name": "Kadraj Testi",
+                "brief_tr": "Serbest tuval afişi, öğrenci görseli üstte hizalı olsun.",
+                "recipe": recipe,
+            },
+        )
+        assert prev_res.status_code == 200, prev_res.text
+        prev_data = prev_res.json()
+        assert prev_data["raw_preview_url"]
+
+        # $0 kadraj sırasında hiçbir AI görsel fonksiyonunun çağrılmadığını garantile
+        with (
+            patch(
+                "app.services.custom_template_service.google_ai_service.edit_image_bytes_with_prompt",
+                side_effect=AssertionError("AI çağrısı yapılmamalıdır"),
+            ),
+            patch(
+                "app.services.custom_template_service.google_ai_service.generate_background_candidates",
+                side_effect=AssertionError("AI çağrısı yapılmamalıdır"),
+            ),
+        ):
+            reframe_res = client.post(
+                "/api/v1/templates/preview-reframe",
+                json={
+                    "preview_image_path": prev_data["preview_image_path"],
+                    "recipe": recipe,
+                    "scale": 1.15,
+                    "offset_x": 0.0,
+                    "offset_y": -12.0,
+                },
+            )
+
+        assert reframe_res.status_code == 200, reframe_res.text
+        rf_data = reframe_res.json()
+        assert rf_data["preview_source"] == "local_reframe"
+        assert rf_data["preview_image_path"] != prev_data["preview_image_path"]
+        assert rf_data["raw_preview_url"]
+
+        rf_stem = Path(rf_data["preview_filename"]).stem
+        rf_raw = env["custom_previews_dir"] / f"{rf_stem}_raw.jpg"
+        rf_final = env["custom_previews_dir"] / f"{rf_stem}.jpg"
+        assert rf_raw.is_file()
+        assert rf_final.is_file()
+        assert rf_raw.read_bytes() != rf_final.read_bytes()
+
+        with Image.open(rf_raw) as im_raw, Image.open(rf_final) as im_final:
+            assert im_raw.size == (1080, 1350)
+            assert im_final.size == (1080, 1350)
+
+        # Geçersiz yol / traversal -> 400
+        for bad_path in (
+            "../.env",
+            "../../.env",
+            str(env["env_file"]),
+            "prev_missing_999.jpg",
+        ):
+            r_bad_path = client.post(
+                "/api/v1/templates/preview-reframe",
+                json={
+                    "preview_image_path": bad_path,
+                    "recipe": recipe,
+                    "scale": 1.1,
+                    "offset_x": 0.0,
+                    "offset_y": 0.0,
+                },
+            )
+            assert r_bad_path.status_code == 400, (bad_path, r_bad_path.status_code)
+
+        # Sınır dışı scale / offset -> 422
+        for bad_params in (
+            {"scale": 0.85, "offset_x": 0.0, "offset_y": 0.0},
+            {"scale": 1.75, "offset_x": 0.0, "offset_y": 0.0},
+            {"scale": 1.1, "offset_x": 45.0, "offset_y": 0.0},
+            {"scale": 1.1, "offset_x": 0.0, "offset_y": -45.0},
+        ):
+            r_bad_val = client.post(
+                "/api/v1/templates/preview-reframe",
+                json={
+                    "preview_image_path": prev_data["preview_image_path"],
+                    "recipe": recipe,
+                    **bad_params,
+                },
+            )
+            assert r_bad_val.status_code == 422, (bad_params, r_bad_val.status_code)
