@@ -526,6 +526,8 @@ class ConceptTemplateRecord(BaseModel):
     manifest_path: str | None = None
     is_active: bool = False
     overflow_validated: bool = False
+    is_deleted: bool = False
+    deleted_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -562,6 +564,13 @@ class ConceptTemplateRecord(BaseModel):
         updated_at = (
             datetime.fromisoformat(row["updated_at"]) if row["updated_at"] else None
         )
+        is_deleted = bool(row["is_deleted"]) if "is_deleted" in keys and row["is_deleted"] is not None else False
+        raw_deleted_at = row["deleted_at"] if "deleted_at" in keys else None
+        deleted_at = (
+            datetime.fromisoformat(raw_deleted_at)
+            if isinstance(raw_deleted_at, str) and raw_deleted_at.strip()
+            else (raw_deleted_at if isinstance(raw_deleted_at, datetime) else None)
+        )
         return cls(
             id=row["id"],
             code=row["code"],
@@ -576,6 +585,8 @@ class ConceptTemplateRecord(BaseModel):
             manifest_path=row["manifest_path"],
             is_active=bool(row["is_active"]),
             overflow_validated=bool(row["overflow_validated"]),
+            is_deleted=is_deleted,
+            deleted_at=deleted_at,
             created_at=created_at,
             updated_at=updated_at,
         )

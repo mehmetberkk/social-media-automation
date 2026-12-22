@@ -6,6 +6,7 @@ import {
   Layers,
   Loader2,
   Play,
+  RotateCcw,
   Trash2,
   Upload,
 } from 'lucide-react'
@@ -117,6 +118,13 @@ function withCacheBust(url: string | null | undefined, token: number): string | 
   return `${url}${url.includes('?') ? '&' : '?'}v=${token}`
 }
 
+function formatDeletedAt(iso: string | null | undefined): string | null {
+  if (!iso) return null
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return null
+  return d.toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' })
+}
+
 export function TemplatesPage() {
   const [templates, setTemplates] = useState<StudioTemplate[]>([])
   const [loading, setLoading] = useState(true)
@@ -140,6 +148,24 @@ export function TemplatesPage() {
   const [dragActive, setDragActive] = useState(false)
   const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null)
   const [deletingName, setDeletingName] = useState<string | null>(null)
+
+  const [selectedPendingCodes, setSelectedPendingCodes] = useState<string[]>([])
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false)
+  const [bulkDeleting, setBulkDeleting] = useState(false)
+  const [bulkConflict, setBulkConflict] = useState<{
+    codes: string[]
+    totalBatches: number
+    totalJobs: number
+  } | null>(null)
+
+  const [cardConfirmCode, setCardConfirmCode] = useState<string | null>(null)
+  const [cardConflict, setCardConflict] = useState<{
+    code: string
+    batches: number
+    jobs: number
+  } | null>(null)
+  const [cardDeletingCode, setCardDeletingCode] = useState<string | null>(null)
+  const [restoringCode, setRestoringCode] = useState<string | null>(null)
 
   const [poolTab, setPoolTab] = useState<'pool' | 'ai'>('pool')
   const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null)
@@ -167,7 +193,7 @@ export function TemplatesPage() {
       setError(null)
     }
     try {
-      const res = await api.listTemplates()
+      const res = await api.listTemplates(true)
       setTemplates(res.templates)
     } catch (err) {
       if (!silent) {
@@ -507,32 +533,323 @@ export function TemplatesPage() {
     }
   }
 
-  const activeTemplates = useMemo(
-    () => templates.filter((t) => t.is_active && t.visual_approved),
+  const liveTemplates = useMemo(
+    () => templates.filter((t) => !t.is_deleted),
     [templates],
+  )
+  const activeTemplates = useMemo(
+    () => liveTemplates.filter((t) => t.is_active && t.visual_approved),
+    [liveTemplates],
   )
   const pendingTemplates = useMemo(
-    () => templates.filter((t) => !(t.is_active && t.visual_approved)),
+    () => liveTemplates.filter((t) => !(t.is_active && t.visual_approved)),
+    [liveTemplates],
+  )
+  const deletedTemplates = useMemo(
+    () => templates.filter((t) => Boolean(t.is_deleted)),
     [templates],
   )
+  const effectiveSelectedPendingCodes = useMemo(() => {
+    const valid = new Set(pendingTemplates.map((t) => t.code))
+    return selectedPendingCodes.filter((code) => valid.has(code))
+  }, [pendingTemplates, selectedPendingCodes])
 
-  const renderTemplateGrid = (items: StudioTemplate[]) => (
+  const handleTogglePendingSelect = (code: string) => {
+    setBulkConflict(null)
+    setSelectedPendingCodes((prev) =>
+      prev.includes(code) ? prev.filter((item) => item !== code) : [...prev, code],
+    )
+  }
+
+  const handleDeleteCardTemplate = async (tpl: StudioTemplate, cascade = false) => {
+    setCardDeletingCode(tpl.code)
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await api.deleteTemplate(tpl.code, cascade, false)
+      setCardConfirmCode(null)
+      setCardConflict(null)
+      setSelectedPendingCodes((prev) => prev.filter((c) => c !== tpl.code))
+      if (selectedCode === tpl.code) {
+        closeTemplateSheet()
+      }
+      await loadTemplates(true)
+      const linkedNote =
+        res.deleted_batches_count > 0 || res.deleted_jobs_count > 0
+          ? ` (${res.deleted_batches_count} parti, ${res.deleted_jobs_count} iş temizlendi)`
+          : ''
+      setNotice(
+        `"${tpl.name}" listeden kaldırıldı${linkedNote}. Diskteki manifest dosyaları korundu.`,
+      )
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const batches = Number(err.data?.linked_batches_count ?? 0)
+        const jobs = Number(err.data?.linked_jobs_count ?? 0)
+        setCardConfirmCode(tpl.code)
+        setCardConflict({ code: tpl.code, batches, jobs })
+      } else {
+        setError(
+          err instanceof ApiError ? err.message : 'Şablon silinirken hata oluştu.',
+        )
+      }
+    } finally {
+      setCardDeletingCode(null)
+    }
+  }
+
+  const handleBulkDeletePending = async (cascade = false) => {
+    const targetCodes =
+      cascade && bulkConflict
+        ? bulkConflict.codes
+        : effectiveSelectedPendingCodes.length > 0
+          ? effectiveSelectedPendingCodes
+          : pendingTemplates.map((t) => t.code)
+
+    if (targetCodes.length === 0) {
+      setBulkConfirmOpen(false)
+      setBulkConflict(null)
+      return
+    }
+
+    setBulkDeleting(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await api.bulkDeleteTemplates(targetCodes, cascade, false)
+      if (selectedCode && res.deleted_codes.includes(selectedCode)) {
+        closeTemplateSheet()
+      }
+      await loadTemplates(true)
+
+      const linkedCodes = Object.keys(res.linked_summary?.by_code ?? {})
+      const hasLinkedConflict =
+        !cascade &&
+        linkedCodes.length > 0 &&
+        (res.linked_summary.total_batches > 0 || res.linked_summary.total_jobs > 0)
+
+      if (hasLinkedConflict) {
+        setBulkConfirmOpen(true)
+        setBulkConflict({
+          codes: linkedCodes,
+          totalBatches: res.linked_summary.total_batches,
+          totalJobs: res.linked_summary.total_jobs,
+        })
+        setSelectedPendingCodes(linkedCodes)
+        if (res.deleted_codes.length > 0) {
+          setNotice(
+            `${res.deleted_codes.length} şablon kaldırıldı; ${linkedCodes.length} şablonda bağlı kayıt bulunduğu için onayınız bekleniyor.`,
+          )
+        }
+      } else {
+        setBulkConfirmOpen(false)
+        setBulkConflict(null)
+        setSelectedPendingCodes([])
+        const linkedNote =
+          res.deleted_batches_count > 0 || res.deleted_jobs_count > 0
+            ? ` (${res.deleted_batches_count} parti, ${res.deleted_jobs_count} iş temizlendi)`
+            : ''
+        setNotice(
+          `${res.deleted_codes.length} şablon listeden kaldırıldı${linkedNote}. Diskteki manifest dosyaları korundu.`,
+        )
+      }
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : 'Onay bekleyen şablonlar silinirken hata oluştu.',
+      )
+    } finally {
+      setBulkDeleting(false)
+    }
+  }
+
+  const handleRestoreTemplate = async (tpl: StudioTemplate) => {
+    setRestoringCode(tpl.code)
+    setError(null)
+    setNotice(null)
+    try {
+      await api.restoreTemplate(tpl.code)
+      await loadTemplates(true)
+      setNotice(`"${tpl.name}" geri yüklendi.`)
+    } catch (err) {
+      setError(
+        err instanceof ApiError ? err.message : 'Şablon geri yüklenirken hata oluştu.',
+      )
+    } finally {
+      setRestoringCode(null)
+    }
+  }
+
+  const renderPendingSectionHeader = () => {
+    const selectedCount = effectiveSelectedPendingCodes.length
+    const isSelectionMode = selectedCount > 0
+    const pendingCount = pendingTemplates.length
+
+    return (
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-medium tracking-tight text-foreground">
+              Onay Bekleyenler
+            </h2>
+            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-elevated px-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+              {pendingCount}
+            </span>
+          </div>
+
+          {pendingCount > 0 && (
+            <div className="flex items-center gap-2">
+              {isSelectionMode && (
+                <button
+                  type="button"
+                  disabled={bulkDeleting}
+                  onClick={() => {
+                    setSelectedPendingCodes([])
+                    setBulkConflict(null)
+                  }}
+                  className="cursor-pointer text-[11px] text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                >
+                  Seçimi Temizle
+                </button>
+              )}
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={bulkDeleting}
+                onClick={() => {
+                  setBulkConflict(null)
+                  setBulkConfirmOpen((prev) => !prev)
+                }}
+                className="h-7 px-2.5 text-[11px] text-muted-foreground hover:border-status-rose/40 hover:text-status-rose"
+              >
+                <Trash2 className="h-3 w-3" />
+                {isSelectionMode
+                  ? `Seçilenleri Sil (${selectedCount})`
+                  : 'Onay Bekleyenleri Temizle'}
+              </Button>
+            </div>
+          )}
+        </div>
+
+        {bulkConfirmOpen && pendingCount > 0 && (
+          <div
+            role="region"
+            aria-label="Toplu şablon silme onayı"
+            className={cn(
+              'flex flex-col gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between',
+              bulkConflict
+                ? 'border-status-amber/40 bg-status-amber-bg'
+                : 'border-border-strong bg-elevated/80',
+            )}
+          >
+            <p className="text-foreground">
+              {bulkConflict ? (
+                <>
+                  <span className="font-medium tabular-nums">
+                    {bulkConflict.codes.length} şablonda
+                  </span>{' '}
+                  toplam{' '}
+                  <span className="font-medium tabular-nums">
+                    {bulkConflict.totalBatches} parti / {bulkConflict.totalJobs} bağlı iş
+                  </span>{' '}
+                  bulundu. Bağlı kayıt ve çıktılarla birlikte silinsin mi?
+                </>
+              ) : isSelectionMode ? (
+                <>
+                  Seçili{' '}
+                  <span className="font-medium tabular-nums">{selectedCount}</span> onay
+                  bekleyen şablon listeden kaldırılacak. Devam edilsin mi?
+                </>
+              ) : (
+                <>
+                  Onay bekleyen{' '}
+                  <span className="font-medium tabular-nums">{pendingCount}</span> şablon
+                  listeden kaldırılacak. Devam edilsin mi?
+                </>
+              )}
+            </p>
+            <div className="flex shrink-0 items-center gap-2">
+              {bulkConflict ? (
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={bulkDeleting}
+                  onClick={() => void handleBulkDeletePending(true)}
+                  className="h-7 px-3 text-[11px]"
+                >
+                  {bulkDeleting && <Loader2 className="h-3 w-3 animate-spin" />}
+                  Birlikte Sil
+                </Button>
+              ) : (
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={bulkDeleting}
+                  onClick={() => void handleBulkDeletePending(false)}
+                  className="h-7 px-3 text-[11px]"
+                >
+                  {bulkDeleting && <Loader2 className="h-3 w-3 animate-spin" />}
+                  {isSelectionMode ? `Seçilenleri Sil (${selectedCount})` : 'Tümünü Sil'}
+                </Button>
+              )}
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={bulkDeleting}
+                onClick={() => {
+                  setBulkConfirmOpen(false)
+                  setBulkConflict(null)
+                }}
+                className="h-7 px-2.5 text-[11px]"
+              >
+                İptal
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const renderTemplateGrid = (
+    items: StudioTemplate[],
+    options?: { selectablePending?: boolean },
+  ) => (
     <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-4">
       {items.map((tpl) => {
         const isApproved = tpl.is_active && tpl.visual_approved
         const ratio = formatAspectRatio(tpl.width, tpl.height)
         const mediaLabel = formatMediaTypeLabel(tpl.media_type)
         const displayTitle = formatTemplateCardTitle(tpl.name)
+        const isSelectedForBulk =
+          Boolean(options?.selectablePending) &&
+          effectiveSelectedPendingCodes.includes(tpl.code)
+        const isCardConfirming = cardConfirmCode === tpl.code
+        const activeCardConflict =
+          cardConflict && cardConflict.code === tpl.code ? cardConflict : null
+        const isCardDeleting = cardDeletingCode === tpl.code
 
         return (
-          <button
+          <div
             key={tpl.code}
-            type="button"
+            role="button"
+            tabIndex={0}
             title={tpl.name}
             onClick={() => openTemplateSheet(tpl)}
-            className="group flex cursor-pointer flex-col overflow-hidden rounded-lg border border-border bg-surface text-left transition-colors duration-150 hover:border-border-strong focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-foreground/30"
+            onKeyDown={(e) => {
+              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault()
+                openTemplateSheet(tpl)
+              }
+            }}
+            className={cn(
+              'group flex cursor-pointer flex-col overflow-hidden rounded-lg border bg-surface text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-foreground/30',
+              isSelectedForBulk
+                ? 'border-foreground'
+                : 'border-border hover:border-border-strong',
+            )}
           >
-            <div className="aspect-[4/5] w-full overflow-hidden border-b border-border bg-elevated">
+            <div className="relative aspect-[4/5] w-full overflow-hidden border-b border-border bg-elevated">
               {tpl.preview_url ? (
                 <img
                   src={withCacheBust(tpl.preview_url, previewCacheToken) ?? tpl.preview_url}
@@ -547,6 +864,28 @@ export function TemplatesPage() {
                     {tpl.width}×{tpl.height}
                   </span>
                 </div>
+              )}
+
+              {options?.selectablePending && (
+                <label
+                  onClick={(e) => e.stopPropagation()}
+                  title={`${displayTitle} şablonunu seç`}
+                  className={cn(
+                    'absolute left-2 top-2 inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded border backdrop-blur-sm transition-colors duration-150',
+                    isSelectedForBulk
+                      ? 'border-white bg-zinc-950/90'
+                      : 'border-white/30 bg-zinc-950/60 hover:border-white/60',
+                  )}
+                >
+                  <input
+                    type="checkbox"
+                    checked={isSelectedForBulk}
+                    aria-label={`${tpl.name} şablonunu toplu silme için seç`}
+                    onChange={() => handleTogglePendingSelect(tpl.code)}
+                    onClick={(e) => e.stopPropagation()}
+                    className="h-3.5 w-3.5 cursor-pointer accent-zinc-100"
+                  />
+                </label>
               )}
             </div>
 
@@ -567,15 +906,94 @@ export function TemplatesPage() {
               )}
 
               <div className="mt-auto pt-2.5">
-                <div className="flex items-center justify-between border-t border-border pt-2 text-[11px] tabular-nums text-muted-foreground">
-                  <span>
-                    <span className="font-mono tabular-nums">{ratio}</span> {mediaLabel}
-                  </span>
-                  <span>{tpl.pool_count} görsel</span>
-                </div>
+                {isCardConfirming ? (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className={cn(
+                      'flex flex-col gap-1.5 rounded-md border px-2 py-1.5',
+                      activeCardConflict
+                        ? 'border-status-amber/40 bg-status-amber-bg'
+                        : 'border-border-strong bg-elevated',
+                    )}
+                  >
+                    <p className="text-[11px] font-medium leading-snug text-foreground tabular-nums">
+                      {activeCardConflict
+                        ? `${activeCardConflict.batches} parti / ${activeCardConflict.jobs} bağlı iş var.`
+                        : 'Silinsin mi?'}
+                    </p>
+                    <div className="flex items-center gap-1.5">
+                      {activeCardConflict ? (
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={isCardDeleting}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleDeleteCardTemplate(tpl, true)
+                          }}
+                          className="h-6 px-2 text-[11px]"
+                        >
+                          {isCardDeleting && (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          )}
+                          Birlikte Sil
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={isCardDeleting}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleDeleteCardTemplate(tpl, false)
+                          }}
+                          className="h-6 px-2 text-[11px]"
+                        >
+                          {isCardDeleting && (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          )}
+                          Sil
+                        </Button>
+                      )}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={isCardDeleting}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setCardConfirmCode(null)
+                          setCardConflict(null)
+                        }}
+                        className="h-6 px-2 text-[11px]"
+                      >
+                        İptal
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 border-t border-border pt-2 text-[11px] tabular-nums text-muted-foreground">
+                    <span className="truncate">
+                      <span className="font-mono tabular-nums">{ratio}</span> {mediaLabel} ·{' '}
+                      {tpl.pool_count} görsel
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setCardConfirmCode(tpl.code)
+                        setCardConflict(null)
+                      }}
+                      aria-label={`${tpl.name} şablonunu sil`}
+                      className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-border bg-elevated/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Sil
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
-          </button>
+          </div>
         )
       })}
     </div>
@@ -594,14 +1012,15 @@ export function TemplatesPage() {
               'Kayıtlı tasarım şablonları yükleniyor...'
             ) : (
               <span className="text-xs tabular-nums">
-                {templates.length} kayıtlı şablon · {activeTemplates.length} aktif ·{' '}
+                {liveTemplates.length} kayıtlı şablon · {activeTemplates.length} aktif ·{' '}
                 {pendingTemplates.length} onay bekliyor
+                {deletedTemplates.length > 0 ? ` · ${deletedTemplates.length} silinen` : ''}
               </span>
             )}
           </p>
         </div>
 
-        {!loading && templates.length > 0 && (
+        {!loading && liveTemplates.length > 0 && (
           <div
             role="tablist"
             aria-label="Şablon durum filtresi"
@@ -609,7 +1028,7 @@ export function TemplatesPage() {
           >
             {(
               [
-                { id: 'all', label: `Tümü (${templates.length})` },
+                { id: 'all', label: `Tümü (${liveTemplates.length})` },
                 { id: 'active', label: `Aktif Şablonlar (${activeTemplates.length})` },
                 { id: 'pending', label: `Onay Bekleyenler (${pendingTemplates.length})` },
               ] as const
@@ -664,11 +1083,15 @@ export function TemplatesPage() {
             </div>
           ))}
         </div>
-      ) : templates.length === 0 ? (
+      ) : liveTemplates.length === 0 ? (
         <EmptyState
           icon={<Layers className="h-4 w-4" />}
-          title="Kayıtlı şablon bulunamadı"
-          description="Şablon dizininde tanımlı tasarım şablonları burada listelenir."
+          title="Aktif veya onay bekleyen şablon bulunamadı"
+          description={
+            deletedTemplates.length > 0
+              ? 'Tüm şablonlar kaldırılmış görünüyor. Aşağıdaki "Silinen Şablonlar" bölümünden geri yükleyebilirsiniz.'
+              : 'Şablon dizininde tanımlı tasarım şablonları burada listelenir.'
+          }
         />
       ) : filter === 'all' ? (
         <div className="space-y-6">
@@ -692,15 +1115,8 @@ export function TemplatesPage() {
 
           {pendingTemplates.length > 0 && (
             <section className="space-y-3">
-              <div className="flex items-center gap-2 border-b border-border pb-2">
-                <h2 className="text-sm font-medium tracking-tight text-foreground">
-                  Onay Bekleyenler
-                </h2>
-                <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-elevated px-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-                  {pendingTemplates.length}
-                </span>
-              </div>
-              {renderTemplateGrid(pendingTemplates)}
+              {renderPendingSectionHeader()}
+              {renderTemplateGrid(pendingTemplates, { selectablePending: true })}
             </section>
           )}
         </div>
@@ -721,7 +1137,81 @@ export function TemplatesPage() {
           description="Tüm kayıtlı şablonlar onaylı ve kullanıma hazır durumda."
         />
       ) : (
-        renderTemplateGrid(pendingTemplates)
+        <section className="space-y-3">
+          {renderPendingSectionHeader()}
+          {renderTemplateGrid(pendingTemplates, { selectablePending: true })}
+        </section>
+      )}
+
+      {/* Soft-deleted Templates Drawer / Accordion */}
+      {!loading && deletedTemplates.length > 0 && (
+        <details className="group rounded-lg border border-border bg-surface">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-foreground select-none">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>Silinen Şablonlar ({deletedTemplates.length})</span>
+              <span className="text-[11px] font-normal text-muted-foreground">
+                Diskteki manifest dosyaları korunur; tek tıkla geri yükleyebilirsiniz.
+              </span>
+            </div>
+            <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-180" />
+          </summary>
+          <div className="divide-y divide-border border-t border-border">
+            {deletedTemplates.map((tpl) => {
+              const deletedLabel = formatDeletedAt(tpl.deleted_at)
+              const isRestoring = restoringCode === tpl.code
+              return (
+                <div
+                  key={tpl.code}
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="h-12 w-10 shrink-0 overflow-hidden rounded border border-border bg-elevated">
+                      {tpl.preview_url ? (
+                        <img
+                          src={
+                            withCacheBust(tpl.preview_url, previewCacheToken) ??
+                            tpl.preview_url
+                          }
+                          alt={tpl.name}
+                          className="h-full w-full object-cover opacity-70"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-muted-foreground">
+                          <ImageIcon className="h-3.5 w-3.5" />
+                        </div>
+                      )}
+                    </div>
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="truncate text-xs font-medium text-foreground">
+                        {tpl.name}
+                      </p>
+                      <p className="truncate text-[11px] tabular-nums text-muted-foreground">
+                        <code className="font-mono text-subtle-foreground">{tpl.code}</code> ·{' '}
+                        {formatAspectRatio(tpl.width, tpl.height)}{' '}
+                        {formatMediaTypeLabel(tpl.media_type)}
+                        {deletedLabel ? ` · Silindi: ${deletedLabel}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={isRestoring}
+                    onClick={() => void handleRestoreTemplate(tpl)}
+                    className="h-7 shrink-0 px-2.5 text-[11px]"
+                  >
+                    {isRestoring ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-3 w-3" />
+                    )}
+                    Geri Yükle
+                  </Button>
+                </div>
+              )
+            })}
+          </div>
+        </details>
       )}
 
       {/* Template Detail & Background Pool Slide-over Sheet */}
@@ -1162,7 +1652,7 @@ export function TemplatesPage() {
                               onClick={() => setConfirmDeleteName(bg.filename)}
                               title={`${bg.filename} görselini sil`}
                               aria-label={`${bg.filename} görselini sil`}
-                              className="absolute right-2 top-2 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-white/15 bg-black/70 text-white opacity-0 transition-opacity duration-150 hover:bg-rose-600 focus-visible:opacity-100 group-hover:opacity-100"
+                              className="absolute right-2 top-2 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-white/15 bg-black/70 text-white opacity-75 transition-opacity duration-150 hover:bg-rose-600 focus-visible:opacity-100 group-hover:opacity-100"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>

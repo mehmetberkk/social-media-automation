@@ -108,6 +108,8 @@ export interface StudioTemplate {
   is_active: boolean
   visual_approved: boolean
   overflow_validated: boolean
+  is_deleted?: boolean
+  deleted_at?: string | null
   is_selectable: boolean
   is_editor_enabled: boolean
   approved_at: string | null
@@ -413,15 +415,110 @@ export interface BatchBulkPublishResponse extends BatchDetailResponse {
   skipped_reasons: BulkPublishSkippedReason[]
 }
 
+export interface JobDeleteResponse {
+  ok: boolean
+  deleted_id: number
+  batch_id: number
+  branch_id: number
+  removed_files_count: number
+  removed_files: string[]
+  forced: boolean
+}
+
+export interface BulkDeleteJobsResponse {
+  ok: boolean
+  deleted_ids: number[]
+  skipped_ids: number[]
+  skipped_reasons: Record<string, string>
+  removed_files_count: number
+}
+
+export interface BatchDeleteResponse {
+  ok: boolean
+  deleted_batch_id: number
+  deleted_job_ids: number[]
+  deleted_jobs_count: number
+  removed_files_count: number
+  removed_campaign_assets_count: number
+  forced: boolean
+}
+
+export interface BranchDeleteResponse {
+  ok: boolean
+  deleted_branch_id: number
+  deleted_job_ids: number[]
+  deleted_jobs_count: number
+  removed_files_count: number
+  removed_logos_count: number
+}
+
+export interface BackgroundAssetDeleteResponse {
+  ok: boolean
+  deleted: string
+  filename: string
+  concept_code: string | null
+}
+
+export interface TemplateDeleteResponse {
+  ok: boolean
+  deleted_code: string
+  is_deleted: boolean
+  deleted_at: string | null
+  deleted_batch_ids: number[]
+  deleted_batches_count: number
+  deleted_job_ids: number[]
+  deleted_jobs_count: number
+  removed_files_count: number
+  removed_campaign_assets_count: number
+  forced: boolean
+}
+
+export interface BulkDeleteTemplatesResponse {
+  ok: boolean
+  deleted_codes: string[]
+  skipped_codes: string[]
+  skipped_reasons: Record<string, string>
+  linked_summary: {
+    total_batches: number
+    total_jobs: number
+    deleted_batches: number
+    deleted_jobs: number
+    by_code: Record<
+      string,
+      { linked_batches_count: number; linked_jobs_count: number }
+    >
+  }
+  deleted_batches_count: number
+  deleted_jobs_count: number
+  removed_files_count: number
+  removed_campaign_assets_count: number
+  forced: boolean
+}
+
+export interface TemplateRestoreResponse {
+  ok: boolean
+  restored_code: string
+  is_deleted: boolean
+  deleted_at: string | null
+  template: StudioTemplate
+}
+
 export class ApiError extends Error {
   status: number
   fieldErrors?: Record<string, string>
+  data?: Record<string, unknown>
 
-  constructor(message: string, status: number, fieldErrors?: Record<string, string>) {
+  constructor(
+    message: string,
+    status: number,
+    fieldErrors?: Record<string, string>,
+    data?: Record<string, unknown>,
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.fieldErrors = fieldErrors
+    this.data = data
   }
 }
 
@@ -449,7 +546,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       body && body.field_errors && typeof body.field_errors === 'object'
         ? (body.field_errors as Record<string, string>)
         : undefined
-    throw new ApiError(detail, res.status, fieldErrors)
+    throw new ApiError(detail, res.status, fieldErrors, body ?? undefined)
   }
 
   return body as T
@@ -514,8 +611,84 @@ export const api = {
     return requestJson(`/api/v1/jobs/${jobId}/open-folder`, { method: 'POST' })
   },
 
-  listTemplates(): Promise<{ templates: StudioTemplate[] }> {
-    return requestJson('/api/v1/templates')
+  deleteJob(jobId: number, force = false): Promise<JobDeleteResponse> {
+    return requestJson(`/api/v1/jobs/${jobId}?force=${force ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    })
+  },
+
+  bulkDeleteJobs(jobIds: number[], force = false): Promise<BulkDeleteJobsResponse> {
+    return requestJson('/api/v1/jobs/bulk-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ job_ids: jobIds, force }),
+    })
+  },
+
+  deleteBatch(batchId: number, force = false): Promise<BatchDeleteResponse> {
+    return requestJson(`/api/v1/batches/${batchId}?force=${force ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    })
+  },
+
+  deleteBranch(branchId: number, cascade = false): Promise<BranchDeleteResponse> {
+    return requestJson(`/api/v1/branches/${branchId}?cascade=${cascade ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    })
+  },
+
+  deleteBackgroundByPath(path: string): Promise<BackgroundAssetDeleteResponse> {
+    return requestJson(`/api/v1/backgrounds?path=${encodeURIComponent(path)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  listTemplates(includeDeleted = false): Promise<{ templates: StudioTemplate[] }> {
+    return requestJson(
+      `/api/v1/templates${includeDeleted ? '?include_deleted=true' : ''}`,
+    )
+  },
+
+  deleteTemplate(
+    conceptCode: string,
+    cascade = false,
+    force = false,
+  ): Promise<TemplateDeleteResponse> {
+    const query = new URLSearchParams({
+      cascade: cascade ? 'true' : 'false',
+      force: force ? 'true' : 'false',
+    })
+    return requestJson(
+      `/api/v1/templates/${encodeURIComponent(conceptCode)}?${query.toString()}`,
+      {
+        method: 'DELETE',
+      },
+    )
+  },
+
+  bulkDeleteTemplates(
+    conceptCodes: string[],
+    cascade = false,
+    force = false,
+  ): Promise<BulkDeleteTemplatesResponse> {
+    return requestJson('/api/v1/templates/bulk-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        concept_codes: conceptCodes,
+        cascade,
+        force,
+      }),
+    })
+  },
+
+  restoreTemplate(conceptCode: string): Promise<TemplateRestoreResponse> {
+    return requestJson(
+      `/api/v1/templates/${encodeURIComponent(conceptCode)}/restore`,
+      {
+        method: 'POST',
+      },
+    )
   },
 
   approveTemplate(conceptCode: string): Promise<{ ok: boolean; template: StudioTemplate }> {

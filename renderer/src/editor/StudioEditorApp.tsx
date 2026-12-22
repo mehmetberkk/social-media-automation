@@ -432,6 +432,10 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
   const [aiStyleRefs, setAiStyleRefs] = useState<EditorStyleReference[]>([]);
   const [aiSelectedStyleRefIds, setAiSelectedStyleRefIds] = useState<string[]>([]);
   const [aiStyleRefUploading, setAiStyleRefUploading] = useState<boolean>(false);
+  const [confirmDeleteStyleRefId, setConfirmDeleteStyleRefId] = useState<string | null>(null);
+  const [deletingStyleRefId, setDeletingStyleRefId] = useState<string | null>(null);
+  const [confirmDeletePoolKey, setConfirmDeletePoolKey] = useState<string | null>(null);
+  const [deletingPoolKey, setDeletingPoolKey] = useState<string | null>(null);
   const [analyzingLayout, setAnalyzingLayout] = useState<boolean>(false);
   const [isLightTheme, setIsLightTheme] = useState<boolean>(() =>
     typeof document !== "undefined" &&
@@ -1475,6 +1479,81 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
       setAiError(err instanceof Error ? err.message : "Referans görseli yüklenemedi.");
     } finally {
       setAiStyleRefUploading(false);
+    }
+  };
+
+  const handleDeleteEditorStyleRef = async (refId: string) => {
+    if (readOnly || deletingStyleRefId) return;
+    setDeletingStyleRefId(refId);
+    setAiError(null);
+    try {
+      const res = await fetch(
+        `/api/v1/agency/style-references/${encodeURIComponent(refId)}`,
+        { method: "DELETE", headers: { Accept: "application/json" } }
+      );
+      const payload = (await res.json().catch(() => null)) as
+        | { references?: EditorStyleReference[]; detail?: string }
+        | null;
+      if (!res.ok) {
+        throw new Error(
+          formatApiDetail(
+            payload as Record<string, unknown> | null,
+            "Stil referansı silinemedi."
+          )
+        );
+      }
+      if (Array.isArray(payload?.references)) {
+        setAiStyleRefs(payload.references);
+      } else {
+        setAiStyleRefs((prev) => prev.filter((item) => item.id !== refId));
+      }
+      setAiSelectedStyleRefIds((prev) => prev.filter((id) => id !== refId));
+      setConfirmDeleteStyleRefId(null);
+      setToast({ id: Date.now(), kind: "success", message: "Stil referansı silindi." });
+    } catch (err: unknown) {
+      setAiError(err instanceof Error ? err.message : "Stil referansı silinemedi.");
+    } finally {
+      setDeletingStyleRefId(null);
+    }
+  };
+
+  const handleDeletePoolCandidate = async (cand: StockPhotoCandidate) => {
+    if (!context || readOnly || cand.provider !== "local_pool" || deletingPoolKey) return;
+    const filename = cand.local_filename || cand.photo_id;
+    if (!filename) return;
+    const key = candidateKey(cand);
+    setDeletingPoolKey(key);
+    setSearchError(null);
+    try {
+      const relPath = `${context.concept.code}/${filename}`;
+      const res = await fetch(
+        `/api/v1/backgrounds?path=${encodeURIComponent(relPath)}`,
+        { method: "DELETE", headers: { Accept: "application/json" } }
+      );
+      const payload = (await res.json().catch(() => null)) as { detail?: string } | null;
+      if (!res.ok) {
+        throw new Error(
+          formatApiDetail(
+            payload as Record<string, unknown> | null,
+            "Havuz görseli silinemedi."
+          )
+        );
+      }
+      setSearchResponse((prev) => {
+        if (!prev) return prev;
+        const nextCandidates = prev.candidates.filter((item) => candidateKey(item) !== key);
+        return { ...prev, candidates: nextCandidates };
+      });
+      setActiveCandidateIdx((curr) => (curr > 0 ? curr - 1 : 0));
+      setSelectedCandidate((curr) =>
+        curr && candidateKey(curr) === key ? null : curr
+      );
+      setConfirmDeletePoolKey(null);
+      setToast({ id: Date.now(), kind: "success", message: "Havuz görseli silindi." });
+    } catch (err: unknown) {
+      setSearchError(err instanceof Error ? err.message : "Havuz görseli silinemedi.");
+    } finally {
+      setDeletingPoolKey(null);
     }
   };
 
@@ -3212,35 +3291,127 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                               </label>
                             </div>
                             {aiStyleRefs.length > 0 ? (
-                              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 136, overflowY: "auto" }}>
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 156, overflowY: "auto" }}>
                                 {aiStyleRefs.slice(0, 18).map((ref) => {
                                   const selected = aiSelectedStyleRefIds.includes(ref.id);
+                                  const isConfirming = confirmDeleteStyleRefId === ref.id;
+                                  const isDeleting = deletingStyleRefId === ref.id;
                                   return (
-                                    <button
+                                    <div
                                       key={ref.id}
-                                      type="button"
-                                      title={`${ref.label}${ref.category ? ` (${ref.category})` : ""}`}
-                                      onClick={() => handleToggleEditorStyleRef(ref.id)}
                                       style={{
-                                        width: 48,
-                                        height: 60,
-                                        padding: 0,
+                                        position: "relative",
+                                        width: 54,
+                                        height: 68,
                                         borderRadius: 4,
                                         overflow: "hidden",
-                                        cursor: "pointer",
                                         border: selected
                                           ? "2px solid #FFDE00"
                                           : "1px solid rgba(255,255,255,0.2)",
-                                        opacity: selected ? 1 : 0.78,
-                                        background: "transparent",
+                                        opacity: selected || isConfirming ? 1 : 0.85,
                                       }}
                                     >
-                                      <img
-                                        src={ref.url}
-                                        alt={ref.label}
-                                        style={{ width: "100%", height: "100%", objectFit: "cover" }}
-                                      />
-                                    </button>
+                                      <button
+                                        type="button"
+                                        title={`${ref.label}${ref.category ? ` (${ref.category})` : ""}`}
+                                        onClick={() => handleToggleEditorStyleRef(ref.id)}
+                                        style={{
+                                          width: "100%",
+                                          height: "100%",
+                                          padding: 0,
+                                          cursor: "pointer",
+                                          border: "none",
+                                          background: "transparent",
+                                          display: "block",
+                                        }}
+                                      >
+                                        <img
+                                          src={ref.url}
+                                          alt={ref.label}
+                                          style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                                        />
+                                      </button>
+                                      {isConfirming ? (
+                                        <div
+                                          style={{
+                                            position: "absolute",
+                                            inset: 0,
+                                            background: "rgba(9,9,11,0.9)",
+                                            display: "flex",
+                                            flexDirection: "column",
+                                            alignItems: "center",
+                                            justifyContent: "center",
+                                            gap: 3,
+                                            padding: 2,
+                                          }}
+                                        >
+                                          <button
+                                            type="button"
+                                            disabled={isDeleting || readOnly}
+                                            onClick={() => void handleDeleteEditorStyleRef(ref.id)}
+                                            style={{
+                                              width: "100%",
+                                              fontSize: 9,
+                                              fontWeight: 600,
+                                              padding: "2px 0",
+                                              borderRadius: 3,
+                                              border: "none",
+                                              background: "#e11d48",
+                                              color: "#fff",
+                                              cursor: "pointer",
+                                            }}
+                                          >
+                                            {isDeleting ? "..." : "Sil"}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isDeleting}
+                                            onClick={() => setConfirmDeleteStyleRefId(null)}
+                                            style={{
+                                              width: "100%",
+                                              fontSize: 9,
+                                              padding: "2px 0",
+                                              borderRadius: 3,
+                                              border: "1px solid rgba(255,255,255,0.25)",
+                                              background: "#27272a",
+                                              color: "#fff",
+                                              cursor: "pointer",
+                                            }}
+                                          >
+                                            İptal
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        !readOnly && (
+                                          <button
+                                            type="button"
+                                            aria-label={`${ref.label} sil`}
+                                            title={`${ref.label} sil`}
+                                            onClick={() => setConfirmDeleteStyleRefId(ref.id)}
+                                            style={{
+                                              position: "absolute",
+                                              top: 2,
+                                              right: 2,
+                                              width: 16,
+                                              height: 16,
+                                              borderRadius: 3,
+                                              border: "1px solid rgba(255,255,255,0.2)",
+                                              background: "rgba(9,9,11,0.78)",
+                                              color: "#fff",
+                                              fontSize: 11,
+                                              lineHeight: 1,
+                                              display: "flex",
+                                              alignItems: "center",
+                                              justifyContent: "center",
+                                              cursor: "pointer",
+                                              padding: 0,
+                                            }}
+                                          >
+                                            ×
+                                          </button>
+                                        )
+                                      )}
+                                    </div>
                                   );
                                 })}
                               </div>
@@ -3619,55 +3790,148 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                             cand.photographer_name ||
                             ""
                           ).replace(/\.[a-z0-9]+$/i, "");
+                          const isConfirmingDelete = confirmDeletePoolKey === key;
+                          const isDeleting = deletingPoolKey === key;
                           return (
-                            <button
+                            <div
                               key={key}
-                              type="button"
-                              className={`editor-thumb-card ${isActive ? "is-active" : ""}`}
-                              onClick={() => selectCandidate(idx)}
-                              title={
-                                cand.local_filename ||
-                                cand.photographer_name ||
-                                cand.photo_id
-                              }
+                              style={{ position: "relative" }}
                             >
-                              <div className="editor-thumb-media">
-                                {isBroken ? (
-                                  <div className="editor-thumb-broken">Yüklenemedi</div>
+                              <button
+                                type="button"
+                                className={`editor-thumb-card ${isActive ? "is-active" : ""}`}
+                                onClick={() => selectCandidate(idx)}
+                                title={
+                                  cand.local_filename ||
+                                  cand.photographer_name ||
+                                  cand.photo_id
+                                }
+                                style={{ width: "100%" }}
+                              >
+                                <div className="editor-thumb-media">
+                                  {isBroken ? (
+                                    <div className="editor-thumb-broken">Yüklenemedi</div>
+                                  ) : (
+                                    <img
+                                      src={cand.preview_url}
+                                      alt={cand.photographer_name || cand.photo_id}
+                                      decoding="async"
+                                      onError={() =>
+                                        setBrokenImageKeys((prev) => ({
+                                          ...prev,
+                                          [key]: true,
+                                        }))
+                                      }
+                                    />
+                                  )}
+                                  {isActive && (
+                                    <span className="editor-thumb-check" aria-hidden="true">
+                                      <svg
+                                        width="12"
+                                        height="12"
+                                        viewBox="0 0 24 24"
+                                        fill="none"
+                                        stroke="currentColor"
+                                        strokeWidth="3"
+                                        strokeLinecap="round"
+                                        strokeLinejoin="round"
+                                      >
+                                        <polyline points="20 6 9 17 4 12" />
+                                      </svg>
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="editor-thumb-label">
+                                  {shortLabel || PROVIDER_LABELS[cand.provider] || cand.provider}
+                                </span>
+                              </button>
+                              {cand.provider === "local_pool" && !readOnly && (
+                                isConfirmingDelete ? (
+                                  <div
+                                    style={{
+                                      position: "absolute",
+                                      inset: 0,
+                                      borderRadius: 6,
+                                      background: "rgba(9,9,11,0.9)",
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      alignItems: "center",
+                                      justifyContent: "center",
+                                      gap: 4,
+                                      padding: 6,
+                                      zIndex: 5,
+                                    }}
+                                  >
+                                    <span style={{ color: "#fff", fontSize: 10, fontWeight: 600 }}>
+                                      Silinsin mi?
+                                    </span>
+                                    <div style={{ display: "flex", gap: 4 }}>
+                                      <button
+                                        type="button"
+                                        disabled={isDeleting}
+                                        onClick={() => void handleDeletePoolCandidate(cand)}
+                                        style={{
+                                          fontSize: 10,
+                                          fontWeight: 600,
+                                          padding: "2px 6px",
+                                          borderRadius: 4,
+                                          border: "none",
+                                          background: "#e11d48",
+                                          color: "#fff",
+                                          cursor: "pointer",
+                                        }}
+                                      >
+                                        {isDeleting ? "..." : "Sil"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isDeleting}
+                                        onClick={() => setConfirmDeletePoolKey(null)}
+                                        style={{
+                                          fontSize: 10,
+                                          padding: "2px 6px",
+                                          borderRadius: 4,
+                                          border: "1px solid rgba(255,255,255,0.25)",
+                                          background: "#27272a",
+                                          color: "#fff",
+                                          cursor: "pointer",
+                                        }}
+                                      >
+                                        İptal
+                                      </button>
+                                    </div>
+                                  </div>
                                 ) : (
-                                  <img
-                                    src={cand.preview_url}
-                                    alt={cand.photographer_name || cand.photo_id}
-                                    decoding="async"
-                                    onError={() =>
-                                      setBrokenImageKeys((prev) => ({
-                                        ...prev,
-                                        [key]: true,
-                                      }))
-                                    }
-                                  />
-                                )}
-                                {isActive && (
-                                  <span className="editor-thumb-check" aria-hidden="true">
-                                    <svg
-                                      width="12"
-                                      height="12"
-                                      viewBox="0 0 24 24"
-                                      fill="none"
-                                      stroke="currentColor"
-                                      strokeWidth="3"
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                    >
-                                      <polyline points="20 6 9 17 4 12" />
-                                    </svg>
-                                  </span>
-                                )}
-                              </div>
-                              <span className="editor-thumb-label">
-                                {shortLabel || PROVIDER_LABELS[cand.provider] || cand.provider}
-                              </span>
-                            </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`${shortLabel || "Görsel"} havuzdan sil`}
+                                    title="Havuzdan sil"
+                                    onClick={() => setConfirmDeletePoolKey(key)}
+                                    style={{
+                                      position: "absolute",
+                                      top: 4,
+                                      left: 4,
+                                      width: 18,
+                                      height: 18,
+                                      borderRadius: 4,
+                                      border: "1px solid rgba(255,255,255,0.2)",
+                                      background: "rgba(9,9,11,0.78)",
+                                      color: "#fff",
+                                      fontSize: 12,
+                                      lineHeight: 1,
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "center",
+                                      cursor: "pointer",
+                                      padding: 0,
+                                      zIndex: 4,
+                                    }}
+                                  >
+                                    ×
+                                  </button>
+                                )
+                              )}
+                            </div>
                           );
                         })}
                       </div>

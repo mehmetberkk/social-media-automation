@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
-import { Building2, Loader2, Pencil, Plus, Upload } from 'lucide-react'
+import { Building2, Loader2, Pencil, Plus, Trash2, Upload } from 'lucide-react'
 import { api, ApiError, type BranchItem } from '@/lib/api'
 import { cn, humanizeWarning } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -144,6 +144,12 @@ export function BranchesPage() {
   const [notice, setNotice] = useState<string | null>(null)
   const [togglingId, setTogglingId] = useState<number | null>(null)
   const [logoRevision, setLogoRevision] = useState(0)
+  const [confirmDelete, setConfirmDelete] = useState<{
+    branchId: number
+    linkedJobsCount: number | null
+    errorText?: string | null
+  } | null>(null)
+  const [deletingBranchId, setDeletingBranchId] = useState<number | null>(null)
 
   const [sheetOpen, setSheetOpen] = useState(false)
   const [editingBranch, setEditingBranch] = useState<BranchItem | null>(null)
@@ -250,6 +256,42 @@ export function BranchesPage() {
       )
     } finally {
       setTogglingId(null)
+    }
+  }
+
+  const handleConfirmDeleteBranch = async (branch: BranchItem, cascade: boolean) => {
+    setDeletingBranchId(branch.id)
+    setError(null)
+    setNotice(null)
+    try {
+      const res = await api.deleteBranch(branch.id, cascade)
+      setBranches((prev) => prev.filter((item) => item.id !== branch.id))
+      setConfirmDelete(null)
+      const jobsSuffix =
+        res.deleted_jobs_count > 0 ? ` (${res.deleted_jobs_count} bağlı iş temizlendi.)` : ''
+      setNotice(`"${branch.display_name}" şubesi silindi.${jobsSuffix}`)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const linkedCount = Number(err.data?.linked_jobs_count ?? 0)
+        if (linkedCount > 0 && !cascade) {
+          setConfirmDelete({
+            branchId: branch.id,
+            linkedJobsCount: linkedCount,
+            errorText: null,
+          })
+          return
+        }
+        setConfirmDelete({
+          branchId: branch.id,
+          linkedJobsCount: null,
+          errorText: err.message,
+        })
+      } else {
+        setError(err instanceof ApiError ? err.message : 'Şube silinemedi.')
+        setConfirmDelete(null)
+      }
+    } finally {
+      setDeletingBranchId(null)
     }
   }
 
@@ -388,126 +430,190 @@ export function BranchesPage() {
         <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface">
           {branches.map((branch) => {
             const isToggling = togglingId === branch.id
+            const isConfirmingDelete = confirmDelete?.branchId === branch.id
+            const isDeleting = deletingBranchId === branch.id
             const cleanedWarnings = branch.warnings.map(humanizeWarning)
             const lightLogoSrc = appendLogoVersion(branch.logo_url, branch, logoRevision)
             const darkLogoSrc = appendLogoVersion(branch.logo_dark_url, branch, logoRevision)
 
             return (
-              <div
-                key={branch.id}
-                className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div className="flex min-w-0 items-start gap-3.5">
-                  {/* Contrasting mini logo boxes: dark bg (light logo) & light bg (dark logo) */}
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <div
-                      title="Koyu Zemin Logosu (Light Logo)"
-                      className="flex h-10 w-10 items-center justify-center overflow-hidden rounded-md border border-border bg-zinc-950 p-1"
-                    >
-                      {lightLogoSrc ? (
-                        <img
-                          src={lightLogoSrc}
-                          alt={`${branch.display_name} açık logo`}
-                          className="h-full w-full object-contain"
-                        />
-                      ) : (
-                        <Building2 className="h-3.5 w-3.5 text-zinc-600" />
-                      )}
-                    </div>
-                    <div
-                      title="Açık Zemin Logosu (Dark Logo)"
-                      className="flex h-10 w-10 items-center justify-center overflow-hidden rounded-md border border-border bg-zinc-50 p-1"
-                    >
-                      {darkLogoSrc ? (
-                        <img
-                          src={darkLogoSrc}
-                          alt={`${branch.display_name} koyu logo`}
-                          className="h-full w-full object-contain"
-                        />
-                      ) : (
-                        <Building2 className="h-3.5 w-3.5 text-zinc-400" />
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="truncate text-sm font-medium tracking-tight text-foreground">
-                        {branch.display_name}
-                      </h2>
-                      <Badge tone={branch.is_active ? 'emerald' : 'neutral'} dot>
-                        {branch.is_active ? 'Aktif' : 'Pasif'}
-                      </Badge>
-                      {cleanedWarnings.length > 0 && (
-                        <Badge tone="amber">Eksik Profil</Badge>
-                      )}
+              <div key={branch.id} className="px-4 py-3.5">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex min-w-0 items-start gap-3.5">
+                    {/* Contrasting mini logo boxes: dark bg (light logo) & light bg (dark logo) */}
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <div
+                        title="Koyu Zemin Logosu (Light Logo)"
+                        className="flex h-10 w-10 items-center justify-center overflow-hidden rounded-md border border-border bg-zinc-950 p-1"
+                      >
+                        {lightLogoSrc ? (
+                          <img
+                            src={lightLogoSrc}
+                            alt={`${branch.display_name} açık logo`}
+                            className="h-full w-full object-contain"
+                          />
+                        ) : (
+                          <Building2 className="h-3.5 w-3.5 text-zinc-600" />
+                        )}
+                      </div>
+                      <div
+                        title="Açık Zemin Logosu (Dark Logo)"
+                        className="flex h-10 w-10 items-center justify-center overflow-hidden rounded-md border border-border bg-zinc-50 p-1"
+                      >
+                        {darkLogoSrc ? (
+                          <img
+                            src={darkLogoSrc}
+                            alt={`${branch.display_name} koyu logo`}
+                            className="h-full w-full object-contain"
+                          />
+                        ) : (
+                          <Building2 className="h-3.5 w-3.5 text-zinc-400" />
+                        )}
+                      </div>
                     </div>
 
-                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-                      <span className="font-mono text-[11px]">{branch.handle}</span>
-                      <span>
-                        {branch.city}
-                        {branch.district ? ` / ${branch.district}` : ''}
-                      </span>
-                      {(branch.phone_primary || branch.phone) && (
-                        <span className="font-mono text-[11px] tabular-nums">
-                          {branch.phone_primary || branch.phone}
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="truncate text-sm font-medium tracking-tight text-foreground">
+                          {branch.display_name}
+                        </h2>
+                        <Badge tone={branch.is_active ? 'emerald' : 'neutral'} dot>
+                          {branch.is_active ? 'Aktif' : 'Pasif'}
+                        </Badge>
+                        {cleanedWarnings.length > 0 && (
+                          <Badge tone="amber">Eksik Profil</Badge>
+                        )}
+                      </div>
+
+                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+                        <span className="font-mono text-[11px]">{branch.handle}</span>
+                        <span>
+                          {branch.city}
+                          {branch.district ? ` / ${branch.district}` : ''}
                         </span>
+                        {(branch.phone_primary || branch.phone) && (
+                          <span className="font-mono text-[11px] tabular-nums">
+                            {branch.phone_primary || branch.phone}
+                          </span>
+                        )}
+                      </div>
+
+                      {cleanedWarnings.length > 0 && (
+                        <p className="mt-1.5 text-[11px] text-status-amber">
+                          Eksik alan: {cleanedWarnings.join(' · ')}
+                        </p>
                       )}
                     </div>
-
-                    {cleanedWarnings.length > 0 && (
-                      <p className="mt-1.5 text-[11px] text-status-amber">
-                        Eksik alan: {cleanedWarnings.join(' · ')}
-                      </p>
-                    )}
                   </div>
-                </div>
 
-                {/* Controls: Active Toggle + Edit Button */}
-                <div className="flex items-center gap-3 self-end sm:self-center">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-muted-foreground">
-                      {branch.is_active ? 'Aktif' : 'Pasif'}
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={branch.is_active}
-                      aria-label={`${branch.display_name} aktif/pasif durumu`}
-                      disabled={isToggling}
-                      onClick={() => void handleToggleActive(branch)}
-                      className={cn(
-                        'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-foreground/40 disabled:opacity-50',
-                        branch.is_active
-                          ? 'border-status-emerald/50 bg-status-emerald-bg'
-                          : 'border-border-strong bg-elevated',
-                      )}
+                  {/* Controls: Active Toggle + Edit + Delete */}
+                  <div className="flex flex-wrap items-center gap-2.5 self-end sm:self-center">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-muted-foreground">
+                        {branch.is_active ? 'Aktif' : 'Pasif'}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={branch.is_active}
+                        aria-label={`${branch.display_name} aktif/pasif durumu`}
+                        disabled={isToggling || isDeleting}
+                        onClick={() => void handleToggleActive(branch)}
+                        className={cn(
+                          'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-foreground/40 disabled:opacity-50',
+                          branch.is_active
+                            ? 'border-status-emerald/50 bg-status-emerald-bg'
+                            : 'border-border-strong bg-elevated',
+                        )}
+                      >
+                        {isToggling ? (
+                          <Loader2 className="mx-auto h-3 w-3 animate-spin text-muted-foreground" />
+                        ) : (
+                          <span
+                            className={cn(
+                              'inline-block h-3.5 w-3.5 rounded-full transition-transform duration-150',
+                              branch.is_active
+                                ? 'translate-x-[18px] bg-status-emerald'
+                                : 'translate-x-[2px] bg-muted-foreground',
+                            )}
+                          />
+                        )}
+                      </button>
+                    </div>
+
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={isDeleting}
+                      onClick={() => openEditSheet(branch)}
                     >
-                      {isToggling ? (
-                        <Loader2 className="mx-auto h-3 w-3 animate-spin text-muted-foreground" />
-                      ) : (
-                        <span
-                          className={cn(
-                            'inline-block h-3.5 w-3.5 rounded-full transition-transform duration-150',
-                            branch.is_active
-                              ? 'translate-x-[18px] bg-status-emerald'
-                              : 'translate-x-[2px] bg-muted-foreground',
-                          )}
-                        />
-                      )}
-                    </button>
-                  </div>
+                      <Pencil className="h-3.5 w-3.5" />
+                      Düzenle
+                    </Button>
 
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => openEditSheet(branch)}
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                    Düzenle
-                  </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={isDeleting}
+                      onClick={() =>
+                        setConfirmDelete(
+                          isConfirmingDelete
+                            ? null
+                            : { branchId: branch.id, linkedJobsCount: null, errorText: null },
+                        )
+                      }
+                      className="text-muted-foreground hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Şubeyi Sil
+                    </Button>
+                  </div>
                 </div>
+
+                {isConfirmingDelete && confirmDelete && (
+                  <div
+                    role="dialog"
+                    aria-label={`${branch.display_name} silme onayı`}
+                    className="mt-3 flex flex-col gap-2.5 rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <p className="text-xs leading-relaxed text-status-rose">
+                      {confirmDelete.linkedJobsCount !== null
+                        ? `Bu şubeye bağlı ${confirmDelete.linkedJobsCount} iş bulunuyor. Şubeyi ve bağlı tüm işleri birlikte silmek istiyor musunuz?`
+                        : confirmDelete.errorText ||
+                          `"${branch.display_name}" şubesi ve başka şubede kullanılmayan logoları kalıcı olarak silinecek.`}
+                    </p>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={isDeleting}
+                        onClick={() => setConfirmDelete(null)}
+                      >
+                        Vazgeç
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        disabled={isDeleting}
+                        onClick={() =>
+                          void handleConfirmDeleteBranch(
+                            branch,
+                            confirmDelete.linkedJobsCount !== null,
+                          )
+                        }
+                      >
+                        {isDeleting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                        {confirmDelete.linkedJobsCount !== null
+                          ? `Şubeyi ve ${confirmDelete.linkedJobsCount} İşi Sil`
+                          : 'Evet, Sil'}
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </div>
             )
           })}

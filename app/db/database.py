@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS concept_templates (
     overflow_validated INTEGER NOT NULL DEFAULT 0 CHECK(overflow_validated IN (0, 1)),
     visual_approved INTEGER DEFAULT 0,
     visual_approved_at TEXT,
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    deleted_at TEXT DEFAULT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -206,6 +208,8 @@ BRANCH_ACCOUNT_MIGRATIONS: tuple[tuple[str, str], ...] = (
 CONCEPT_TEMPLATE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("visual_approved", "INTEGER DEFAULT 0"),
     ("visual_approved_at", "TEXT"),
+    ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
+    ("deleted_at", "TEXT DEFAULT NULL"),
 )
 
 PUBLICATION_RECORD_MIGRATIONS: tuple[tuple[str, str], ...] = (

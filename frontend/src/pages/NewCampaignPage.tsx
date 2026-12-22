@@ -6,6 +6,7 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  Trash2,
   Upload,
 } from 'lucide-react'
 import {
@@ -74,6 +75,7 @@ export function NewCampaignPage() {
   const [styleRefCategory, setStyleRefCategory] = useState<string>('all')
   const [styleRefBusy, setStyleRefBusy] = useState(false)
   const [styleRefError, setStyleRefError] = useState<string | null>(null)
+  const [confirmDeleteStyleRefId, setConfirmDeleteStyleRefId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
 
@@ -102,9 +104,9 @@ export function NewCampaignPage() {
         ])
         if (!active) return
 
-        // Only active & selectable templates — Template Approval Gate is never shown here
+        // Only active & selectable non-deleted templates — Template Approval Gate is never shown here
         const activeTemplates = tplRes.templates.filter(
-          (t) => t.is_active && t.is_selectable,
+          (t) => t.is_active && t.is_selectable && !t.is_deleted,
         )
         const activeBranches = brRes.branches.filter((b) => b.is_active)
 
@@ -215,6 +217,7 @@ export function NewCampaignPage() {
       const res = await api.deleteStyleReference(refId)
       setStyleRefs(res.references)
       setSelectedStyleRefIds((prev) => prev.filter((id) => id !== refId))
+      setConfirmDeleteStyleRefId((curr) => (curr === refId ? null : curr))
     } catch (err) {
       setStyleRefError(err instanceof ApiError ? err.message : 'Referans görseli silinemedi.')
     } finally {
@@ -879,6 +882,7 @@ export function NewCampaignPage() {
                           .slice(0, 24)
                           .map((ref) => {
                             const selected = selectedStyleRefIds.includes(ref.id)
+                            const isConfirming = confirmDeleteStyleRefId === ref.id
                             return (
                               <div
                                 key={ref.id}
@@ -904,15 +908,42 @@ export function NewCampaignPage() {
                                     {ref.label}
                                   </span>
                                 </button>
-                                <button
-                                  type="button"
-                                  aria-label={`${ref.label} sil`}
-                                  onClick={() => void handleDeleteStyleRef(ref.id)}
-                                  disabled={styleRefBusy}
-                                  className="absolute top-1 right-1 flex h-4 w-4 cursor-pointer items-center justify-center rounded-full bg-background/85 text-[10px] text-foreground opacity-80 hover:opacity-100"
-                                >
-                                  ×
-                                </button>
+                                {isConfirming ? (
+                                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-zinc-950/85 p-1 text-center">
+                                    <span className="text-[10px] font-medium text-white">
+                                      Silinsin mi?
+                                    </span>
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={styleRefBusy}
+                                        onClick={() => void handleDeleteStyleRef(ref.id)}
+                                        className="cursor-pointer rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+                                      >
+                                        Sil
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={styleRefBusy}
+                                        onClick={() => setConfirmDeleteStyleRefId(null)}
+                                        className="cursor-pointer rounded border border-white/25 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-white hover:bg-zinc-800 disabled:opacity-50"
+                                      >
+                                        İptal
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    aria-label={`${ref.label} sil`}
+                                    title={`${ref.label} sil`}
+                                    onClick={() => setConfirmDeleteStyleRefId(ref.id)}
+                                    disabled={styleRefBusy}
+                                    className="absolute right-1 top-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-md border border-white/15 bg-black/70 text-white opacity-75 transition-opacity hover:bg-rose-600 hover:opacity-100 disabled:opacity-40"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                )}
                               </div>
                             )
                           })}

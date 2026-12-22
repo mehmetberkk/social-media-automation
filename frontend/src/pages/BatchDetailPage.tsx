@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft,
   CheckCheck,
@@ -13,6 +13,7 @@ import {
   RotateCcw,
   Save,
   ScanEye,
+  Trash2,
   Wrench,
 } from 'lucide-react'
 import {
@@ -260,6 +261,7 @@ function QaPanel({
 
 export function BatchDetailPage() {
   const { batchId } = useParams<{ batchId: string }>()
+  const navigate = useNavigate()
   const numericBatchId = Number(batchId)
 
   const [detail, setDetail] = useState<BatchDetailResponse | null>(null)
@@ -268,10 +270,25 @@ export function BatchDetailPage() {
 
   const [drafts, setDrafts] = useState<Record<number, JobDraft>>({})
   const [busyBatchAction, setBusyBatchAction] = useState<
-    'enqueue' | 'approve' | 'export' | 'publish-all' | null
+    'enqueue' | 'approve' | 'export' | 'publish-all' | 'delete-batch' | 'bulk-delete' | null
   >(null)
   const [includeRenderedInZip, setIncludeRenderedInZip] = useState(false)
   const [confirmBulkPublish, setConfirmBulkPublish] = useState(false)
+  const [confirmDeleteBatch, setConfirmDeleteBatch] = useState<{
+    requiresForce: boolean
+    message: string | null
+  } | null>(null)
+  const [selectedJobIds, setSelectedJobIds] = useState<number[]>([])
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState<{
+    force: boolean
+    targetIds: number[]
+    message: string | null
+  } | null>(null)
+  const [confirmDeleteJob, setConfirmDeleteJob] = useState<{
+    jobId: number
+    requiresForce: boolean
+    message: string | null
+  } | null>(null)
   const [batchNotice, setBatchNotice] = useState<{
     text: string
     tone: 'emerald' | 'rose'
@@ -370,6 +387,9 @@ export function BatchDetailPage() {
       try {
         const res = await api.getBatchDetail(numericBatchId)
         setDetail(res)
+        setSelectedJobIds((prev) =>
+          prev.filter((id) => res.jobs.some((job) => job.id === id)),
+        )
         syncDraftsFromDetail(res)
         syncJobMediaCacheKeys(res.jobs)
       } catch (err) {
@@ -535,6 +555,112 @@ export function BatchDetailPage() {
     } catch (err) {
       setBatchNotice({
         text: err instanceof ApiError ? err.message : 'ZIP paketi indirilemedi.',
+        tone: 'rose',
+      })
+    } finally {
+      setBusyBatchAction(null)
+    }
+  }
+
+  const handleConfirmDeleteBatch = async (force: boolean) => {
+    if (!detail) return
+    setBusyBatchAction('delete-batch')
+    setBatchNotice(null)
+    try {
+      await api.deleteBatch(detail.batch.id, force)
+      navigate('/studio')
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force) {
+        setConfirmDeleteBatch({
+          requiresForce: true,
+          message: err.message,
+        })
+      } else {
+        setBatchNotice({
+          text: err instanceof ApiError ? err.message : 'Parti silinemedi.',
+          tone: 'rose',
+        })
+        setConfirmDeleteBatch(null)
+      }
+    } finally {
+      setBusyBatchAction(null)
+    }
+  }
+
+  const toggleJobSelection = (jobId: number) => {
+    setSelectedJobIds((prev) =>
+      prev.includes(jobId) ? prev.filter((id) => id !== jobId) : [...prev, jobId],
+    )
+    setConfirmBulkDelete(null)
+  }
+
+  const handleConfirmDeleteJob = async (job: BatchJob, force: boolean) => {
+    if (!detail) return
+    setBusyJobAction((prev) => ({ ...prev, [job.id]: 'delete' }))
+    try {
+      await api.deleteJob(job.id, force)
+      setConfirmDeleteJob(null)
+      setSelectedJobIds((prev) => prev.filter((id) => id !== job.id))
+      await fetchBatch(true)
+      setBatchNotice({
+        text: `"${job.branch_name}" işi ve çıktı dosyaları kalıcı olarak silindi.`,
+        tone: 'emerald',
+      })
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force) {
+        setConfirmDeleteJob({
+          jobId: job.id,
+          requiresForce: true,
+          message: err.message,
+        })
+      } else {
+        setJobNotice(
+          job.id,
+          err instanceof ApiError ? err.message : 'İş silinemedi.',
+          'rose',
+        )
+        setConfirmDeleteJob(null)
+      }
+    } finally {
+      setBusyJobAction((prev) => {
+        const copy = { ...prev }
+        delete copy[job.id]
+        return copy
+      })
+    }
+  }
+
+  const handleConfirmBulkDeleteJobs = async (targetIds: number[], force: boolean) => {
+    if (!detail || targetIds.length === 0) return
+    setBusyBatchAction('bulk-delete')
+    setBatchNotice(null)
+    try {
+      const res = await api.bulkDeleteJobs(targetIds, force)
+      setSelectedJobIds((prev) => prev.filter((id) => !res.deleted_ids.includes(id)))
+      await fetchBatch(true)
+      if (res.skipped_ids.length > 0 && !force) {
+        const queuedSkipped = res.skipped_ids.filter((id) =>
+          (res.skipped_reasons[String(id)] ?? '').toLowerCase().includes('render'),
+        )
+        if (queuedSkipped.length > 0) {
+          setConfirmBulkDelete({
+            force: true,
+            targetIds: queuedSkipped,
+            message: `${res.deleted_ids.length} iş silindi. ${queuedSkipped.length} işte aktif render sürüyor; zorla silmek ister misiniz?`,
+          })
+          return
+        }
+      }
+      setConfirmBulkDelete(null)
+      setBatchNotice({
+        text: `${res.deleted_ids.length} iş silindi${
+          res.skipped_ids.length > 0 ? `, ${res.skipped_ids.length} atlandı` : ''
+        }.`,
+        tone: 'emerald',
+      })
+    } catch (err) {
+      setBatchNotice({
+        text: err instanceof ApiError ? err.message : 'Toplu silme başarısız.',
         tone: 'rose',
       })
     } finally {
@@ -915,6 +1041,8 @@ export function BatchDetailPage() {
   const canApproveAll = summary.awaiting_approval_count > 0
   const approvedOnlyCount = jobs.filter((job) => job.status === 'ONAYLANDI').length
   const canBulkPublish = approvedOnlyCount > 0
+  const allJobsSelected =
+    jobs.length > 0 && jobs.every((job) => selectedJobIds.includes(job.id))
 
   return (
     <div className="max-w-5xl space-y-6 overflow-visible pt-1">
@@ -968,6 +1096,22 @@ export function BatchDetailPage() {
                   <Download className="h-4 w-4" />
                 )}
                 ZIP İndir
+              </Button>
+
+              <Button
+                variant="outline"
+                size="md"
+                disabled={busyBatchAction !== null}
+                onClick={() => {
+                  setConfirmBulkPublish(false)
+                  setConfirmDeleteBatch((prev) =>
+                    prev ? null : { requiresForce: false, message: null },
+                  )
+                }}
+                className="text-muted-foreground hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose"
+              >
+                <Trash2 className="h-4 w-4" />
+                Partiyi Sil
               </Button>
 
               {canBulkPublish && (
@@ -1044,6 +1188,49 @@ export function BatchDetailPage() {
             </label>
           </div>
         </div>
+
+        {confirmDeleteBatch && (
+          <div
+            role="dialog"
+            aria-label="Parti silme onayı"
+            className="flex flex-col gap-3 rounded-lg border border-status-rose/30 bg-status-rose-bg px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="space-y-0.5">
+              <p className="text-xs font-medium text-status-rose">
+                {confirmDeleteBatch.message ||
+                  `Parti #${batch.id}, bağlı ${jobs.length} iş ve üretilen tüm çıktı dosyaları kalıcı olarak silinecek.`}
+              </p>
+              <p className="text-[11px] text-muted-foreground">
+                Paylaşımlı arka plan havuzu ve şube logoları korunur.
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyBatchAction !== null}
+                onClick={() => setConfirmDeleteBatch(null)}
+              >
+                Vazgeç
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={busyBatchAction !== null}
+                onClick={() =>
+                  void handleConfirmDeleteBatch(confirmDeleteBatch.requiresForce)
+                }
+              >
+                {busyBatchAction === 'delete-batch' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                {confirmDeleteBatch.requiresForce ? 'Zorla Sil' : 'Evet, Partiyi Sil'}
+              </Button>
+            </div>
+          </div>
+        )}
 
         {confirmBulkPublish && canBulkPublish && (
           <div
@@ -1127,13 +1314,131 @@ export function BatchDetailPage() {
         </div>
       )}
 
+      {/* Multi-select Jobs Delete Bar */}
+      {jobs.length > 0 && (
+        <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-surface px-3.5 py-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <label className="inline-flex cursor-pointer select-none items-center gap-2 text-muted-foreground hover:text-foreground">
+              <input
+                type="checkbox"
+                checked={allJobsSelected}
+                onChange={() => {
+                  setConfirmBulkDelete(null)
+                  setSelectedJobIds(allJobsSelected ? [] : jobs.map((j) => j.id))
+                }}
+                className="h-3.5 w-3.5 rounded border-border accent-zinc-900 dark:accent-zinc-100"
+              />
+              <span>{allJobsSelected ? 'Seçimi Kaldır' : 'Tüm İşleri Seç'}</span>
+            </label>
+            {selectedJobIds.length > 0 && (
+              <span className="font-mono text-[11px] tabular-nums text-foreground">
+                {selectedJobIds.length} iş seçili
+              </span>
+            )}
+          </div>
+
+          {selectedJobIds.length > 0 && !confirmBulkDelete && (
+            <div className="flex items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setSelectedJobIds([])}
+                className="h-7 text-xs"
+              >
+                Temizle
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={busyBatchAction !== null}
+                onClick={() =>
+                  setConfirmBulkDelete({
+                    force: false,
+                    targetIds: selectedJobIds,
+                    message: null,
+                  })
+                }
+                className="h-7 text-xs"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Seçilen İşleri Sil ({selectedJobIds.length})
+              </Button>
+            </div>
+          )}
+
+          {confirmBulkDelete && (
+            <div
+              role="dialog"
+              aria-label="Seçilen işleri silme onayı"
+              className="flex flex-wrap items-center gap-2"
+            >
+              <span className="text-xs text-status-rose">
+                {confirmBulkDelete.message ||
+                  `Seçilen ${confirmBulkDelete.targetIds.length} iş ve üretilen dosyaları kalıcı olarak silinecek.`}
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyBatchAction !== null}
+                onClick={() => setConfirmBulkDelete(null)}
+                className="h-7 text-xs"
+              >
+                Vazgeç
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={busyBatchAction !== null}
+                onClick={() =>
+                  void handleConfirmBulkDeleteJobs(
+                    confirmBulkDelete.targetIds,
+                    confirmBulkDelete.force,
+                  )
+                }
+                className="h-7 text-xs"
+              >
+                {busyBatchAction === 'bulk-delete' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                {confirmBulkDelete.force ? 'Zorla Sil' : 'Onayla ve Sil'}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Branch Job Cards (2-column horizontal studio layout on desktop) */}
+      {jobs.length === 0 ? (
+        <EmptyState
+          title="Bu partide kalan iş yok"
+          description="Tüm işler silindi. Dilerseniz bu boş partiyi de silebilir veya dağıtım panosuna dönebilirsiniz."
+          action={
+            <div className="flex items-center gap-2">
+              <Link to="/studio" className={buttonVariants({ variant: 'outline', size: 'md' })}>
+                Dağıtım Panosuna Dön
+              </Link>
+              <Button
+                variant="destructive"
+                size="md"
+                onClick={() => setConfirmDeleteBatch({ requiresForce: false, message: null })}
+              >
+                <Trash2 className="h-4 w-4" />
+                Partiyi Sil
+              </Button>
+            </div>
+          }
+        />
+      ) : (
       <div className="space-y-5">
         {jobs.map((job) => {
           const draft = drafts[job.id] ?? buildDraftFromJob(job, template.text_field_specs)
           const tone = getJobStatusTone(job.status)
           const busyAction = busyJobAction[job.id]
           const isQueued = isJobInProgressStatus(job.status)
+          const isSelected = selectedJobIds.includes(job.id)
+          const isConfirmingDelete = confirmDeleteJob?.jobId === job.id
           const notice = jobNotices[job.id]
           const versionToken = [job.updated_at || String(job.id), mediaCacheKeys[job.id]]
             .filter(Boolean)
@@ -1209,31 +1514,40 @@ export function BatchDetailPage() {
               {/* Right: Header, Warnings, Editable Fields, Actions */}
               <div className="flex min-w-0 flex-col">
                 <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
-                  <div className="min-w-0">
-                    <h2 className="truncate text-sm font-medium tracking-tight text-foreground">
-                      {job.branch_name}
-                    </h2>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <p className="truncate font-mono text-[11px] text-muted-foreground">
-                        {job.branch_handle}
-                      </p>
-                      {detail.batch.concept_code === 'agency_poster_post' && (() => {
-                        const ov = (job.layout_overrides ?? {}) as Record<string, unknown>
-                        const mode = String(ov.agencyMode ?? detail.batch.shared_params?.agency_mode ?? 'vision_layout')
-                        const preset = String(ov.artPreset ?? detail.batch.shared_params?.art_preset ?? '')
-                        return (
-                          <>
-                            <Badge tone={mode === 'ai_full_art' ? 'amber' : 'neutral'}>
-                              {mode === 'ai_full_art' ? 'Komple AI Afiş' : 'Akıllı Serbest Tuval'}
-                            </Badge>
-                            {preset && (
-                              <span className="rounded border border-border bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                                {preset}
-                              </span>
-                            )}
-                          </>
-                        )
-                      })()}
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      aria-label={`${job.branch_name} işini seç`}
+                      onChange={() => toggleJobSelection(job.id)}
+                      className="h-4 w-4 shrink-0 cursor-pointer rounded border-border accent-zinc-900 dark:accent-zinc-100"
+                    />
+                    <div className="min-w-0">
+                      <h2 className="truncate text-sm font-medium tracking-tight text-foreground">
+                        {job.branch_name}
+                      </h2>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="truncate font-mono text-[11px] text-muted-foreground">
+                          {job.branch_handle}
+                        </p>
+                        {detail.batch.concept_code === 'agency_poster_post' && (() => {
+                          const ov = (job.layout_overrides ?? {}) as Record<string, unknown>
+                          const mode = String(ov.agencyMode ?? detail.batch.shared_params?.agency_mode ?? 'vision_layout')
+                          const preset = String(ov.artPreset ?? detail.batch.shared_params?.art_preset ?? '')
+                          return (
+                            <>
+                              <Badge tone={mode === 'ai_full_art' ? 'amber' : 'neutral'}>
+                                {mode === 'ai_full_art' ? 'Komple AI Afiş' : 'Akıllı Serbest Tuval'}
+                              </Badge>
+                              {preset && (
+                                <span className="rounded border border-border bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                  {preset}
+                                </span>
+                              )}
+                            </>
+                          )
+                        })()}
+                      </div>
                     </div>
                   </div>
                   <Badge tone={tone} dot>
@@ -1638,14 +1952,72 @@ export function BatchDetailPage() {
                           İndir
                         </a>
                       )}
+
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={Boolean(busyAction)}
+                        onClick={() =>
+                          setConfirmDeleteJob(
+                            isConfirmingDelete
+                              ? null
+                              : { jobId: job.id, requiresForce: false, message: null },
+                          )
+                        }
+                        className="h-7 px-2 text-[11px] text-muted-foreground hover:bg-status-rose-bg hover:text-status-rose"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        İşi Sil
+                      </Button>
                     </div>
                   </div>
+
+                  {isConfirmingDelete && confirmDeleteJob && (
+                    <div
+                      role="dialog"
+                      aria-label={`${job.branch_name} iş silme onayı`}
+                      className="flex flex-col gap-2 rounded-md border border-status-rose/30 bg-status-rose-bg px-3 py-2 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <p className="text-xs text-status-rose">
+                        {confirmDeleteJob.message ||
+                          'Bu iş ve üretilen dosyası kalıcı olarak silinecek.'}
+                      </p>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busyAction === 'delete'}
+                          onClick={() => setConfirmDeleteJob(null)}
+                          className="h-7 text-xs"
+                        >
+                          Vazgeç
+                        </Button>
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={busyAction === 'delete'}
+                          onClick={() =>
+                            void handleConfirmDeleteJob(job, confirmDeleteJob.requiresForce)
+                          }
+                          className="h-7 text-xs"
+                        >
+                          {busyAction === 'delete' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
+                          {confirmDeleteJob.requiresForce ? 'Zorla Sil' : 'Evet, İşi Sil'}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </section>
           )
         })}
       </div>
+      )}
     </div>
   )
 }

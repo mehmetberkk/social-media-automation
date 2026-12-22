@@ -378,7 +378,10 @@ def delete_style_reference(
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     deleted_meta = _serialize_item(target, manifest_meta)
-    target.unlink()
+    from app.services.deletion_service import safe_unlink
+
+    if not safe_unlink(target, [root]):
+        raise StyleReferenceValidationError("Güvenlik nedeniyle stil referansı silinemedi.")
     return {
         "ok": True,
         "deleted": deleted_meta,

@@ -68,6 +68,7 @@ from app.routes.dashboard import (
 from app.services import (
     art_direction_service,
     background_pool,
+    deletion_service,
     style_reference_service,
     vision_layout_service,
     visual_qa_service,
@@ -173,6 +174,27 @@ class BatchEnqueueRequest(BaseModel):
     """Partide seçili veya tüm hazır işleri kuyruğa alma isteği."""
 
     job_ids: list[int] = Field(default_factory=list)
+
+
+class BulkDeleteJobsRequest(BaseModel):
+    """Birden fazla işi tek işlemde silme isteği."""
+
+    job_ids: list[int] = Field(default_factory=list)
+    force: bool = False
+
+
+class BulkDeleteTemplatesRequest(BaseModel):
+    """Birden fazla şablonu tek işlemde silme isteği."""
+
+    concept_codes: list[str] = Field(default_factory=list)
+    cascade: bool = False
+    force: bool = False
+
+
+class BackgroundDeleteRequest(BaseModel):
+    """Havuz görselini göreli yol ile silme isteği."""
+
+    path: str = ""
 
 
 class SamplePreviewRequest(BaseModel):
@@ -502,6 +524,8 @@ def _serialize_template(
         "is_active": tpl.is_active,
         "visual_approved": tpl.visual_approved,
         "overflow_validated": tpl.overflow_validated,
+        "is_deleted": tpl.is_deleted,
+        "deleted_at": _iso_or_none(tpl.deleted_at),
         "is_selectable": is_template_selectable_for_batch(tpl),
         "is_editor_enabled": manifest.is_editor_enabled,
         "approved_at": _iso_or_none(tpl.visual_approved_at),
@@ -1172,6 +1196,60 @@ def api_retry_render_job(
     )
 
 
+def _ctx_deletion_paths(ctx: AppContext) -> dict[str, Path]:
+    return {
+        "base_dir": ctx.base_dir,
+        "exports_dir": ctx.exports_dir,
+        "backgrounds_dir": ctx.backgrounds_dir,
+        "logos_dir": ctx.logos_dir,
+        "campaign_assets_dir": ctx.campaign_assets_dir,
+        "renderer_dir": (
+            ctx.base_dir / "renderer"
+            if ctx.base_dir != app_config.BASE_DIR
+            else app_config.RENDERER_DIR
+        ),
+    }
+
+
+@router.post("/jobs/bulk-delete")
+def api_bulk_delete_jobs(
+    payload: BulkDeleteJobsRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Seçilen işleri tek transaction'da ve güvenli çıktı temizliğiyle siler."""
+    try:
+        with open_db(ctx) as conn:
+            result = deletion_service.delete_jobs_bulk(
+                conn,
+                payload.job_ids,
+                force=payload.force,
+                **_ctx_deletion_paths(ctx),
+            )
+    except deletion_service.DeletionError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
+
+
+@router.delete("/jobs/{job_id}")
+def api_delete_job(
+    job_id: int,
+    force: bool = Query(default=False),
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Tek bir içerik işini (`PAYLASILDI` dahil) ve işe özel çıktılarını siler."""
+    try:
+        with open_db(ctx) as conn:
+            result = deletion_service.delete_job(
+                conn,
+                job_id,
+                force=force,
+                **_ctx_deletion_paths(ctx),
+            )
+    except deletion_service.DeletionError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
+
+
 @router.post("/jobs/{job_id}/open-folder")
 def api_open_job_folder(
     job_id: int,
@@ -1199,13 +1277,78 @@ def api_open_job_folder(
 
 @router.get("/templates")
 def api_list_templates(
+    include_deleted: bool = Query(default=False),
     ctx: AppContext = Depends(get_ctx),
 ) -> JSONResponse:
     """Tüm kayıtlı şablonları havuz sayısı ve önizleme URL'iyle döndürür."""
     with open_db(ctx) as conn:
-        templates = list_templates(conn, active_only=False)
+        templates = list_templates(
+            conn,
+            active_only=False,
+            include_deleted=include_deleted,
+        )
         items = [_serialize_template(conn, ctx, tpl) for tpl in templates]
     return JSONResponse(content={"templates": items})
+
+
+@router.post("/templates/bulk-delete")
+def api_bulk_delete_templates(
+    payload: BulkDeleteTemplatesRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Verilen şablonları tek işlemde soft-delete eder; `cascade=true` ise bağlı kayıtları temizler."""
+    try:
+        with open_db(ctx) as conn:
+            result = deletion_service.bulk_delete_templates(
+                conn,
+                payload.concept_codes,
+                cascade=payload.cascade,
+                force=payload.force,
+                **_ctx_deletion_paths(ctx),
+            )
+    except deletion_service.DeletionError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
+
+
+@router.delete("/templates/{concept_code}")
+def api_delete_template(
+    concept_code: str,
+    cascade: bool = Query(default=False),
+    force: bool = Query(default=False),
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Tek bir şablonu disk manifestine dokunmadan soft-delete eder."""
+    try:
+        with open_db(ctx) as conn:
+            result = deletion_service.delete_template(
+                conn,
+                concept_code,
+                cascade=cascade,
+                force=force,
+                **_ctx_deletion_paths(ctx),
+            )
+    except deletion_service.DeletionError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
+
+
+@router.post("/templates/{concept_code}/restore")
+def api_restore_template(
+    concept_code: str,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Silinen şablonu geri yükler (`is_deleted=0, deleted_at=NULL`)."""
+    try:
+        with open_db(ctx) as conn:
+            result = deletion_service.restore_template(conn, concept_code)
+            restored_tpl = get_template(conn, concept_code)
+            serialized = _serialize_template(conn, ctx, restored_tpl)
+    except deletion_service.DeletionError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    except TemplateNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return JSONResponse(content={**result, "template": serialized})
 
 
 @router.post("/templates/{concept_code}/approve")
@@ -1655,7 +1798,12 @@ def api_delete_template_background(
     if not candidate.is_file():
         raise HTTPException(status_code=404, detail="Silinecek arka plan dosyası bulunamadı.")
 
-    candidate.unlink()
+    if not deletion_service.safe_unlink(
+        candidate,
+        [ctx.backgrounds_dir],
+        forbidden_roots=deletion_service.build_forbidden_roots(ctx.base_dir),
+    ):
+        raise HTTPException(status_code=400, detail="Güvenlik nedeniyle dosya silinemedi.")
     pool_files = list_concept_backgrounds(concept_code, backgrounds_dir=ctx.backgrounds_dir)
     items = [_serialize_background_item(concept_code, p) for p in pool_files]
     return JSONResponse(
@@ -1667,6 +1815,37 @@ def api_delete_template_background(
             "backgrounds": items,
         }
     )
+
+
+@router.delete("/backgrounds")
+async def api_delete_background_by_path(
+    request: Request,
+    path: str | None = Query(default=None),
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Query `?path=` veya JSON gövdesi `{"path": "..."}` ile havuz görselini güvenle siler."""
+    target_path = (path or "").strip()
+    if not target_path:
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                parsed = BackgroundDeleteRequest.model_validate(json.loads(raw_body))
+                target_path = (parsed.path or "").strip()
+            except (json.JSONDecodeError, ValidationError) as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": f"Geçersiz silme isteği gövdesi: {exc}"},
+                )
+
+    try:
+        result = deletion_service.delete_background_asset(
+            target_path,
+            backgrounds_dir=ctx.backgrounds_dir,
+            base_dir=ctx.base_dir,
+        )
+    except deletion_service.DeletionError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
 
 
 # ---------------------------------------------------------------------------
@@ -1860,6 +2039,26 @@ def api_get_batch_detail(
     with open_db(ctx) as conn:
         payload = _build_batch_detail_payload(conn, ctx, batch_id)
     return JSONResponse(content=payload)
+
+
+@router.delete("/batches/{batch_id}")
+def api_delete_batch(
+    batch_id: int,
+    force: bool = Query(default=False),
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Kampanya partisini, bağlı işleri, çıktıları ve sahipsiz ham yüklemeleri siler."""
+    try:
+        with open_db(ctx) as conn:
+            result = deletion_service.delete_batch(
+                conn,
+                batch_id,
+                force=force,
+                **_ctx_deletion_paths(ctx),
+            )
+    except deletion_service.DeletionError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
 
 
 @router.post("/batches/{batch_id}/enqueue")
@@ -2423,6 +2622,26 @@ def api_toggle_branch_active(
             "branch": _serialize_branch(updated, ctx),
         }
     )
+
+
+@router.delete("/branches/{branch_id}")
+def api_delete_branch(
+    branch_id: int,
+    cascade: bool = Query(default=False),
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Şubeyi siler; bağlı iş varsa `cascade=false` iken `409` + `linked_jobs_count` döner."""
+    try:
+        with open_db(ctx) as conn:
+            result = deletion_service.delete_branch(
+                conn,
+                branch_id,
+                cascade=cascade,
+                **_ctx_deletion_paths(ctx),
+            )
+    except deletion_service.DeletionError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
 
 
 # ---------------------------------------------------------------------------

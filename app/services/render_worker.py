@@ -848,6 +848,8 @@ class RenderWorker:
                 if item is None:
                     return
                 self.process_job(item)
+            except RenderError as exc:
+                logger.warning("Render kuyruğu işi atlandı (job_id=%s): %s", item, exc)
             finally:
                 self._queue.task_done()
 

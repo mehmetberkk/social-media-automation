@@ -645,12 +645,20 @@ def sync_templates(
             existing = conn.execute(
                 """
                 SELECT version, manifest_json, is_active, overflow_validated,
-                       visual_approved, visual_approved_at
+                       visual_approved, visual_approved_at, is_deleted, deleted_at
                 FROM concept_templates
                 WHERE code = ?
                 """,
                 (manifest.code,),
             ).fetchone()
+
+            if existing is not None and bool(existing["is_deleted"]):
+                if bool(existing["is_active"]):
+                    conn.execute(
+                        "UPDATE concept_templates SET is_active = 0, updated_at = ? WHERE code = ?",
+                        (timestamp, manifest.code),
+                    )
+                continue
 
             serialized_manifest = json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False)
             layout_check = validate_template_layout_constraints(
@@ -791,11 +799,14 @@ def list_templates(
     conn: sqlite3.Connection,
     *,
     active_only: bool = False,
+    include_deleted: bool = False,
 ) -> list[RegisteredConceptTemplate]:
     """Kayıtlı konsept şablonlarını ada göre sıralı döndürür."""
     query = "SELECT * FROM concept_templates"
     if active_only:
-        query += " WHERE is_active = 1 AND visual_approved = 1"
+        query += " WHERE is_active = 1 AND visual_approved = 1 AND is_deleted = 0"
+    elif not include_deleted:
+        query += " WHERE is_deleted = 0"
     query += " ORDER BY name ASC, code ASC"
     rows = conn.execute(query).fetchall()
     return [RegisteredConceptTemplate.from_row(row) for row in rows]
@@ -808,6 +819,8 @@ def list_active_templates(conn: sqlite3.Connection) -> list[RegisteredConceptTem
 
 def is_template_selectable_for_batch(record: RegisteredConceptTemplate) -> bool:
     """Yeni kampanya partisinde seçilebilirlik kapısını değerlendirir."""
+    if record.is_deleted:
+        return False
     if record.is_active and record.overflow_validated and record.visual_approved:
         return True
     if (
@@ -922,6 +935,10 @@ def set_template_active(
     existing = get_template(conn, code)
     timestamp = (now or datetime.now(timezone.utc)).isoformat()
     if is_active:
+        if existing.is_deleted:
+            raise TemplateActivationError(
+                f"'{code}' şablonu silindiği için aktif edilemez. Önce geri yükleyin."
+            )
         if not existing.overflow_validated:
             raise TemplateActivationError(
                 f"'{code}' şablonu taşma ve güvenli alan doğrulamasından geçmeden aktif edilemez."
@@ -967,6 +984,10 @@ def approve_and_activate_template(
 ) -> RegisteredConceptTemplate:
     """Taşma/SafeZone doğrulaması geçen şablona görsel onay verir ve aktifleştirir."""
     existing = get_template(conn, code)
+    if existing.is_deleted:
+        raise TemplateActivationError(
+            f"'{code}' şablonu silindiği için onaylanamaz. Önce geri yükleyin."
+        )
     manifest = parse_template_manifest(existing)
     timestamp = (now or datetime.now(timezone.utc)).isoformat()
     layout_check = validate_template_layout_constraints(
