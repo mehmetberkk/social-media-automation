@@ -274,6 +274,16 @@ export function BranchesPage() {
       await notify({
         title: 'Şube silindi',
         description: `"${branch.display_name}" şubesi silindi.${jobsSuffix}`,
+        rows: [
+          { label: 'Şube', value: branch.display_name },
+          {
+            label: 'Bağlı İş',
+            value:
+              res.deleted_jobs_count > 0
+                ? `${res.deleted_jobs_count} iş temizlendi`
+                : '0',
+          },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -284,6 +294,10 @@ export function BranchesPage() {
           const cascadeAccepted = await confirm({
             title: 'Bağlı işler bulunuyor',
             description: `Bu şubeye bağlı ${linkedCount} iş bulunuyor. Şubeyi ve bağlı tüm işleri birlikte silmek istiyor musunuz?`,
+            rows: [
+              { label: 'Şube', value: branch.display_name },
+              { label: 'Bağlı İş', value: `${linkedCount} iş birlikte silinecek` },
+            ],
             confirmLabel: `Şubeyi ve ${linkedCount} İşi Sil`,
             cancelLabel: 'Vazgeç',
             tone: 'danger',
@@ -315,6 +329,10 @@ export function BranchesPage() {
       title: `"${branch.display_name}" silinsin mi?`,
       description:
         'Bu şube ve başka şubede kullanılmayan logoları kalıcı olarak silinecek.',
+      rows: [
+        { label: 'Şube', value: branch.display_name },
+        { label: 'Bağlı İş', value: 'Varsa onay istenir' },
+      ],
       confirmLabel: 'Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -357,8 +375,10 @@ export function BranchesPage() {
     try {
       let successTitle = ''
       let successDescription = ''
+      let savedBranch: BranchItem
       if (editingBranch) {
         const res = await api.updateBranch(editingBranch.id, formData)
+        savedBranch = res.branch
         setBranches((prev) =>
           prev.map((b) => (b.id === res.branch.id ? res.branch : b)),
         )
@@ -366,6 +386,7 @@ export function BranchesPage() {
         successDescription = `"${res.branch.display_name}" şube profili güncellendi.`
       } else {
         const res = await api.createBranch(formData)
+        savedBranch = res.branch
         setBranches((prev) => [...prev, res.branch])
         successTitle = 'Şube oluşturuldu'
         successDescription = `"${res.branch.display_name}" şubesi oluşturuldu.`
@@ -378,6 +399,16 @@ export function BranchesPage() {
       await notify({
         title: successTitle,
         description: successDescription,
+        rows: [
+          { label: 'Şube', value: savedBranch.display_name },
+          {
+            label: 'Konum',
+            value: savedBranch.district
+              ? `${savedBranch.city} / ${savedBranch.district}`
+              : savedBranch.city,
+          },
+          { label: 'Durum', value: savedBranch.is_active ? 'Aktif' : 'Pasif' },
+        ],
         tone: 'success',
       })
     } catch (err) {

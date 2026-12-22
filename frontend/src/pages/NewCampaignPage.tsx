@@ -220,6 +220,11 @@ export function NewCampaignPage() {
     const accepted = await confirm({
       title: 'Stil referansı silinsin mi?',
       description: `"${ref.label}" referans görseli kalıcı olarak silinecek.`,
+      rows: [
+        { label: 'Kayıt', value: ref.label },
+        { label: 'Kapsam', value: 'Stil referans görseli' },
+        { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+      ],
       confirmLabel: 'Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -234,6 +239,11 @@ export function NewCampaignPage() {
       await notify({
         title: 'Referans silindi',
         description: `"${ref.label}" stil referansı silindi.`,
+        rows: [
+          { label: 'Kayıt', value: ref.label },
+          { label: 'Kapsam', value: 'Stil referans görseli' },
+          { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+        ],
         tone: 'success',
       })
     } catch (err) {

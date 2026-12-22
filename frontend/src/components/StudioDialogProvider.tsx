@@ -10,14 +10,19 @@ import {
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertTriangle, CheckCircle2, Info, XCircle } from 'lucide-react'
 
 export type ConfirmTone = 'default' | 'danger' | 'warning'
 export type NotifyTone = 'success' | 'error' | 'warning' | 'info'
 
+export interface DialogRow {
+  label: string
+  value: string
+}
+
 export interface ConfirmOptions {
   title: string
   description: string
+  rows?: DialogRow[]
   details?: string[]
   confirmLabel?: string
   cancelLabel?: string
@@ -27,6 +32,7 @@ export interface ConfirmOptions {
 export interface NotifyOptions {
   title: string
   description: string
+  rows?: DialogRow[]
   details?: string[]
   tone?: NotifyTone
   confirmLabel?: string
@@ -51,50 +57,95 @@ type PendingDialog =
 
 const StudioDialogContext = createContext<StudioDialogContextValue | null>(null)
 
-function renderIconBox(kind: 'confirm' | 'notify', tone: ConfirmTone | NotifyTone) {
+function renderDialogIcon(kind: 'confirm' | 'notify', tone: ConfirmTone | NotifyTone) {
   if (kind === 'notify' && tone === 'success') {
     return (
-      <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
-        <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
-      </div>
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        className="mx-auto h-14 w-14 text-green-500"
+      >
+        <circle cx="12" cy="12" r="10" />
+        <path d="m8.5 12.5 2.5 2.5 4.5-5" />
+      </svg>
     )
   }
 
   if (tone === 'danger' || tone === 'error') {
     return (
-      <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-400">
-        {tone === 'error' ? (
-          <XCircle className="h-5 w-5" aria-hidden="true" />
-        ) : (
-          <AlertTriangle className="h-5 w-5" aria-hidden="true" />
-        )}
-      </div>
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        className="mx-auto h-14 w-14 text-red-500"
+      >
+        <circle cx="12" cy="12" r="10" />
+        <path d="m9 9 6 6" />
+        <path d="m15 9-6 6" />
+      </svg>
     )
   }
 
   if (tone === 'warning') {
     return (
-      <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-400">
-        <AlertTriangle className="h-5 w-5" aria-hidden="true" />
-      </div>
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        className="mx-auto h-14 w-14 text-amber-400"
+      >
+        <circle cx="12" cy="12" r="10" />
+        <path d="M12 8v4.5" />
+        <path d="M12 16h.01" />
+      </svg>
     )
   }
 
   return (
-    <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-700 bg-zinc-900 text-zinc-100">
-      <Info className="h-5 w-5" aria-hidden="true" />
-    </div>
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="mx-auto h-14 w-14 text-zinc-200"
+    >
+      <circle cx="12" cy="12" r="10" />
+      {kind === 'confirm' ? (
+        <path d="m8.5 12.5 2.5 2.5 4.5-5" />
+      ) : (
+        <>
+          <path d="M12 16v-4" />
+          <path d="M12 8h.01" />
+        </>
+      )}
+    </svg>
   )
 }
 
 function getConfirmButtonClass(tone: ConfirmTone): string {
   if (tone === 'danger') {
-    return 'bg-rose-600 text-white hover:bg-rose-500 focus-visible:ring-rose-400/60'
+    return 'bg-red-600 hover:bg-red-500 text-white focus-visible:ring-red-400/60'
   }
   if (tone === 'warning') {
-    return 'bg-amber-500 text-zinc-950 hover:bg-amber-400 focus-visible:ring-amber-300/60'
+    return 'bg-amber-500 hover:bg-amber-400 text-zinc-950 focus-visible:ring-amber-300/60'
   }
-  return 'bg-zinc-100 text-zinc-950 hover:bg-white focus-visible:ring-zinc-300/60'
+  return 'bg-zinc-200 hover:bg-white text-zinc-950 focus-visible:ring-zinc-300/60'
 }
 
 export function StudioDialogProvider({ children }: { children: ReactNode }) {
@@ -277,7 +328,7 @@ export function StudioDialogProvider({ children }: { children: ReactNode }) {
     active && typeof document !== 'undefined'
       ? createPortal(
           <div
-            className={`fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4 transition-opacity duration-150 ease-out motion-reduce:transition-none ${
+            className={`fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 transition-opacity duration-150 ease-out motion-reduce:transition-none ${
               entered ? 'opacity-100' : 'opacity-0'
             }`}
             onMouseDown={(e) => {
@@ -304,80 +355,94 @@ export function StudioDialogProvider({ children }: { children: ReactNode }) {
               aria-modal="true"
               aria-labelledby={titleId}
               aria-describedby={descId}
-              className={`w-full max-w-[420px] rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl transition-all duration-150 ease-out motion-reduce:scale-100 motion-reduce:transition-none ${
+              className={`w-full max-w-[440px] overflow-hidden rounded-2xl border border-zinc-800/80 bg-[#0A0A0A] shadow-2xl transition-all duration-150 ease-out motion-reduce:scale-100 motion-reduce:transition-none ${
                 entered ? 'scale-100 opacity-100' : 'scale-95 opacity-0'
               }`}
             >
-              <div className="space-y-4">
-                {renderIconBox(
+              <div className="px-6 pt-7 pb-6 text-center">
+                {renderDialogIcon(
                   active.kind,
                   active.kind === 'confirm'
                     ? (active.options.tone ?? 'default')
                     : (active.options.tone ?? 'info'),
                 )}
 
-                <div className="space-y-2">
-                  <h2
-                    id={titleId}
-                    className="text-base font-semibold leading-snug tracking-tight text-zinc-100"
-                  >
-                    {active.options.title}
-                  </h2>
-                  <p
-                    id={descId}
-                    className="whitespace-pre-wrap break-words text-sm leading-relaxed text-zinc-400"
-                  >
-                    {active.options.description}
-                  </p>
-                </div>
+                <h2
+                  id={titleId}
+                  className="mt-4 text-xl font-semibold tracking-tight text-white"
+                >
+                  {active.options.title}
+                </h2>
+                <p
+                  id={descId}
+                  className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-zinc-400"
+                >
+                  {active.options.description}
+                </p>
 
-                {active.options.details && active.options.details.length > 0 && (
-                  <ul className="space-y-1.5 rounded-xl border border-zinc-800/80 bg-zinc-900/60 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-300">
-                    {active.options.details.map((item, idx) => (
-                      <li key={`${idx}-${item}`} className="flex items-start gap-2">
+                {((active.options.rows && active.options.rows.length > 0) ||
+                  (active.options.details && active.options.details.length > 0)) && (
+                  <div className="mt-6 space-y-2.5 rounded-xl border border-zinc-800/70 bg-[#121212] px-4 py-3.5 text-left">
+                    {active.options.rows?.map((row, idx) => (
+                      <div
+                        key={`${idx}-${row.label}`}
+                        className="flex items-center justify-between gap-4 text-sm"
+                      >
+                        <span className="shrink-0 text-zinc-400">
+                          {row.label.endsWith(':') ? row.label : `${row.label}:`}
+                        </span>
                         <span
-                          aria-hidden="true"
-                          className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-zinc-500"
-                        />
-                        <span className="break-words">{item}</span>
-                      </li>
+                          className="truncate text-right font-medium text-zinc-100"
+                          title={row.value}
+                        >
+                          {row.value}
+                        </span>
+                      </div>
                     ))}
-                  </ul>
+                    {active.options.details?.map((item, idx) => (
+                      <p
+                        key={`detail-${idx}-${item}`}
+                        className="break-words text-sm leading-relaxed text-zinc-300"
+                      >
+                        {item}
+                      </p>
+                    ))}
+                  </div>
                 )}
+              </div>
 
-                <div className="flex items-center justify-end gap-2.5 pt-2">
-                  {active.kind === 'confirm' ? (
-                    <>
-                      <button
-                        ref={cancelBtnRef}
-                        type="button"
-                        onClick={() => settleActive(false)}
-                        className="inline-flex h-9 cursor-pointer items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 px-4 text-sm font-medium text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500/60"
-                      >
-                        {active.options.cancelLabel ?? 'Vazgeç'}
-                      </button>
-                      <button
-                        ref={confirmBtnRef}
-                        type="button"
-                        onClick={() => settleActive(true)}
-                        className={`inline-flex h-9 cursor-pointer items-center justify-center rounded-lg px-4 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 ${getConfirmButtonClass(
-                          active.options.tone ?? 'default',
-                        )}`}
-                      >
-                        {active.options.confirmLabel ?? 'Onayla'}
-                      </button>
-                    </>
-                  ) : (
+              <div className="border-t border-zinc-800/80 bg-[#0D0D0D] px-6 py-4">
+                {active.kind === 'confirm' ? (
+                  <div className="grid grid-cols-2 gap-3">
                     <button
-                      ref={notifyBtnRef}
+                      ref={cancelBtnRef}
+                      type="button"
+                      onClick={() => settleActive(false)}
+                      className="w-full cursor-pointer rounded-xl border border-zinc-800 bg-zinc-900 py-2.5 text-sm font-medium text-zinc-200 transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500/60"
+                    >
+                      {active.options.cancelLabel ?? 'Vazgeç'}
+                    </button>
+                    <button
+                      ref={confirmBtnRef}
                       type="button"
                       onClick={() => settleActive(true)}
-                      className="inline-flex h-9 cursor-pointer items-center justify-center rounded-lg bg-zinc-100 px-5 text-sm font-medium text-zinc-950 transition-colors hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300/60"
+                      className={`w-full cursor-pointer rounded-xl py-2.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 ${getConfirmButtonClass(
+                        active.options.tone ?? 'default',
+                      )}`}
                     >
-                      {active.options.confirmLabel ?? 'Tamam'}
+                      {active.options.confirmLabel ?? 'Onayla'}
                     </button>
-                  )}
-                </div>
+                  </div>
+                ) : (
+                  <button
+                    ref={notifyBtnRef}
+                    type="button"
+                    onClick={() => settleActive(true)}
+                    className="w-full cursor-pointer rounded-xl bg-zinc-200 py-2.5 text-sm font-medium text-zinc-950 transition-colors hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300/60"
+                  >
+                    {active.options.confirmLabel ?? 'Tamam'}
+                  </button>
+                )}
               </div>
             </div>
           </div>,

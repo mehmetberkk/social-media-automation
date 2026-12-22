@@ -126,6 +126,11 @@ export function DashboardPage() {
       await notify({
         title: 'İçerik onaylandı',
         description: `${job.branch_display_name} içeriği onaylandı.`,
+        rows: [
+          { label: 'Şube', value: job.branch_display_name },
+          { label: 'Konsept', value: job.concept_name },
+          { label: 'Yeni Durum', value: 'Onaylandı' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -143,6 +148,11 @@ export function DashboardPage() {
     const accepted = await confirm({
       title: 'Paylaşıldı olarak işaretlensin mi?',
       description: `${job.branch_display_name} (${job.concept_name}) içeriği "Paylaşıldı" durumuna geçirilecek.`,
+      rows: [
+        { label: 'Kayıt', value: job.branch_display_name },
+        { label: 'Konsept', value: job.concept_name },
+        { label: 'Yeni Durum', value: 'Paylaşıldı' },
+      ],
       confirmLabel: 'Paylaşıldı İşaretle',
       cancelLabel: 'Vazgeç',
       tone: 'warning',
@@ -156,6 +166,11 @@ export function DashboardPage() {
       await notify({
         title: 'Paylaşıldı olarak işaretlendi',
         description: `${job.branch_display_name} paylaşıldı olarak işaretlendi.`,
+        rows: [
+          { label: 'Kayıt', value: job.branch_display_name },
+          { label: 'Konsept', value: job.concept_name },
+          { label: 'Yeni Durum', value: 'Paylaşıldı' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -177,6 +192,11 @@ export function DashboardPage() {
       await notify({
         title: 'Render kuyruğuna alındı',
         description: `${job.branch_display_name} tekrar render kuyruğuna alındı.`,
+        rows: [
+          { label: 'Şube', value: job.branch_display_name },
+          { label: 'Konsept', value: job.concept_name },
+          { label: 'Yeni Durum', value: 'Render kuyruğunda' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -261,6 +281,16 @@ export function DashboardPage() {
       await notify({
         title: 'Dağıtım paketi indirildi',
         description: `ZIP paketi hazır: ${filename}`,
+        rows: [
+          { label: 'Dosya', value: filename },
+          {
+            label: 'Kapsam',
+            value: includeRenderedInZip
+              ? 'Onaylı ve render edilenler'
+              : 'Onaylı içerikler',
+          },
+          { label: 'Durum', value: 'İndirildi' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -290,6 +320,11 @@ export function DashboardPage() {
       await notify({
         title: 'İş silindi',
         description: `${job.branch_display_name} işi kalıcı olarak silindi.`,
+        rows: [
+          { label: 'Kayıt', value: `${job.branch_display_name} (#${job.id})` },
+          { label: 'Kapsam', value: 'Tekil iş ve çıktı dosyası' },
+          { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -300,6 +335,11 @@ export function DashboardPage() {
           description:
             err.message ||
             'Bu işte aktif render sürüyor. Yine de zorla silmek ister misiniz?',
+          rows: [
+            { label: 'Kayıt', value: `${job.branch_display_name} (#${job.id})` },
+            { label: 'Kapsam', value: 'Aktif render zorla sil' },
+            { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+          ],
           confirmLabel: 'Zorla Sil',
           cancelLabel: 'Vazgeç',
           tone: 'danger',
@@ -323,6 +363,11 @@ export function DashboardPage() {
     const accepted = await confirm({
       title: 'İş kalıcı olarak silinsin mi?',
       description: `${job.branch_display_name} işi ve üretilen dosyası kalıcı olarak silinecek.`,
+      rows: [
+        { label: 'Kayıt', value: `${job.branch_display_name} (#${job.id})` },
+        { label: 'Kapsam', value: 'Tekil iş ve çıktı dosyası' },
+        { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+      ],
       confirmLabel: 'Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -347,6 +392,12 @@ export function DashboardPage() {
           const forceAccepted = await confirm({
             title: 'Aktif render sürüyor',
             description: `${res.deleted_ids.length} iş silindi. ${queuedSkipped.length} işte aktif render sürüyor; zorla silmek ister misiniz?`,
+            rows: [
+              { label: 'Kayıt', value: `${queuedSkipped.length} aktif iş` },
+              { label: 'Silinen', value: `${res.deleted_ids.length} iş` },
+              { label: 'Kapsam', value: 'Aktif render zorla sil' },
+              { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+            ],
             confirmLabel: 'Zorla Sil',
             cancelLabel: 'Vazgeç',
             tone: 'danger',
@@ -357,6 +408,11 @@ export function DashboardPage() {
             await notify({
               title: 'Kısmi silme tamamlandı',
               description: `${res.deleted_ids.length} iş silindi, ${res.skipped_ids.length} atlandı.`,
+              rows: [
+                { label: 'Silinen', value: `${res.deleted_ids.length} iş` },
+                { label: 'Atlanan', value: `${res.skipped_ids.length} iş` },
+                { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+              ],
               tone: 'info',
             })
           }
@@ -368,6 +424,17 @@ export function DashboardPage() {
         description: `${res.deleted_ids.length} iş silindi${
           res.skipped_ids.length > 0 ? `, ${res.skipped_ids.length} atlandı` : ''
         }.`,
+        rows: [
+          { label: 'Kayıt', value: `${res.deleted_ids.length} iş silindi` },
+          {
+            label: 'Kapsam',
+            value:
+              res.skipped_ids.length > 0
+                ? `${res.skipped_ids.length} iş atlandı`
+                : 'Seçili işler ve çıktıları',
+          },
+          { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -378,6 +445,11 @@ export function DashboardPage() {
           description:
             err.message ||
             'Seçilen işlerde aktif render sürüyor. Zorla silmek ister misiniz?',
+          rows: [
+            { label: 'Kayıt', value: `${targetIds.length} iş` },
+            { label: 'Kapsam', value: 'Aktif render zorla sil' },
+            { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+          ],
           confirmLabel: 'Zorla Sil',
           cancelLabel: 'Vazgeç',
           tone: 'danger',
@@ -404,6 +476,11 @@ export function DashboardPage() {
     const accepted = await confirm({
       title: 'Seçilen işler silinsin mi?',
       description: `Seçilen ${targetIds.length} iş ve çıktı dosyaları kalıcı olarak silinecek.`,
+      rows: [
+        { label: 'Kayıt', value: `${targetIds.length} seçili iş` },
+        { label: 'Kapsam', value: 'İşler ve çıktı dosyaları' },
+        { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+      ],
       confirmLabel: 'Onayla ve Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -421,6 +498,11 @@ export function DashboardPage() {
       await notify({
         title: 'Parti silindi',
         description: `Parti #${batch.id} (${res.deleted_jobs_count} iş) kalıcı olarak silindi.`,
+        rows: [
+          { label: 'Kayıt', value: `Parti #${batch.id} (${batch.concept_name})` },
+          { label: 'Kapsam', value: `${res.deleted_jobs_count} bağlı iş silindi` },
+          { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -431,6 +513,11 @@ export function DashboardPage() {
           description:
             err.message ||
             `Parti #${batch.id} içinde aktif render sürüyor. Zorla silmek ister misiniz?`,
+          rows: [
+            { label: 'Kayıt', value: `Parti #${batch.id} (${batch.concept_name})` },
+            { label: 'Kapsam', value: `${batch.total_jobs} iş · zorla sil` },
+            { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+          ],
           confirmLabel: 'Zorla Sil',
           cancelLabel: 'Vazgeç',
           tone: 'danger',
@@ -454,6 +541,11 @@ export function DashboardPage() {
     const accepted = await confirm({
       title: `Parti #${batch.id} silinsin mi?`,
       description: `Parti #${batch.id}, bağlı ${batch.total_jobs} iş ve sahipsiz kampanya dosyaları kalıcı olarak silinecek.`,
+      rows: [
+        { label: 'Kayıt', value: `Parti #${batch.id} (${batch.concept_name})` },
+        { label: 'Kapsam', value: `Parti, ${batch.total_jobs} bağlı iş ve çıktıları` },
+        { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+      ],
       confirmLabel: 'Partiyi Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',

@@ -503,6 +503,10 @@ export function BatchDetailPage() {
         await notify({
           title: 'Bazı işler toplu onaydan atlandı',
           description: `${skipped.length} iş "QA Sorunlu" olduğu için toplu onaydan atlandı. Kartından veya Editörden bilinçli olarak onaylayabilirsiniz.`,
+          rows: [
+            { label: 'Parti', value: `#${detail.batch.id} (${detail.batch.concept_name})` },
+            { label: 'Atlanan', value: `${skipped.length} iş (QA Sorunlu)` },
+          ],
           details: names,
           tone: 'warning',
         })
@@ -529,6 +533,16 @@ export function BatchDetailPage() {
       await notify({
         title: 'Dağıtım paketi indirildi',
         description: `ZIP paketi hazır: ${filename}`,
+        rows: [
+          { label: 'Dosya', value: filename },
+          { label: 'Parti', value: `#${detail.batch.id} (${detail.batch.concept_name})` },
+          {
+            label: 'Kapsam',
+            value: includeRenderedInZip
+              ? 'Onaylı ve render edilenler'
+              : 'Onaylı içerikler',
+          },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -549,10 +563,17 @@ export function BatchDetailPage() {
     try {
       await api.deleteBatch(detail.batch.id, force)
       const deletedId = detail.batch.id
+      const deletedConceptName = detail.batch.concept_name
+      const deletedJobCount = detail.jobs.length
       navigate('/studio')
       void notify({
         title: 'Parti silindi',
         description: `Parti #${deletedId} ve bağlı işler kalıcı olarak silindi.`,
+        rows: [
+          { label: 'Kayıt', value: `Parti #${deletedId} (${deletedConceptName})` },
+          { label: 'Kapsam', value: `${deletedJobCount} bağlı iş silindi` },
+          { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -563,6 +584,11 @@ export function BatchDetailPage() {
           description:
             err.message ||
             `Parti #${detail.batch.id} içinde aktif render sürüyor. Zorla silmek ister misiniz?`,
+          rows: [
+            { label: 'Kayıt', value: `Parti #${detail.batch.id} (${detail.batch.concept_name})` },
+            { label: 'Kapsam', value: `${detail.jobs.length} iş · zorla sil` },
+            { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+          ],
           confirmLabel: 'Zorla Sil',
           cancelLabel: 'Vazgeç',
           tone: 'danger',
@@ -587,7 +613,11 @@ export function BatchDetailPage() {
     const accepted = await confirm({
       title: `Parti #${detail.batch.id} silinsin mi?`,
       description: `Parti #${detail.batch.id}, bağlı ${detail.jobs.length} iş ve üretilen tüm çıktı dosyaları kalıcı olarak silinecek.`,
-      details: ['Paylaşımlı arka plan havuzu ve şube logoları korunur.'],
+      rows: [
+        { label: 'Kayıt', value: `Parti #${detail.batch.id} (${detail.batch.concept_name})` },
+        { label: 'Kapsam', value: `Parti, ${detail.jobs.length} bağlı iş ve çıktıları` },
+        { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+      ],
       confirmLabel: 'Partiyi Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -612,6 +642,11 @@ export function BatchDetailPage() {
       await notify({
         title: 'İş silindi',
         description: `"${job.branch_name}" işi ve çıktı dosyaları kalıcı olarak silindi.`,
+        rows: [
+          { label: 'Kayıt', value: `${job.branch_name} (#${job.id})` },
+          { label: 'Kapsam', value: 'Tekil iş ve çıktı dosyası' },
+          { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -626,6 +661,11 @@ export function BatchDetailPage() {
           description:
             err.message ||
             `"${job.branch_name}" işinde aktif render sürüyor. Zorla silmek ister misiniz?`,
+          rows: [
+            { label: 'Kayıt', value: `${job.branch_name} (#${job.id})` },
+            { label: 'Kapsam', value: 'Aktif render zorla sil' },
+            { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+          ],
           confirmLabel: 'Zorla Sil',
           cancelLabel: 'Vazgeç',
           tone: 'danger',
@@ -653,6 +693,11 @@ export function BatchDetailPage() {
     const accepted = await confirm({
       title: 'İş kalıcı olarak silinsin mi?',
       description: `"${job.branch_name}" işi ve üretilen dosyası kalıcı olarak silinecek.`,
+      rows: [
+        { label: 'Kayıt', value: `${job.branch_name} (#${job.id})` },
+        { label: 'Kapsam', value: 'Tekil iş ve çıktı dosyası' },
+        { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+      ],
       confirmLabel: 'Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -677,6 +722,12 @@ export function BatchDetailPage() {
           const forceAccepted = await confirm({
             title: 'Aktif render sürüyor',
             description: `${res.deleted_ids.length} iş silindi. ${queuedSkipped.length} işte aktif render sürüyor; zorla silmek ister misiniz?`,
+            rows: [
+              { label: 'Kayıt', value: `${queuedSkipped.length} aktif iş` },
+              { label: 'Silinen', value: `${res.deleted_ids.length} iş` },
+              { label: 'Kapsam', value: 'Aktif render zorla sil' },
+              { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+            ],
             confirmLabel: 'Zorla Sil',
             cancelLabel: 'Vazgeç',
             tone: 'danger',
@@ -687,6 +738,11 @@ export function BatchDetailPage() {
             await notify({
               title: 'Kısmi silme tamamlandı',
               description: `${res.deleted_ids.length} iş silindi, ${res.skipped_ids.length} atlandı.`,
+              rows: [
+                { label: 'Silinen', value: `${res.deleted_ids.length} iş` },
+                { label: 'Atlanan', value: `${res.skipped_ids.length} iş` },
+                { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+              ],
               tone: 'info',
             })
           }
@@ -698,6 +754,17 @@ export function BatchDetailPage() {
         description: `${res.deleted_ids.length} iş silindi${
           res.skipped_ids.length > 0 ? `, ${res.skipped_ids.length} atlandı` : ''
         }.`,
+        rows: [
+          { label: 'Kayıt', value: `${res.deleted_ids.length} iş silindi` },
+          {
+            label: 'Kapsam',
+            value:
+              res.skipped_ids.length > 0
+                ? `${res.skipped_ids.length} iş atlandı`
+                : `Parti #${detail.batch.id} seçili işleri`,
+          },
+          { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -708,6 +775,11 @@ export function BatchDetailPage() {
           description:
             err.message ||
             'Seçilen işlerde aktif render sürüyor. Zorla silmek ister misiniz?',
+          rows: [
+            { label: 'Kayıt', value: `${targetIds.length} iş` },
+            { label: 'Kapsam', value: 'Aktif render zorla sil' },
+            { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+          ],
           confirmLabel: 'Zorla Sil',
           cancelLabel: 'Vazgeç',
           tone: 'danger',
@@ -734,6 +806,11 @@ export function BatchDetailPage() {
     const accepted = await confirm({
       title: 'Seçilen işler silinsin mi?',
       description: `Seçilen ${targetIds.length} iş ve üretilen dosyaları kalıcı olarak silinecek.`,
+      rows: [
+        { label: 'Kayıt', value: `${targetIds.length} seçili iş` },
+        { label: 'Kapsam', value: `Parti #${detail.batch.id} iş ve çıktıları` },
+        { label: 'Paylaşımlı Havuz', value: 'Korunur' },
+      ],
       confirmLabel: 'Onayla ve Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -751,11 +828,11 @@ export function BatchDetailPage() {
     const accepted = await confirm({
       title: 'Onaylılar paylaşıldı işaretlensin mi?',
       description: `${approvedCount} onaylı iş "Paylaşıldı" durumuna geçirilecek.`,
-      details: [
-        'Yalnızca ONAYLANDI durumundaki işler PAYLASILDI durumuna geçirilir.',
-        skippedCount > 0
-          ? `Diğer ${skippedCount} iş değiştirilmeden atlanır.`
-          : 'Partideki tüm işler güncellenecek.',
+      rows: [
+        { label: 'Parti', value: `#${detail.batch.id} (${detail.batch.concept_name})` },
+        { label: 'Güncellenecek', value: `${approvedCount} onaylı iş` },
+        ...(skippedCount > 0 ? [{ label: 'Atlanacak', value: `${skippedCount} iş` }] : []),
+        { label: 'Yeni Durum', value: 'Paylaşıldı' },
       ],
       confirmLabel: 'Onayla ve İşaretle',
       cancelLabel: 'Vazgeç',
@@ -779,6 +856,12 @@ export function BatchDetailPage() {
       await notify({
         title: 'İşler paylaşıldı işaretlendi',
         description: `${res.updated_count} onaylı iş paylaşıldı olarak işaretlendi.${skippedText}`,
+        rows: [
+          { label: 'Parti', value: `#${detail.batch.id} (${detail.batch.concept_name})` },
+          { label: 'İşaretlenen', value: `${res.updated_count} iş` },
+          ...(res.skipped_count > 0 ? [{ label: 'Atlanan', value: `${res.skipped_count} iş` }] : []),
+          { label: 'Yeni Durum', value: 'Paylaşıldı' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -821,6 +904,10 @@ export function BatchDetailPage() {
       await notify({
         title: 'Metinler kaydedildi',
         description: `${job.branch_name} metin değişiklikleri kaydedildi.`,
+        rows: [
+          { label: 'Şube', value: job.branch_name },
+          { label: 'Durum', value: 'Metinler kaydedildi' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -878,6 +965,10 @@ export function BatchDetailPage() {
       await notify({
         title: 'Render kuyruğuna alındı',
         description: `${job.branch_name} metinleri kaydedildi ve yeniden render kuyruğuna alındı.`,
+        rows: [
+          { label: 'Şube', value: job.branch_name },
+          { label: 'Yeni Durum', value: 'Render kuyruğunda' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -908,6 +999,10 @@ export function BatchDetailPage() {
       await notify({
         title: 'AI denetimi tamamlandı',
         description: `${job.branch_name} için AI görsel denetimi tamamlandı.`,
+        rows: [
+          { label: 'Şube', value: job.branch_name },
+          { label: 'QA Durumu', value: res.job.visual_qa_status ?? 'Tamamlandı' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -952,6 +1047,17 @@ export function BatchDetailPage() {
           res.fixed_actions_tr.length > 0
             ? `${job.branch_name} için otomatik düzeltme uygulandı ve yeniden render başlatıldı.`
             : `${job.branch_name} otomatik kontrol sonrası yeniden render kuyruğuna alındı.`,
+        rows: [
+          { label: 'Şube', value: job.branch_name },
+          {
+            label: 'İşlem',
+            value:
+              res.fixed_actions_tr.length > 0
+                ? `${res.fixed_actions_tr.length} düzeltme uygulandı`
+                : 'Yeniden render başlatıldı',
+          },
+          { label: 'Yeni Durum', value: 'Render kuyruğunda' },
+        ],
         details: res.fixed_actions_tr.length > 0 ? res.fixed_actions_tr : undefined,
         tone: 'success',
       })
@@ -1000,6 +1106,10 @@ export function BatchDetailPage() {
         await notify({
           title: 'Varyasyon yenilendi',
           description: res.notice || `${job.branch_name} varyasyonu yenilendi.`,
+          rows: [
+            { label: 'Şube', value: job.branch_name },
+            { label: 'Durum', value: 'Varyasyon yenilendi' },
+          ],
           tone: 'success',
         })
       }
@@ -1055,6 +1165,13 @@ export function BatchDetailPage() {
         description: enqueue
           ? 'Reels ayarları kaydedildi ve yeniden render kuyruğuna alındı.'
           : 'Reels ayarları kaydedildi.',
+        rows: [
+          { label: 'Şube', value: job.branch_name },
+          {
+            label: 'Yeni Durum',
+            value: enqueue ? 'Render kuyruğunda' : 'Ayarlar kaydedildi',
+          },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -1092,6 +1209,10 @@ export function BatchDetailPage() {
         await notify({
           title: 'Render kuyruğuna alındı',
           description: `${job.branch_name} tekrar render kuyruğuna alındı.`,
+          rows: [
+            { label: 'Şube', value: job.branch_name },
+            { label: 'Yeni Durum', value: 'Render kuyruğunda' },
+          ],
           tone: 'success',
         })
       } else {
@@ -1106,6 +1227,10 @@ export function BatchDetailPage() {
         await notify({
           title: 'Render kuyruğuna eklendi',
           description: `${job.branch_name} render kuyruğuna eklendi.`,
+          rows: [
+            { label: 'Şube', value: job.branch_name },
+            { label: 'Yeni Durum', value: 'Render kuyruğunda' },
+          ],
           tone: 'success',
         })
       }

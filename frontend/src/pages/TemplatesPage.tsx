@@ -288,6 +288,14 @@ export function TemplatesPage() {
         description: res.sample_video_url
           ? '9:16 örnek Reels provası ve poster karesi üretildi.'
           : '4:5 örnek prova görseli üretildi.',
+        rows: [
+          { label: 'Şablon', value: tpl.name },
+          {
+            label: 'Format',
+            value: res.sample_video_url ? '9:16 Reels Provası' : '4:5 Görsel Prova',
+          },
+          { label: 'Durum', value: 'Önizleme hazır' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -314,6 +322,11 @@ export function TemplatesPage() {
       await notify({
         title: 'Şablon onaylandı',
         description: `"${res.template.name}" onaylandı ve kampanya seçiminde aktif hale getirildi.`,
+        rows: [
+          { label: 'Şablon', value: res.template.name },
+          { label: 'Kod', value: res.template.code },
+          { label: 'Durum', value: 'Aktif ve seçilebilir' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -366,6 +379,11 @@ export function TemplatesPage() {
       await notify({
         title: 'Görseller havuza eklendi',
         description: `${res.uploaded.length} görsel havuza eklendi.`,
+        rows: [
+          { label: 'Şablon', value: selectedTemplate.name },
+          { label: 'Eklenen', value: `${res.uploaded.length} görsel` },
+          { label: 'Toplam Havuz', value: `${res.count} görsel` },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -400,6 +418,11 @@ export function TemplatesPage() {
     const accepted = await confirm({
       title: 'Havuz görseli silinsin mi?',
       description: `"${filename}" görseli arka plan havuzundan kalıcı olarak kaldırılacak.`,
+      rows: [
+        { label: 'Şablon', value: selectedTemplate.name },
+        { label: 'Görsel', value: filename },
+        { label: 'İşlem', value: 'Havuzdan kalıcı sil' },
+      ],
       confirmLabel: 'Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -425,6 +448,11 @@ export function TemplatesPage() {
       await notify({
         title: 'Görsel silindi',
         description: `"${filename}" arka plan havuzundan kaldırıldı.`,
+        rows: [
+          { label: 'Şablon', value: selectedTemplate.name },
+          { label: 'Görsel', value: filename },
+          { label: 'Kalan Havuz', value: `${res.count} görsel` },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -533,6 +561,11 @@ export function TemplatesPage() {
       await notify({
         title: 'Taslak havuza kaydedildi',
         description: `"${res.filename}" arka plan havuzuna kaydedildi.`,
+        rows: [
+          { label: 'Şablon', value: selectedTemplate.name },
+          { label: 'Dosya', value: res.filename },
+          { label: 'Durum', value: 'Havuza kaydedildi' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -596,6 +629,17 @@ export function TemplatesPage() {
       await notify({
         title: 'Şablon listeden kaldırıldı',
         description: `"${tpl.name}" listeden kaldırıldı${linkedNote}. Diskteki manifest dosyaları korundu.`,
+        rows: [
+          { label: 'Şablon', value: tpl.name },
+          { label: 'İşlem', value: 'Listeden kaldır' },
+          ...(res.deleted_batches_count > 0 || res.deleted_jobs_count > 0
+            ? [
+                { label: 'Bağlı Kampanya', value: `${res.deleted_batches_count} temizlendi` },
+                { label: 'Bağlı İş', value: `${res.deleted_jobs_count} temizlendi` },
+              ]
+            : []),
+          { label: 'Disk Manifesti', value: 'Korunur' },
+        ],
         tone: 'success',
       })
     } catch (err) {
@@ -611,10 +655,17 @@ export function TemplatesPage() {
             description:
               err.message ||
               'Bu şablona bağlı aktif bir işlem sürüyor. Zorla kaldırmak istiyor musunuz?',
-            details:
-              batches > 0 || jobs > 0
-                ? [`Bağlı kampanya: ${batches}`, `Bağlı iş: ${jobs}`]
-                : undefined,
+            rows: [
+              { label: 'Şablon', value: tpl.name },
+              { label: 'İşlem', value: 'Listeden kaldır (zorla)' },
+              ...(batches > 0 || jobs > 0
+                ? [
+                    { label: 'Bağlı Kampanya', value: `${batches}` },
+                    { label: 'Bağlı İş', value: `${jobs}` },
+                  ]
+                : []),
+              { label: 'Disk Manifesti', value: 'Korunur' },
+            ],
             confirmLabel: 'Zorla Sil',
             cancelLabel: 'Vazgeç',
             tone: 'danger',
@@ -629,6 +680,13 @@ export function TemplatesPage() {
           const cascadeAccepted = await confirm({
             title: 'Bağlı kayıtlar bulunuyor',
             description: `Bu şablona bağlı ${batches} kampanya ve ${jobs} iş bulunuyor. Bağlı kayıt ve çıktılarla birlikte silinsin mi?`,
+            rows: [
+              { label: 'Şablon', value: tpl.name },
+              { label: 'İşlem', value: 'Listeden kaldır' },
+              { label: 'Bağlı Kampanya', value: `${batches}` },
+              { label: 'Bağlı İş', value: `${jobs}` },
+              { label: 'Disk Manifesti', value: 'Korunur' },
+            ],
             confirmLabel: 'Birlikte Sil',
             cancelLabel: 'Vazgeç',
             tone: 'danger',
@@ -662,6 +720,11 @@ export function TemplatesPage() {
     const accepted = await confirm({
       title: 'Şablon kaldırılsın mı?',
       description: `"${tpl.name}" şablonu listeden kaldırılacak. Diskteki manifest dosyaları korunur.`,
+      rows: [
+        { label: 'Şablon', value: tpl.name },
+        { label: 'İşlem', value: 'Listeden kaldır' },
+        { label: 'Disk Manifesti', value: 'Korunur' },
+      ],
       confirmLabel: 'Kaldır',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -696,10 +759,16 @@ export function TemplatesPage() {
         const cascadeAccepted = await confirm({
           title: 'Bağlı kayıtlar bulunuyor',
           description: `${linkedCodes.length} şablona bağlı ${res.linked_summary.total_batches} kampanya ve ${res.linked_summary.total_jobs} iş bulunuyor. Bağlı kayıt ve çıktılarla birlikte silinsin mi?`,
-          details:
-            res.deleted_codes.length > 0
-              ? [`${res.deleted_codes.length} şablon listeden kaldırıldı.`]
-              : undefined,
+          rows: [
+            { label: 'Şablon', value: `${linkedCodes.length} şablon` },
+            { label: 'İşlem', value: 'Listeden kaldır' },
+            { label: 'Bağlı Kampanya', value: `${res.linked_summary.total_batches}` },
+            { label: 'Bağlı İş', value: `${res.linked_summary.total_jobs}` },
+            ...(res.deleted_codes.length > 0
+              ? [{ label: 'Önce Kaldırılan', value: `${res.deleted_codes.length} şablon` }]
+              : []),
+            { label: 'Disk Manifesti', value: 'Korunur' },
+          ],
           confirmLabel: 'Birlikte Sil',
           cancelLabel: 'Vazgeç',
           tone: 'danger',
@@ -710,6 +779,11 @@ export function TemplatesPage() {
           await notify({
             title: 'Kısmi temizlik tamamlandı',
             description: `${res.deleted_codes.length} şablon kaldırıldı; ${linkedCodes.length} şablonda bağlı kayıt olduğu için bırakıldı.`,
+            rows: [
+              { label: 'Kaldırılan', value: `${res.deleted_codes.length} şablon` },
+              { label: 'Bırakılan', value: `${linkedCodes.length} şablon` },
+              { label: 'Disk Manifesti', value: 'Korunur' },
+            ],
             tone: 'info',
           })
         }
@@ -724,16 +798,40 @@ export function TemplatesPage() {
       await notify({
         title: 'Şablonlar kaldırıldı',
         description: `${res.deleted_codes.length} şablon listeden kaldırıldı${linkedNote}. Diskteki manifest dosyaları korundu.`,
+        rows: [
+          { label: 'Şablon', value: `${res.deleted_codes.length} şablon` },
+          { label: 'İşlem', value: 'Listeden kaldır' },
+          ...(res.deleted_batches_count > 0 || res.deleted_jobs_count > 0
+            ? [
+                { label: 'Bağlı Kampanya', value: `${res.deleted_batches_count} temizlendi` },
+                { label: 'Bağlı İş', value: `${res.deleted_jobs_count} temizlendi` },
+              ]
+            : []),
+          { label: 'Disk Manifesti', value: 'Korunur' },
+        ],
         tone: 'success',
       })
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.data?.requires_force && !force) {
         setBulkDeleting(false)
+        const linkedBatches = Number(err.data?.linked_batches_count ?? 0)
+        const linkedJobs = Number(err.data?.linked_jobs_count ?? 0)
         const forceAccepted = await confirm({
           title: 'Aktif işlem sürüyor',
           description:
             err.message ||
             'Seçili şablonlarda aktif işlem bulunuyor. Zorla kaldırmak istiyor musunuz?',
+          rows: [
+            { label: 'Şablon', value: `${targetCodes.length} şablon` },
+            { label: 'İşlem', value: 'Listeden kaldır (zorla)' },
+            ...(linkedBatches > 0 || linkedJobs > 0
+              ? [
+                  { label: 'Bağlı Kampanya', value: `${linkedBatches}` },
+                  { label: 'Bağlı İş', value: `${linkedJobs}` },
+                ]
+              : []),
+            { label: 'Disk Manifesti', value: 'Korunur' },
+          ],
           confirmLabel: 'Zorla Sil',
           cancelLabel: 'Vazgeç',
           tone: 'danger',
@@ -771,6 +869,11 @@ export function TemplatesPage() {
       description: isSelectionMode
         ? `Seçili ${targetCodes.length} onay bekleyen şablon listeden kaldırılacak. Diskteki manifest dosyaları korunur.`
         : `Onay bekleyen ${targetCodes.length} şablon listeden kaldırılacak. Diskteki manifest dosyaları korunur.`,
+      rows: [
+        { label: 'Şablon', value: `${targetCodes.length} şablon` },
+        { label: 'İşlem', value: 'Listeden kaldır' },
+        { label: 'Disk Manifesti', value: 'Korunur' },
+      ],
       confirmLabel: isSelectionMode ? `Seçilenleri Sil (${targetCodes.length})` : 'Tümünü Sil',
       cancelLabel: 'Vazgeç',
       tone: 'danger',
@@ -787,6 +890,11 @@ export function TemplatesPage() {
       await notify({
         title: 'Şablon geri yüklendi',
         description: `"${tpl.name}" geri yüklendi.`,
+        rows: [
+          { label: 'Şablon', value: tpl.name },
+          { label: 'Kod', value: tpl.code },
+          { label: 'Yeni Durum', value: 'Geri yüklendi' },
+        ],
         tone: 'success',
       })
     } catch (err) {
