@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError, features
 
 from app import config as app_config
 
@@ -192,10 +192,12 @@ def _serialize_item(path: Path, manifest_meta: dict[str, Any] | None = None) -> 
     ref_id = str((manifest_meta or {}).get("id") or _derive_ref_id(path.name))
     category = str((manifest_meta or {}).get("category") or _infer_category(path.name))
     label = str((manifest_meta or {}).get("label") or _derive_label(path.name))
+    file_url = f"/api/v1/agency/style-references/{quote(ref_id)}/file"
     return {
         "id": ref_id,
         "filename": path.name,
-        "url": f"/api/v1/agency/style-references/{quote(ref_id)}/file",
+        "url": file_url,
+        "thumbnail_url": f"{file_url}?thumb=1",
         "label": label,
         "category": category,
         "size_bytes": path.stat().st_size,
@@ -280,6 +282,85 @@ def resolve_style_reference_path(
     if must_exist:
         raise StyleReferenceNotFoundError(f"Stil referansı bulunamadı: '{clean_id}'.")
     raise StyleReferenceNotFoundError(f"Stil referansı bulunamadı: '{clean_id}'.")
+
+
+def get_or_create_style_reference_thumbnail(
+    ref_id: str,
+    width: int = 360,
+    *,
+    style_refs_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Stil referansı görselinin disk önbellekli küçük önizlemesini (WebP/JPEG) döndürür."""
+    clean_id = _validate_ref_id(ref_id)
+    source_path = resolve_style_reference_path(
+        clean_id,
+        style_refs_dir=style_refs_dir,
+        must_exist=True,
+    )
+
+    resolved_cache_dir = (
+        Path(cache_dir)
+        if cache_dir is not None
+        else (app_config.DATA_DIR / "tmp" / "style_ref_thumbs")
+    ).resolve()
+    resolved_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_width = max(64, min(int(width), 1024))
+    mtime_ns = source_path.stat().st_mtime_ns
+    supports_webp = bool(features.check("webp"))
+    ext = ".webp" if supports_webp else ".jpg"
+    fmt = "WEBP" if supports_webp else "JPEG"
+
+    safe_ref_id = _SAFE_STEM_RE.sub("_", clean_id).strip("_") or "ref"
+    thumb_path = (resolved_cache_dir / f"{safe_ref_id}_w{safe_width}_{mtime_ns}{ext}").resolve()
+    if not thumb_path.is_relative_to(resolved_cache_dir) or thumb_path.parent != resolved_cache_dir:
+        raise StyleReferenceValidationError("Geçersiz thumbnail önbellek yolu.")
+
+    if thumb_path.is_file() and thumb_path.stat().st_size > 0:
+        return thumb_path
+
+    tmp_path: Path | None = None
+    try:
+        with Image.open(source_path) as img:
+            transposed = ImageOps.exif_transpose(img)
+            if transposed.mode in ("RGBA", "LA") or (
+                transposed.mode == "P" and "transparency" in transposed.info
+            ):
+                rgba = transposed.convert("RGBA")
+                rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+                rgb.paste(rgba, mask=rgba.split()[3])
+            elif transposed.mode != "RGB":
+                rgb = transposed.convert("RGB")
+            else:
+                rgb = transposed
+
+            if rgb.width > safe_width:
+                target_height = max(1, round(rgb.height * (safe_width / rgb.width)))
+                rgb = rgb.resize((safe_width, target_height), Image.Resampling.LANCZOS)
+
+            with tempfile.NamedTemporaryFile(
+                dir=resolved_cache_dir,
+                prefix=f".{safe_ref_id}_thumb_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                save_kwargs: dict[str, Any] = {"format": fmt, "quality": 82}
+                if fmt == "JPEG":
+                    save_kwargs["optimize"] = True
+                else:
+                    save_kwargs["method"] = 4
+                rgb.save(tmp_file, **save_kwargs)
+                tmp_file.flush()
+
+        os.replace(tmp_path, thumb_path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    return thumb_path
 
 
 def save_style_reference(

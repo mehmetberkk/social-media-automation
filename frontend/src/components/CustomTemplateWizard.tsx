@@ -41,6 +41,7 @@ import {
 } from '@/lib/api'
 import { cn, humanizeWarning } from '@/lib/utils'
 import { useStudioDialog } from '@/components/StudioDialogProvider'
+import { StyleReferencePicker } from '@/components/StyleReferencePicker'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -276,6 +277,7 @@ export function CustomTemplateWizard({
   const [revisionNote, setRevisionNote] = useState('')
 
   const [lightboxOpen, setLightboxOpen] = useState(false)
+  const [stylePickerOverlayOpen, setStylePickerOverlayOpen] = useState(false)
   const [lightboxTab, setLightboxTab] = useState<'edit' | 'reframe'>('edit')
   const [lightboxZoomMode, setLightboxZoomMode] = useState<'fit' | 'actual'>('fit')
   const [showSafeZoneGuide, setShowSafeZoneGuide] = useState(true)
@@ -349,6 +351,7 @@ export function CustomTemplateWizard({
   useEffect(() => {
     if (!open) {
       setLightboxOpen(false)
+      setStylePickerOverlayOpen(false)
       return
     }
     setStep(1)
@@ -1169,7 +1172,7 @@ export function CustomTemplateWizard({
       <Sheet
         open={open}
         onClose={() => {
-          if (!lightboxOpen) {
+          if (!lightboxOpen && !stylePickerOverlayOpen) {
             void handleCloseAttempt()
           }
         }}
@@ -1486,101 +1489,25 @@ export function CustomTemplateWizard({
           </div>
 
           {/* Style References (0-3) */}
-          <div className="space-y-2.5 rounded-lg border border-border bg-elevated/35 p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="text-xs font-medium text-foreground">
-                  Stil Referansları{' '}
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    ({selectedStyleRefIds.length}/3 seçili)
-                  </span>
-                </p>
-                <p className="text-[11px] text-muted-foreground">
-                  İsteğe bağlı olarak 0–3 arası görsel stili AI şablon mimarına rehber olarak seçin.
-                </p>
-              </div>
-              {selectedStyleRefIds.length > 0 && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setSelectedStyleRefIds([])}
-                  className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground"
-                >
-                  Seçimi Temizle
-                </button>
-              )}
-            </div>
-
-            {styleRefs.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {(
-                  [
-                    { id: 'all', label: 'Tümü' },
-                    { id: 'royal_blue_doodle', label: 'Elektrik Mavi' },
-                    { id: 'white_notebook_collage', label: 'Beyaz Defter' },
-                    { id: 'red_yellow_announcement', label: 'Kırmızı–Sarı' },
-                    { id: 'special_day', label: 'Özel Gün' },
-                  ] as const
-                ).map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => setStyleRefCategory(cat.id)}
-                    className={cn(
-                      'cursor-pointer rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors',
-                      styleRefCategory === cat.id
-                        ? 'border-foreground bg-surface text-foreground'
-                        : 'border-border bg-transparent text-muted-foreground hover:text-foreground',
-                    )}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {styleRefs.length === 0 ? (
-              <p className="rounded-md border border-dashed border-border bg-surface/40 px-3 py-2 text-[11px] text-muted-foreground">
-                Stil referansı havuzu boş (referanssız devam edebilirsiniz).
-              </p>
-            ) : (
-              <div className="flex max-h-44 flex-wrap gap-2 overflow-y-auto pr-1">
-                {styleRefs
-                  .filter(
-                    (ref) =>
-                      styleRefCategory === 'all' || ref.category === styleRefCategory,
-                  )
-                  .slice(0, 24)
-                  .map((ref) => {
-                    const selected = selectedStyleRefIds.includes(ref.id)
-                    return (
-                      <button
-                        key={ref.id}
-                        type="button"
-                        disabled={busy}
-                        onClick={() => toggleStyleRef(ref.id)}
-                        title={ref.label}
-                        className={cn(
-                          'w-20 cursor-pointer overflow-hidden rounded-md border bg-surface text-left transition-colors',
-                          selected
-                            ? 'border-foreground ring-1 ring-foreground'
-                            : 'border-border hover:border-border-strong',
-                        )}
-                      >
-                        <img
-                          src={ref.url}
-                          alt={ref.label}
-                          className="h-20 w-full object-cover"
-                        />
-                        <span className="block truncate px-1.5 py-1 text-[10px] text-foreground">
-                          {ref.label}
-                        </span>
-                      </button>
-                    )
-                  })}
-              </div>
-            )}
-          </div>
+          <StyleReferencePicker
+            references={styleRefs}
+            selectedIds={selectedStyleRefIds}
+            maxSelected={3}
+            disabled={busy}
+            category={styleRefCategory}
+            onCategoryChange={setStyleRefCategory}
+            onToggle={toggleStyleRef}
+            onClear={() => {
+              setSelectedStyleRefIds([])
+              setRecipe((prev) =>
+                prev ? { ...prev, style_reference_ids: [] } : prev,
+              )
+            }}
+            onOverlayOpenChange={setStylePickerOverlayOpen}
+            title="Stil Referansları"
+            subtitle="İsteğe bağlı olarak 0–3 arası görsel stili AI şablon mimarına rehber olarak seçin."
+            emptyMessage="Stil referansı havuzu boş (referanssız devam edebilirsiniz)."
+          />
         </div>
       )}
 

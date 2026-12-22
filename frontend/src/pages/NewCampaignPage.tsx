@@ -6,7 +6,6 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
-  Trash2,
   Upload,
 } from 'lucide-react'
 import {
@@ -27,6 +26,7 @@ import {
   humanizeWarning,
 } from '@/lib/utils'
 import { useStudioDialog } from '@/components/StudioDialogProvider'
+import { StyleReferencePicker } from '@/components/StyleReferencePicker'
 import { Badge } from '@/components/ui/badge'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -142,7 +142,6 @@ export function NewCampaignPage() {
   const [agencyPresets, setAgencyPresets] = useState<ArtDirectionPreset[]>([])
   const [styleRefs, setStyleRefs] = useState<StyleReferenceItem[]>([])
   const [selectedStyleRefIds, setSelectedStyleRefIds] = useState<string[]>([])
-  const [styleRefCategory, setStyleRefCategory] = useState<string>('all')
   const [styleRefBusy, setStyleRefBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -1066,24 +1065,31 @@ export function NewCampaignPage() {
                     </div>
                   </div>
 
-                  <div className="space-y-2 border-t border-border pt-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <p className="text-xs font-medium text-foreground">
-                          Stil Referansları{' '}
-                          <span className="font-mono text-[11px] text-muted-foreground">
-                            (
-                            {selectedStyleRefIds.length > 0
-                              ? `${selectedStyleRefIds.length}/3 seçili`
-                              : 'Seçili preset için oto 2'}
-                            )
-                          </span>
-                        </p>
-                        <p className="text-[11px] text-muted-foreground">
-                          Gerçek ajans arşivinden dilimlenmiş tekil referanslar. Eski yazı/telefon/yüz/logo kopyalanmaz.
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-1.5">
+                  <StyleReferencePicker
+                    references={styleRefs}
+                    selectedIds={selectedStyleRefIds}
+                    maxSelected={3}
+                    disabled={styleRefBusy}
+                    deleteBusy={styleRefBusy}
+                    onToggle={toggleStyleRef}
+                    onClear={() => setSelectedStyleRefIds([])}
+                    onDeleteReference={(ref) => void handleDeleteStyleRef(ref)}
+                    title="Stil Referansları"
+                    countLabel={
+                      selectedStyleRefIds.length > 0
+                        ? `${selectedStyleRefIds.length}/3 seçili`
+                        : 'Seçili preset için oto 2'
+                    }
+                    subtitle="Gerçek ajans arşivinden dilimlenmiş tekil referanslar. Eski yazı/telefon/yüz/logo kopyalanmaz."
+                    emptyMessage={
+                      <>
+                        Henüz stil referansı yok.{' '}
+                        <code className="font-mono">data/assets/agency_archive/</code> içindeki afişler için{' '}
+                        <strong>Arşivi Senkronla</strong> düğmesini kullanın veya tekil görsel yükleyin.
+                      </>
+                    }
+                    toolbarActions={
+                      <>
                         <button
                           type="button"
                           disabled={styleRefBusy}
@@ -1106,94 +1112,10 @@ export function NewCampaignPage() {
                           />
                           + Referans Yükle
                         </label>
-                      </div>
-                    </div>
-
-                    {styleRefs.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {(
-                          [
-                            { id: 'all', label: 'Tümü' },
-                            { id: 'royal_blue_doodle', label: 'Elektrik Mavi' },
-                            { id: 'white_notebook_collage', label: 'Beyaz Defter' },
-                            { id: 'red_yellow_announcement', label: 'Kırmızı–Sarı' },
-                            { id: 'special_day', label: 'Özel Gün' },
-                          ] as const
-                        ).map((cat) => (
-                          <button
-                            key={cat.id}
-                            type="button"
-                            onClick={() => setStyleRefCategory(cat.id)}
-                            className={cn(
-                              'cursor-pointer rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors',
-                              styleRefCategory === cat.id
-                                ? 'border-foreground bg-surface text-foreground'
-                                : 'border-border bg-transparent text-muted-foreground hover:text-foreground',
-                            )}
-                          >
-                            {cat.label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {styleRefs.length === 0 ? (
-                      <p className="rounded-md border border-dashed border-border bg-surface/40 px-3 py-2 text-[11px] text-muted-foreground">
-                        Henüz stil referansı yok.{' '}
-                        <code className="font-mono">data/assets/agency_archive/</code> içindeki afişler için{' '}
-                        <strong>Arşivi Senkronla</strong> düğmesini kullanın veya tekil görsel yükleyin.
-                      </p>
-                    ) : (
-                      <div className="flex max-h-56 flex-wrap gap-2 overflow-y-auto pr-1">
-                        {styleRefs
-                          .filter(
-                            (ref) =>
-                              styleRefCategory === 'all' || ref.category === styleRefCategory,
-                          )
-                          .slice(0, 24)
-                          .map((ref) => {
-                            const selected = selectedStyleRefIds.includes(ref.id)
-                            return (
-                              <div
-                                key={ref.id}
-                                className={cn(
-                                  'group relative w-20 overflow-hidden rounded-md border bg-surface transition-colors',
-                                  selected
-                                    ? 'border-foreground ring-1 ring-foreground'
-                                    : 'border-border hover:border-border-strong',
-                                )}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => toggleStyleRef(ref.id)}
-                                  title={ref.label}
-                                  className="block w-full cursor-pointer text-left"
-                                >
-                                  <img
-                                    src={ref.url}
-                                    alt={ref.label}
-                                    className="h-24 w-full object-cover"
-                                  />
-                                  <span className="block truncate px-1.5 py-1 text-[10px] text-foreground">
-                                    {ref.label}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={`${ref.label} sil`}
-                                  title={`${ref.label} sil`}
-                                  onClick={() => void handleDeleteStyleRef(ref)}
-                                  disabled={styleRefBusy}
-                                  className="absolute right-1 top-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-md border border-white/15 bg-black/70 text-white opacity-75 transition-opacity hover:bg-rose-600 hover:opacity-100 disabled:opacity-40"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                </button>
-                              </div>
-                            )
-                          })}
-                      </div>
-                    )}
-                  </div>
+                      </>
+                    }
+                    className="rounded-none border-0 border-t border-border bg-transparent p-0 pt-3"
+                  />
                 </div>
               </div>
             )}

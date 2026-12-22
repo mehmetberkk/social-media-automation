@@ -505,3 +505,57 @@ def test_centered_emblem_is_valid_layout_override_and_template_default() -> None
     footer_field = next(f for f in manifest["shared_fields"] if f["name"] == "footer_style")
     assert footer_field["default"] == "centered_emblem"
     assert "centered_emblem" in footer_field["options"]
+
+
+def test_style_reference_thumbnail_cache_headers_and_traversal_protection(tmp_path: Path) -> None:
+    client, _style_refs_dir = _setup_test_app(tmp_path)
+
+    # 900x1125 büyük görsel yükle
+    large_bytes = _make_image_bytes("PNG", size=(900, 1125))
+    upload_res = client.post(
+        "/api/v1/agency/style-references?label=Buyuk%20Afis&category=royal_blue_doodle",
+        files={"file": ("buyuk_afis.png", large_bytes, "image/png")},
+    )
+    assert upload_res.status_code == 201
+    created = upload_res.json()["reference"]
+    ref_id = created["id"]
+    assert created["url"] == f"/api/v1/agency/style-references/{ref_id}/file"
+    assert created["thumbnail_url"] == f"/api/v1/agency/style-references/{ref_id}/file?thumb=1"
+
+    # Liste yanıtında thumbnail_url ve tam çözünürlüklü url birlikte dönmeli
+    list_res = client.get("/api/v1/agency/style-references")
+    assert list_res.status_code == 200
+    listed_item = list_res.json()["references"][0]
+    assert listed_item["url"] == created["url"]
+    assert listed_item["thumbnail_url"] == created["thumbnail_url"]
+
+    # Thumbnail ucu 200, Cache-Control ve <= 360px küçültülmüş görsel döndürmeli
+    thumb_res = client.get(created["thumbnail_url"])
+    assert thumb_res.status_code == 200
+    assert thumb_res.headers.get("cache-control") == "public, max-age=86400"
+    assert thumb_res.headers["content-type"] in ("image/webp", "image/jpeg")
+
+    with Image.open(BytesIO(thumb_res.content)) as thumb_img:
+        assert thumb_img.width <= 360
+        assert thumb_img.width == 360
+        assert thumb_img.height == 450
+
+    # Disk önbellek dosyasının tmp_path/data/tmp/style_ref_thumbs altında oluştuğunu doğrula
+    thumbs_dir = tmp_path / "data" / "tmp" / "style_ref_thumbs"
+    cached_files = list(thumbs_dir.glob(f"{ref_id}_w360_*"))
+    assert len(cached_files) == 1
+
+    # İkinci istek aynı önbellekten hızlıca 200 dönmeli
+    thumb_res_2 = client.get(created["thumbnail_url"])
+    assert thumb_res_2.status_code == 200
+    assert thumb_res_2.content == thumb_res.content
+
+    # Geçersiz / path-traversal ref_id istekleri reddedilmeli (400/403/404)
+    trav_res = client.get("/api/v1/agency/style-references/..%2Fsecret/file?thumb=1")
+    assert trav_res.status_code in (400, 403, 404)
+
+    bad_id_res = client.get("/api/v1/agency/style-references/bad!id/file?thumb=1")
+    assert bad_id_res.status_code in (400, 403, 404)
+
+    missing_res = client.get("/api/v1/agency/style-references/ref_000000000000/file?thumb=1")
+    assert missing_res.status_code == 404

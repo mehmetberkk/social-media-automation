@@ -3310,18 +3310,34 @@ def api_list_style_references(
 @router.get("/agency/style-references/{ref_id}/file")
 def api_get_style_reference_file(
     ref_id: str,
+    thumb: int | None = Query(default=None),
+    w: int | None = Query(default=None),
     ctx: AppContext = Depends(get_ctx),
 ) -> FileResponse:
-    """Stil referans görselini path-traversal korumasıyla sunar."""
+    """Stil referans görselini (veya `?thumb=1` ile önbellekli küçük önizlemesini) path-traversal korumasıyla sunar."""
     try:
-        target = style_reference_service.resolve_style_reference_path(
-            ref_id, style_refs_dir=ctx.style_references_dir, must_exist=True
-        )
+        if thumb:
+            width = w if (w is not None and w > 0) else 360
+            thumb_cache_dir = ctx.base_dir / "data" / "tmp" / "style_ref_thumbs"
+            target = style_reference_service.get_or_create_style_reference_thumbnail(
+                ref_id,
+                width=width,
+                style_refs_dir=ctx.style_references_dir,
+                cache_dir=thumb_cache_dir,
+            )
+        else:
+            target = style_reference_service.resolve_style_reference_path(
+                ref_id, style_refs_dir=ctx.style_references_dir, must_exist=True
+            )
     except style_reference_service.StyleReferenceValidationError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except style_reference_service.StyleReferenceNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return FileResponse(path=target, media_type=_guess_media_type(target))
+    return FileResponse(
+        path=target,
+        media_type=_guess_media_type(target),
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @router.post("/agency/style-references/sync-archive")

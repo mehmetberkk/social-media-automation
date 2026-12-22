@@ -399,6 +399,7 @@ export interface StyleReferenceItem {
   id: string
   filename: string
   url: string
+  thumbnail_url?: string
   label: string
   category?: string
   size_bytes?: number
