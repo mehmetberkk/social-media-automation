@@ -1,0 +1,1342 @@
+"""Uygulama İçi Şablon Oluşturucu (Custom Template Builder) kapsamlı $0 mock test paketi (T026–T029)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import zipfile
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.config import TEMPLATES_DIR, Settings
+from app.db.database import get_connection, init_db, migrate_concept_templates
+from app.db.models import JobStatus, MediaType, slugify_custom_code
+from app.services import custom_template_service, style_reference_service
+from app.services.branch_service import BranchCreateInput, create_branch
+from app.services.publisher import LocalPanelPublisher
+from app.services.render_worker import MockRenderer, RenderWorker
+from app.services.template_registry import get_template, list_templates, sync_templates
+from app.web_app import create_app
+
+
+def _make_png_bytes(
+    color: tuple[int, int, int] = (0, 28, 168),
+    size: tuple[int, int] = (120, 150),
+) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_jpg_bytes(
+    color: tuple[int, int, int] = (227, 6, 19),
+    size: tuple[int, int] = (120, 150),
+) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", size, color).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _build_custom_builder_env(
+    tmp_path: Path,
+    *,
+    copy_all_builtins: bool = True,
+    start_worker: bool = False,
+) -> dict[str, Any]:
+    root = tmp_path / "studio boşluk"
+    db_path = root / "data" / "studio.db"
+    exports_dir = root / "exports"
+    templates_dir = root / "templates"
+    logos_dir = root / "data" / "assets" / "logos"
+    backgrounds_dir = root / "data" / "assets" / "backgrounds"
+    previews_dir = root / "data" / "assets" / "previews"
+    style_refs_dir = root / "data" / "assets" / "style_references"
+    custom_previews_dir = root / "data" / "tmp" / "custom_template_previews"
+    campaign_assets_dir = root / "data" / "campaign_assets"
+    archive_dir = root / "data" / "assets" / "agency_archive"
+    backups_dir = root / "_backups"
+
+    for d in (
+        db_path.parent,
+        exports_dir,
+        templates_dir,
+        logos_dir,
+        backgrounds_dir,
+        previews_dir,
+        style_refs_dir,
+        custom_previews_dir,
+        campaign_assets_dir,
+        archive_dir,
+        backups_dir,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Korumalı örnek dosyalar (dokunulmazlık testi için)
+    env_file = root / ".env"
+    env_file.write_text("STUDIO_LLM_PROVIDER=mock\n", encoding="utf-8")
+    backup_file = backups_dir / "snapshot.bak"
+    backup_file.write_bytes(b"protected-backup")
+    archive_file = archive_dir / "agency_ref.png"
+    archive_file.write_bytes(_make_png_bytes((0, 28, 168)))
+
+    if copy_all_builtins and TEMPLATES_DIR.is_dir():
+        for item in TEMPLATES_DIR.iterdir():
+            if item.is_dir() and (item / "template.json").is_file():
+                shutil.copytree(item, templates_dir / item.name, dirs_exist_ok=True)
+            elif item.is_file():
+                shutil.copy2(item, templates_dir / item.name)
+
+    mock_renderer = MockRenderer()
+    publisher = LocalPanelPublisher(exports_dir=exports_dir)
+    worker = RenderWorker(
+        db_path=db_path,
+        renderer=mock_renderer,
+        exports_dir=exports_dir,
+        publisher=publisher,
+    )
+    settings = Settings(
+        db_path=db_path,
+        exports_dir=exports_dir,
+        templates_dir=templates_dir,
+        logos_dir=logos_dir,
+        campaign_assets_dir=campaign_assets_dir,
+        backgrounds_dir=backgrounds_dir,
+        previews_dir=previews_dir,
+        style_references_dir=style_refs_dir,
+        custom_template_previews_dir=custom_previews_dir,
+        llm_provider="mock",
+    )
+    app = create_app(
+        db_path=db_path,
+        exports_dir=exports_dir,
+        templates_dir=templates_dir,
+        logos_dir=logos_dir,
+        campaign_assets_dir=campaign_assets_dir,
+        backgrounds_dir=backgrounds_dir,
+        previews_dir=previews_dir,
+        style_references_dir=style_refs_dir,
+        custom_template_previews_dir=custom_previews_dir,
+        base_dir=root,
+        render_worker=worker,
+        publisher=publisher,
+        settings=settings,
+        start_worker=start_worker,
+    )
+    return {
+        "app": app,
+        "root": root,
+        "db_path": db_path,
+        "exports_dir": exports_dir,
+        "templates_dir": templates_dir,
+        "logos_dir": logos_dir,
+        "backgrounds_dir": backgrounds_dir,
+        "previews_dir": previews_dir,
+        "style_refs_dir": style_refs_dir,
+        "custom_previews_dir": custom_previews_dir,
+        "campaign_assets_dir": campaign_assets_dir,
+        "env_file": env_file,
+        "backup_file": backup_file,
+        "archive_file": archive_file,
+        "worker": worker,
+        "mock_renderer": mock_renderer,
+        "settings": settings,
+    }
+
+
+def _seed_branches(
+    conn: sqlite3.Connection,
+    logos_dir: Path,
+    count: int = 2,
+) -> list[int]:
+    specs = [
+        ("kadikoy-sube", "kadikoy_final", "Kadıköy Final VIP", "İstanbul", "Kadıköy"),
+        ("besiktas-sube", "besiktas_final", "Beşiktaş Final VIP", "İstanbul", "Beşiktaş"),
+        ("cankaya-sube", "cankaya_final", "Çankaya Final VIP", "Ankara", "Çankaya"),
+    ]
+    ids: list[int] = []
+    for slug, handle, display_name, city, district in specs[:count]:
+        light_logo = logos_dir / f"{slug}_light.png"
+        dark_logo = logos_dir / f"{slug}_dark.png"
+        light_logo.write_bytes(_make_png_bytes((255, 255, 255), (48, 48)))
+        dark_logo.write_bytes(_make_png_bytes((0, 28, 168), (48, 48)))
+        branch = create_branch(
+            conn,
+            BranchCreateInput(
+                slug=slug,
+                handle=handle,
+                display_name=display_name,
+                city=city,
+                district=district,
+                phone_primary="0216 555 00 11",
+                application_url="https://finalvip.example.com",
+                brand_tagline="final eğitim kurumları",
+                logo_path=str(light_logo),
+                logo_dark_path=str(dark_logo),
+                primary_color="#001CA8",
+                secondary_color="#FFDE00",
+                tone_notes="Enerjik ve güven veren akademik üslup",
+            ),
+        )
+        ids.append(branch.id)
+    return ids
+
+
+def _seed_style_reference(
+    style_refs_dir: Path,
+    *,
+    filename: str = "ref_test_01.jpg",
+    label: str = "Elektrik Mavi Örnek",
+) -> str:
+    saved = style_reference_service.save_style_reference(
+        original_filename=filename,
+        raw_bytes=_make_jpg_bytes((0, 28, 168), (240, 300)),
+        label=label,
+        category="royal_blue_doodle",
+        style_refs_dir=style_refs_dir,
+    )
+    return str(saved["id"])
+
+
+def _create_custom_template_via_api(
+    client: TestClient,
+    *,
+    name: str,
+    fmt: str = "POST",
+    engine_preference: str = "auto",
+    brief_tr: str = "Elektrik mavi zemin üzerinde kırmızı başlık şeritli haftalık deneme programı kartı.",
+    activate_immediately: bool = True,
+    with_preview: bool = True,
+    style_reference_ids: list[str] | None = None,
+    extra_recipe_patch: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    draft_res = client.post(
+        "/api/v1/templates/design-draft",
+        json={
+            "name": name,
+            "format": fmt,
+            "engine_preference": engine_preference,
+            "brief_tr": brief_tr,
+            "lock_brand_palette": True,
+            "footer_style": "centered_emblem",
+            "style_reference_ids": style_reference_ids or [],
+        },
+    )
+    assert draft_res.status_code == 200, draft_res.text
+    recipe = draft_res.json()["recipe"]
+    if extra_recipe_patch:
+        recipe.update(extra_recipe_patch)
+
+    preview_filename: str | None = None
+    if with_preview:
+        prev_res = client.post(
+            "/api/v1/templates/preview-draft",
+            json={
+                "name": name,
+                "brief_tr": brief_tr,
+                "recipe": recipe,
+            },
+        )
+        assert prev_res.status_code == 200, prev_res.text
+        preview_filename = prev_res.json()["preview_filename"]
+
+    create_res = client.post(
+        "/api/v1/templates/custom",
+        json={
+            "name": name,
+            "brief_tr": brief_tr,
+            "recipe": recipe,
+            "preview_filename": preview_filename,
+            "activate_immediately": activate_immediately,
+        },
+    )
+    assert create_res.status_code == 201, create_res.text
+    return create_res.json()["template"]
+
+
+# ---------------------------------------------------------------------------
+# T026 [US1]: Migrasyon, slug, tasarım mimarı, Gemini/mock, Q2→B, 422/403
+# ---------------------------------------------------------------------------
+
+
+def test_t026_concept_template_migrations_idempotent_and_slug_uniqueness(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "legacy.db"
+    conn = get_connection(db_file)
+    try:
+        # Eski şema simülasyonu (5 yeni sütun yok)
+        conn.executescript(
+            """
+            CREATE TABLE concept_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                version TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                duration_seconds REAL,
+                fps INTEGER,
+                manifest_json TEXT NOT NULL,
+                manifest_path TEXT,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                overflow_validated INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """
+            INSERT INTO concept_templates (
+                code, name, version, media_type, width, height, manifest_json,
+                is_active, overflow_validated, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
+            """,
+            ("legacy_post", "Eski Yerleşik", "1.0.0", "POST", 1080, 1350, "{}", now, now),
+        )
+        conn.commit()
+
+        # İki kez çalıştırma idempotent olmalı
+        migrate_concept_templates(conn)
+        migrate_concept_templates(conn)
+        init_db(conn)
+
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(concept_templates)").fetchall()
+        }
+        assert {
+            "origin",
+            "recipe_json",
+            "render_engine",
+            "brief_tr",
+            "preview_image_path",
+        }.issubset(cols)
+        row = conn.execute(
+            "SELECT origin FROM concept_templates WHERE code = 'legacy_post'"
+        ).fetchone()
+        assert row["origin"] == "builtin"
+    finally:
+        conn.close()
+
+    # Türkçe slug benzersizliği
+    c1 = slugify_custom_code("Haftalık Deneme Sonuçları — Özel Şube!")
+    assert c1 == "custom_haftalik_deneme_sonuclari_ozel_sube"
+    c2 = slugify_custom_code("Haftalık Deneme Sonuçları — Özel Şube!", existing_codes=[c1])
+    c3 = slugify_custom_code(
+        "Haftalık Deneme Sonuçları — Özel Şube!", existing_codes=[c1, c2]
+    )
+    assert c2 == f"{c1}_2"
+    assert c3 == f"{c1}_3"
+    assert slugify_custom_code("!!!") == "custom_sablon"
+
+
+def test_t026_design_draft_keyword_engines_and_revision_note(tmp_path: Path) -> None:
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=False)
+    with TestClient(env["app"]) as client:
+        # 1. Liste / program / takvim -> structured_card
+        res_card = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Haftalık Deneme Programı",
+                "format": "POST",
+                "engine_preference": "auto",
+                "brief_tr": "Kırmızı başlık şeritli 3 maddelik haftalık deneme takvimi kartı olsun.",
+            },
+        )
+        assert res_card.status_code == 200
+        d_card = res_card.json()
+        assert d_card["provider"] == "mock"
+        assert d_card["fallback_used"] is False
+        assert d_card["render_engine"] == "AgencyPosterPost"
+        assert d_card["recipe"]["engine_mode"] == "structured_card"
+        assert d_card["recipe"]["headline_highlight"] == "red_strip"
+
+        # 2. Tam sanat / illüstrasyon -> ai_full_art
+        res_art = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "24 Kasım İllüstrasyon",
+                "format": "POST",
+                "engine_preference": "auto",
+                "brief_tr": "Öğretmenler günü için tam sanat illüstrasyon dergi kapağı afişi.",
+            },
+        )
+        assert res_art.status_code == 200
+        assert res_art.json()["recipe"]["engine_mode"] == "ai_full_art"
+
+        # 3. Nötr Post -> vision_layout
+        res_vis = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Kayıt Duyurusu",
+                "format": "POST",
+                "engine_preference": "auto",
+                "brief_tr": "Modern eğitim duyurusu ve kısa mesaj alanı.",
+            },
+        )
+        assert res_vis.status_code == 200
+        assert res_vis.json()["recipe"]["engine_mode"] == "vision_layout"
+
+        # 4. REELS -> video_overlay + BrandedReelVideo
+        res_reels = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Motivasyon Reels",
+                "format": "REELS",
+                "engine_preference": "auto",
+                "brief_tr": "Sarı tema ağırlıklı dikey video giydirmesi olsun.",
+            },
+        )
+        assert res_reels.status_code == 200
+        d_reels = res_reels.json()
+        assert d_reels["render_engine"] == "BrandedReelVideo"
+        assert d_reels["recipe"]["engine_mode"] == "video_overlay"
+        assert d_reels["recipe"]["overlay_defaults"]["theme_variant"] == "yellow"
+
+        # 5. Tek cümlelik revize notu (sarı şerit + tarih alanı ekle)
+        rev_res = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Haftalık Deneme Programı",
+                "format": "POST",
+                "engine_preference": "auto",
+                "brief_tr": "Haftalık deneme takvimi kartı.",
+                "current_recipe": d_card["recipe"],
+                "revision_note": "Başlık vurgusunu sarı şerit yap ve tarih alanı ekle",
+            },
+        )
+        assert rev_res.status_code == 200
+        revised_recipe = rev_res.json()["recipe"]
+        assert revised_recipe["headline_highlight"] == "yellow_strip"
+        assert any(f["name"] == "event_date" and f["type"] == "date" for f in revised_recipe["fields"])
+
+
+def test_t026_gemini_multimodal_schema_sanitization_and_malformed_fallback(
+    tmp_path: Path,
+) -> None:
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=False)
+    ref_id = _seed_style_reference(env["style_refs_dir"])
+    gemini_settings = env["settings"].model_copy(
+        update={"llm_provider": "gemini", "gemini_api_key": "fake-key-for-unit-test"}
+    )
+
+    valid_gemini_recipe = {
+        "schema_version": 1,
+        "format": "POST",
+        "engine_mode": "vision_layout",
+        "engine_rationale_tr": "Gemini çok modlu analiz ile serbest tuval önerdi.",
+        "headline_highlight": "red_strip",
+        "footer_style": "centered_emblem",
+        "lock_brand_palette": True,
+        "style_reference_ids": [ref_id],
+        "art_preset": "royal_blue_doodle",
+        "art_direction_tr": "Elektrik mavi dinamik tasarım.",
+        "art_direction_en": "Electric blue dynamic poster.",
+        "fields": [
+            {
+                "name": "campaign_topic",
+                "label": "Kampanya Konusu",
+                "type": "text",
+                "required": True,
+                "max_chars": 70,
+                "placeholder": "Örn: YKS Hazırlık",
+            }
+        ],
+        "sample_values": json.dumps({"campaign_topic": "YKS 2027 Hazırlık"}, ensure_ascii=False),
+        "overlay_defaults": {
+            "overlay_style": "top_title_and_bottom",
+            "include_outro": True,
+            "keep_original_audio": True,
+            "auto_hide_top_title": True,
+            "theme_variant": "navy",
+        },
+    }
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class _SuccessClient:
+        class _Models:
+            @staticmethod
+            def generate_content(**kwargs: Any) -> Any:
+                captured_calls.append(kwargs)
+                return SimpleNamespace(text=json.dumps(valid_gemini_recipe, ensure_ascii=False))
+
+        models = _Models()
+
+    res_ok = custom_template_service.design_template_draft(
+        name="Gemini Çok Modlu Kart",
+        format="POST",
+        engine_preference="auto",
+        brief_tr="Stil referansına uyumlu elektrik mavi afiş olsun.",
+        style_reference_ids=[ref_id],
+        settings=gemini_settings,
+        client=_SuccessClient(),
+        style_references_dir=env["style_refs_dir"],
+        templates_dir=env["templates_dir"],
+    )
+    assert res_ok["provider"] == "gemini"
+    assert res_ok["fallback_used"] is False
+    assert len(captured_calls) == 1
+    call_cfg = captured_calls[0]["config"]
+    schema_str = json.dumps(call_cfg.response_schema)
+    assert "$defs" not in schema_str
+    assert "additionalProperties" not in schema_str
+    # Part.from_bytes ile görsel parçası gönderildiğini doğrula
+    contents = captured_calls[0]["contents"]
+    assert isinstance(contents, list)
+    assert len(contents) >= 2
+    assert getattr(contents[0], "inline_data", None) is not None
+
+    # Bozuk JSON durumunda güvenli deterministik fallback
+    class _MalformedClient:
+        class _Models:
+            @staticmethod
+            def generate_content(**kwargs: Any) -> Any:
+                return SimpleNamespace(text="{bozuk-json!!!")
+
+        models = _Models()
+
+    res_fb = custom_template_service.design_template_draft(
+        name="Gemini Bozuk JSON Testi",
+        format="POST",
+        engine_preference="auto",
+        brief_tr="Madde listeli program kartı olsun.",
+        settings=gemini_settings,
+        client=_MalformedClient(),
+        style_references_dir=env["style_refs_dir"],
+        templates_dir=env["templates_dir"],
+    )
+    assert res_fb["provider"] == "gemini"
+    assert res_fb["fallback_used"] is True
+    assert res_fb["fallback_reason"]
+    assert res_fb["recipe"]["engine_mode"] == "structured_card"
+
+
+def test_t026_q2_b_proof_routing_live_ai_vs_local_deterministic(tmp_path: Path) -> None:
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=False)
+    ai_drafts_dir = env["root"] / "data" / "tmp" / "ai_drafts"
+    ai_drafts_dir.mkdir(parents=True, exist_ok=True)
+    live_draft_file = ai_drafts_dir / "draft_live_001.png"
+    live_draft_file.write_bytes(_make_png_bytes((0, 28, 168), (540, 675)))
+
+    gemini_settings = env["settings"].model_copy(
+        update={"llm_provider": "gemini", "gemini_api_key": "fake-key"}
+    )
+
+    # 1. Gemini modda ai_full_art ve vision_layout -> canlı AI görsel üretimini çağırır (1080x1350 composite)
+    for mode in ("ai_full_art", "vision_layout"):
+        recipe = custom_template_service.design_template_draft(
+            name=f"Canlı {mode}",
+            format="POST",
+            engine_preference=mode,
+            brief_tr="Modern elektrik mavi afiş tasarımı.",
+            settings=env["settings"],
+        )["recipe"]
+
+        with patch(
+            "app.services.custom_template_service.google_ai_service.generate_background_candidates",
+            return_value=[{"draft_id": "draft_live_001", "preview_url": "/x", "prompt_used": "p"}],
+        ) as mock_gen:
+            proof = custom_template_service.generate_recipe_proof_preview(
+                name=f"Canlı {mode}",
+                brief_tr="Modern elektrik mavi afiş tasarımı.",
+                recipe=recipe,
+                settings=gemini_settings,
+                custom_previews_dir=env["custom_previews_dir"],
+                ai_drafts_dir=ai_drafts_dir,
+                style_references_dir=env["style_refs_dir"],
+                templates_dir=env["templates_dir"],
+                base_dir=env["root"],
+            )
+            assert mock_gen.call_count == 1
+            assert proof["proof_source"] == "live_gemini"
+            assert proof["fallback_used"] is False
+            assert (proof["width"], proof["height"]) == (1080, 1350)
+            out_file = custom_template_service.resolve_custom_preview_path(
+                proof["preview_filename"],
+                custom_previews_dir=env["custom_previews_dir"],
+            )
+            with Image.open(out_file) as im:
+                assert im.size == (1080, 1350)
+
+    # Canlı AI servisi hata verirse yerel fallback
+    vis_recipe = custom_template_service.design_template_draft(
+        name="Hata Fallback",
+        format="POST",
+        engine_preference="vision_layout",
+        brief_tr="Kırmızı şeritli afiş tasarımı.",
+        settings=env["settings"],
+    )["recipe"]
+    with patch(
+        "app.services.custom_template_service.google_ai_service.generate_background_candidates",
+        side_effect=RuntimeError("API quota exhausted"),
+    ):
+        fb_proof = custom_template_service.generate_recipe_proof_preview(
+            name="Hata Fallback",
+            brief_tr="Kırmızı şeritli afiş tasarımı.",
+            recipe=vis_recipe,
+            settings=gemini_settings,
+            custom_previews_dir=env["custom_previews_dir"],
+            ai_drafts_dir=ai_drafts_dir,
+            templates_dir=env["templates_dir"],
+            base_dir=env["root"],
+        )
+        assert fb_proof["proof_source"] == "local_fallback"
+        assert fb_proof["fallback_used"] is True
+        assert "API quota" in (fb_proof["fallback_reason"] or "")
+
+    # 2. Gemini modda structured_card ve video_overlay -> canlı AI çağrısı YAPILMAZ, yerel deterministik üretir
+    for fmt, mode, exp_size in (
+        ("POST", "structured_card", (1080, 1350)),
+        ("REELS", "video_overlay", (1080, 1920)),
+    ):
+        local_recipe = custom_template_service.design_template_draft(
+            name=f"Yerel {mode}",
+            format=fmt,
+            engine_preference=mode,
+            brief_tr="Düzenli program kartı veya reels giydirmesi.",
+            settings=env["settings"],
+        )["recipe"]
+        with patch(
+            "app.services.custom_template_service.google_ai_service.generate_background_candidates"
+        ) as mock_gen_unused:
+            local_proof = custom_template_service.generate_recipe_proof_preview(
+                name=f"Yerel {mode}",
+                brief_tr="Düzenli program kartı veya reels giydirmesi.",
+                recipe=local_recipe,
+                settings=gemini_settings,
+                custom_previews_dir=env["custom_previews_dir"],
+                ai_drafts_dir=ai_drafts_dir,
+                templates_dir=env["templates_dir"],
+                base_dir=env["root"],
+            )
+            mock_gen_unused.assert_not_called()
+            assert local_proof["proof_source"] == "local_deterministic"
+            assert (local_proof["width"], local_proof["height"]) == exp_size
+
+    # 3. Mock modda vision_layout dahil tüm modlar $0 local_mock üretir
+    with patch(
+        "app.services.custom_template_service.google_ai_service.generate_background_candidates"
+    ) as mock_gen_mock_mode:
+        mock_proof = custom_template_service.generate_recipe_proof_preview(
+            name="Mock Modu",
+            brief_tr="Elektrik mavi afiş tasarımı.",
+            recipe=vis_recipe,
+            settings=env["settings"],
+            custom_previews_dir=env["custom_previews_dir"],
+            templates_dir=env["templates_dir"],
+            base_dir=env["root"],
+        )
+        mock_gen_mock_mode.assert_not_called()
+        assert mock_proof["proof_source"] == "local_mock"
+        assert (mock_proof["width"], mock_proof["height"]) == (1080, 1350)
+
+
+def test_t026_validation_guards_and_preview_path_traversal_403(tmp_path: Path) -> None:
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=False)
+    with TestClient(env["app"]) as client:
+        # >3 stil referansı -> 422
+        r_refs = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Ref Limit",
+                "format": "POST",
+                "engine_preference": "auto",
+                "brief_tr": "Dört stil referansı gönderildiğinde reddedilmeli.",
+                "style_reference_ids": ["ref_1111", "ref_2222", "ref_3333", "ref_4444"],
+            },
+        )
+        assert r_refs.status_code == 422
+
+        # Kısa brief -> 422
+        r_short = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Kısa Brief",
+                "format": "POST",
+                "engine_preference": "auto",
+                "brief_tr": "kısa",
+            },
+        )
+        assert r_short.status_code == 422
+
+        # Format / motor uyuşmazlığı -> 422
+        r_mismatch = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Uyumsuz",
+                "format": "REELS",
+                "engine_preference": "structured_card",
+                "brief_tr": "Reels için structured_card seçilemez.",
+            },
+        )
+        assert r_mismatch.status_code == 422
+
+        # Geçerli taslak al ve yasaklı marka alanı dene -> 422
+        base_recipe = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Guard Test",
+                "format": "POST",
+                "engine_preference": "auto",
+                "brief_tr": "Geçerli bir tasarım tarifi metni.",
+            },
+        ).json()["recipe"]
+
+        bad_brand_recipe = json.loads(json.dumps(base_recipe))
+        bad_brand_recipe["fields"] = [
+            {"name": "display_name", "label": "Şube Adı", "type": "text", "required": True}
+        ]
+        r_brand = client.post(
+            "/api/v1/templates/custom",
+            json={
+                "name": "Yasaklı Marka Alanı",
+                "brief_tr": "Geçerli tasarım tarifi metni.",
+                "recipe": bad_brand_recipe,
+                "activate_immediately": True,
+            },
+        )
+        assert r_brand.status_code == 422
+
+        bad_empty_fields = json.loads(json.dumps(base_recipe))
+        bad_empty_fields["fields"] = []
+        r_empty = client.post(
+            "/api/v1/templates/preview-draft",
+            json={
+                "name": "Boş Alan",
+                "brief_tr": "Geçerli tasarım tarifi metni.",
+                "recipe": bad_empty_fields,
+            },
+        )
+        assert r_empty.status_code == 422
+
+        bad_dup_fields = json.loads(json.dumps(base_recipe))
+        bad_dup_fields["fields"] = [
+            {"name": "topic", "label": "Konu 1", "type": "text", "required": True},
+            {"name": "topic", "label": "Konu 2", "type": "text", "required": False},
+        ]
+        r_dup = client.post(
+            "/api/v1/templates/custom",
+            json={
+                "name": "Yinelenen Alan",
+                "brief_tr": "Geçerli tasarım tarifi metni.",
+                "recipe": bad_dup_fields,
+                "activate_immediately": True,
+            },
+        )
+        assert r_dup.status_code == 422
+
+        # preview-draft üzerinden revision_note ile tek adımda reçete + prova güncelleme
+        prev_rev = client.post(
+            "/api/v1/templates/preview-draft",
+            json={
+                "name": "Prova Revize Test",
+                "brief_tr": "Geçerli tasarım tarifi metni.",
+                "recipe": base_recipe,
+                "revision_note": "Başlık vurgusunu kırmızı şerit yap",
+            },
+        )
+        assert prev_rev.status_code == 200
+        assert prev_rev.json()["recipe"]["headline_highlight"] == "red_strip"
+        assert prev_rev.json()["proof_source"] == "local_mock"
+
+        # Path-traversal koruması -> 403 (URL-encoded + doğrudan servis kontrolü)
+        for malicious in (
+            "..%2F..%2F.env",
+            "..%5C..%5C.env",
+            "..\\..\\.env",
+            "sub/file.jpg",
+            "evil.exe",
+        ):
+            r_trav = client.get(f"/api/v1/templates/custom-previews/{malicious}")
+            assert r_trav.status_code == 403, (malicious, r_trav.status_code)
+
+        with pytest.raises(custom_template_service.CustomTemplatePreviewForbiddenError):
+            custom_template_service.resolve_custom_preview_path(
+                "../../.env",
+                custom_previews_dir=env["custom_previews_dir"],
+            )
+
+        # Geçerli isim ama mevcut olmayan dosya -> 404
+        assert client.get("/api/v1/templates/custom-previews/prev_missing999.jpg").status_code == 404
+
+        # Gerçek prova üret ve GET ile sunulduğunu doğrula
+        prev = client.post(
+            "/api/v1/templates/preview-draft",
+            json={"name": "Prova Test", "brief_tr": "Geçerli tarif.", "recipe": base_recipe},
+        )
+        assert prev.status_code == 200
+        prev_url = prev.json()["preview_url"]
+        fetched = client.get(prev_url)
+        assert fetched.status_code == 200
+        assert fetched.headers["content-type"].startswith("image/")
+        assert len(fetched.content) > 1000
+
+
+# ---------------------------------------------------------------------------
+# T027 [US2]: 6 yerleşik şablon silinmişken tam bağımsızlık & Q1→A kampanya üretimi
+# ---------------------------------------------------------------------------
+
+
+def test_t027_builtin_independence_sync_lock_and_multibranch_custom_campaigns(
+    tmp_path: Path,
+) -> None:
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=True, start_worker=True)
+    ref_id = _seed_style_reference(env["style_refs_dir"])
+
+    with TestClient(env["app"]) as client:
+        # Tüm 6 yerleşik şablonun yüklendiğini doğrula
+        initial_tpls = client.get("/api/v1/templates?include_deleted=true").json()["templates"]
+        builtin_codes = [t["code"] for t in initial_tpls if t["origin"] == "builtin"]
+        assert len(builtin_codes) == 6
+
+        # 6 yerleşik şablonun tamamını soft-delete et
+        for bcode in builtin_codes:
+            del_res = client.delete(f"/api/v1/templates/{bcode}")
+            assert del_res.status_code == 200, del_res.text
+
+        live_after_del = client.get("/api/v1/templates").json()["templates"]
+        assert live_after_del == []
+
+        # 2 aktif şube ekle
+        conn = get_connection(env["db_path"])
+        try:
+            branch_ids = _seed_branches(conn, env["logos_dir"], count=2)
+        finally:
+            conn.close()
+
+        # Özel POST (structured_card + red_strip) ve özel REELS ve Onay Bekleyen şablon oluştur
+        custom_post = _create_custom_template_via_api(
+            client,
+            name="Haftalık Deneme Kartı",
+            fmt="POST",
+            engine_preference="structured_card",
+            brief_tr="Kırmızı başlık şeritli 3 maddelik haftalık deneme programı kartı olsun.",
+            activate_immediately=True,
+            style_reference_ids=[ref_id],
+        )
+        custom_reels = _create_custom_template_via_api(
+            client,
+            name="Dikey Duyuru Reels",
+            fmt="REELS",
+            engine_preference="video_overlay",
+            brief_tr="Sarı temalı dikey video giydirmesi olsun.",
+            activate_immediately=True,
+        )
+        custom_pending = _create_custom_template_via_api(
+            client,
+            name="Bekleyen Özel Şablon",
+            fmt="POST",
+            engine_preference="vision_layout",
+            brief_tr="Onay bekleyen şablon seçilememeli.",
+            activate_immediately=False,
+        )
+        assert custom_post["origin"] == "custom"
+        assert custom_post["render_engine"] == "AgencyPosterPost"
+        assert custom_post["is_selectable"] is True
+        assert custom_reels["origin"] == "custom"
+        assert custom_reels["render_engine"] == "BrandedReelVideo"
+        assert custom_reels["is_selectable"] is True
+        assert custom_pending["is_selectable"] is False
+
+        # Yeniden başlatma simülasyonu: sync_templates() çalıştır
+        conn = get_connection(env["db_path"])
+        try:
+            sync_res = sync_templates(conn, env["templates_dir"])
+            all_after_sync = list_templates(conn, active_only=False, include_deleted=True)
+        finally:
+            conn.close()
+
+        assert sync_res.errors == []
+        by_code = {t.code: t for t in all_after_sync}
+        # 6 yerleşik hala is_deleted=True ve is_active=False
+        for bcode in builtin_codes:
+            assert by_code[bcode].is_deleted is True
+            assert by_code[bcode].is_active is False
+        # Özel şablonlar korunur (asla pasife çekilmez)
+        assert by_code[custom_post["code"]].is_deleted is False
+        assert by_code[custom_post["code"]].is_active is True
+        assert by_code[custom_reels["code"]].is_deleted is False
+        assert by_code[custom_reels["code"]].is_active is True
+        assert by_code[custom_pending["code"]].is_deleted is False
+
+        # Onay bekleyen özel şablonla kampanya açmaya çalışmak 422 dönmeli
+        pending_batch = client.post(
+            "/api/v1/batches",
+            data={
+                "concept_code": custom_pending["code"],
+                "target_date": "2026-12-25",
+                "branch_ids": [str(bid) for bid in branch_ids],
+                "shared__campaign_topic": "Test",
+            },
+        )
+        assert pending_batch.status_code == 422
+
+        # Onaylandıktan sonra seçilebilir olmalı
+        approve_res = client.post(f"/api/v1/templates/{custom_pending['code']}/approve")
+        assert approve_res.status_code == 200
+        assert approve_res.json()["template"]["is_selectable"] is True
+
+        # Özel POST ile çok şubeli kampanya oluştur (Q1→A ortak dinamik alanlar + şube çeşitlendirme)
+        list_items_text = "Cumartesi 10:00 — TYT Genel Deneme\nPazar 10:00 — AYT Alan Denemesi\nSalı 16:30 — Birebir Analiz"
+        post_batch_res = client.post(
+            "/api/v1/batches",
+            data={
+                "concept_code": custom_post["code"],
+                "target_date": "2026-12-26",
+                "branch_ids": [str(bid) for bid in branch_ids],
+                "shared__campaign_title": "Kış Kampı Deneme Maratonu",
+                "shared__program_items": list_items_text,
+                "shared__bullet_list": list_items_text,
+                "shared__engine_mode": "structured_card",
+                "shared__agency_mode": "vision_layout",
+                "shared__headline_highlight": "red_strip",
+                "shared__footer_style": "centered_emblem",
+                "shared__lock_brand_palette": "true",
+                "shared__art_preset": "royal_blue_doodle",
+                "shared__style_reference_ids": ref_id,
+            },
+        )
+        assert post_batch_res.status_code == 201, post_batch_res.text
+        post_batch = post_batch_res.json()
+        post_batch_id = post_batch["batch_id"]
+        assert len(post_batch["jobs"]) == 2
+        # Q1->A: ortak dinamik alanlar shared_params içinde korunur
+        assert post_batch["batch"]["shared_params"]["campaign_title"] == "Kış Kampı Deneme Maratonu"
+        assert post_batch["batch"]["shared_params"]["bullet_list"] == [
+            "Cumartesi 10:00 — TYT Genel Deneme",
+            "Pazar 10:00 — AYT Alan Denemesi",
+            "Salı 16:30 — Birebir Analiz",
+        ]
+        # Şubeler arasında başlık ve caption çeşitlendirilir
+        headlines = {j["text_fields"]["headline"] for j in post_batch["jobs"]}
+        captions = {j["caption"] for j in post_batch["jobs"]}
+        assert len(headlines) == 2
+        assert len(captions) == 2
+
+        # Enqueue & MockRenderer ile render et
+        enq_post = client.post(f"/api/v1/batches/{post_batch_id}/enqueue", json={"job_ids": []})
+        assert enq_post.status_code == 200
+        assert env["worker"].wait_idle(timeout=5.0)
+
+        rendered_post_detail = client.get(f"/api/v1/batches/{post_batch_id}").json()
+        assert all(j["status"] == "RENDER_EDILDI" for j in rendered_post_detail["jobs"])
+
+        # MockRenderer çağrılarında reçete ayarlarının AgencyPosterPost'a geçtiğini doğrula
+        post_calls = [
+            c for c in env["mock_renderer"].calls if c["composition_id"] == "AgencyPosterPost"
+        ]
+        assert len(post_calls) == 2
+        for call in post_calls:
+            assert call["props"]["shared_params"]["engine_mode"] == "structured_card"
+            assert call["props"]["shared_params"]["headline_highlight"] == "red_strip"
+            assert call["props"]["shared_params"]["footer_style"] == "centered_emblem"
+            assert call["props"]["brand_props"]["display_name"]
+
+        # Onayla ve ZIP olarak dışa aktar
+        app_all_post = client.post(f"/api/v1/batches/{post_batch_id}/approve-all")
+        assert app_all_post.status_code == 200
+        assert app_all_post.json()["approved_count"] == 2
+
+        zip_post = client.get(f"/api/v1/batches/{post_batch_id}/export.zip")
+        assert zip_post.status_code == 200
+        with zipfile.ZipFile(BytesIO(zip_post.content)) as zf:
+            names = zf.namelist()
+            assert len([n for n in names if n.endswith(".jpg")]) == 2
+
+        # Özel REELS şablonu ile çok şubeli kampanya oluştur ve render/export et
+        reels_batch_res = client.post(
+            "/api/v1/batches",
+            data={
+                "concept_code": custom_reels["code"],
+                "target_date": "2026-12-27",
+                "branch_ids": [str(bid) for bid in branch_ids],
+                "shared__campaign_topic": "2027 YKS Hızlandırma",
+                "shared__key_message": "Düzenli takip ve birebir koçluk",
+            },
+        )
+        assert reels_batch_res.status_code == 201, reels_batch_res.text
+        reels_batch_id = reels_batch_res.json()["batch_id"]
+        assert client.post(f"/api/v1/batches/{reels_batch_id}/enqueue", json={"job_ids": []}).status_code == 200
+        assert env["worker"].wait_idle(timeout=5.0)
+
+        reels_detail = client.get(f"/api/v1/batches/{reels_batch_id}").json()
+        assert all(j["status"] == "RENDER_EDILDI" for j in reels_detail["jobs"])
+        assert client.post(f"/api/v1/batches/{reels_batch_id}/approve-all").status_code == 200
+        zip_reels = client.get(f"/api/v1/batches/{reels_batch_id}/export.zip")
+        assert zip_reels.status_code == 200
+        with zipfile.ZipFile(BytesIO(zip_reels.content)) as zf:
+            assert len([n for n in zf.namelist() if n.endswith(".mp4")]) == 2
+
+        # Stil referansı dosyası havuzdan silindikten sonra bile prova ve kampanya çökmeden çalışmalı
+        for p in env["style_refs_dir"].glob("*.jpg"):
+            p.unlink(missing_ok=True)
+        resilient_preview = client.post(
+            "/api/v1/templates/preview-draft",
+            json={
+                "name": custom_post["name"],
+                "brief_tr": custom_post["brief_tr"],
+                "recipe": custom_post["recipe"],
+            },
+        )
+        assert resilient_preview.status_code == 200
+
+        # Korumalı dosyalar değişmemiş olmalı
+        assert env["env_file"].read_text(encoding="utf-8") == "STUDIO_LLM_PROVIDER=mock\n"
+        assert env["backup_file"].read_bytes() == b"protected-backup"
+        assert env["archive_file"].is_file()
+
+
+# ---------------------------------------------------------------------------
+# T028 [US3]: Düzenleme (Q3→B koşullu format kilidi), Çoğaltma, Silme / Geri Yükleme
+# ---------------------------------------------------------------------------
+
+
+def test_t028_edit_q3b_format_lock_duplicate_and_delete_restore(tmp_path: Path) -> None:
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=True)
+    with TestClient(env["app"]) as client:
+        conn = get_connection(env["db_path"])
+        try:
+            branch_ids = _seed_branches(conn, env["logos_dir"], count=1)
+        finally:
+            conn.close()
+
+        # Yerleşik şablon üzerinde doğrudan PUT -> 400
+        builtin_tpl = next(
+            t
+            for t in client.get("/api/v1/templates").json()["templates"]
+            if t["code"] == "agency_poster_post"
+        )
+        custom_post = _create_custom_template_via_api(
+            client,
+            name="Esnek Özel Şablon",
+            fmt="POST",
+            engine_preference="vision_layout",
+            brief_tr="Bağlı işi yokken format değiştirilebilmeli.",
+            activate_immediately=True,
+        )
+        builtin_put = client.put(
+            f"/api/v1/templates/custom/{builtin_tpl['code']}",
+            json={
+                "name": "Yerleşik Değiştirilemez",
+                "brief_tr": "Yerleşik üzerinde PUT engellenmeli.",
+                "recipe": custom_post["recipe"],
+            },
+        )
+        assert builtin_put.status_code == 400
+
+        # Q3→B: linked_batches_count == 0 && linked_jobs_count == 0 iken POST -> REELS değişikliği 200
+        assert custom_post["linked_batches_count"] == 0
+        assert custom_post["linked_jobs_count"] == 0
+        reels_recipe = json.loads(json.dumps(custom_post["recipe"]))
+        reels_recipe["format"] = "REELS"
+        reels_recipe["engine_mode"] = "video_overlay"
+        put_to_reels = client.put(
+            f"/api/v1/templates/custom/{custom_post['code']}",
+            json={
+                "name": "Esnek Özel Şablon Reels",
+                "brief_tr": "Reels formatına çevrildi.",
+                "recipe": reels_recipe,
+                "activate_immediately": True,
+            },
+        )
+        assert put_to_reels.status_code == 200, put_to_reels.text
+        updated_reels = put_to_reels.json()["template"]
+        assert updated_reels["version"] == "1.0.1"
+        assert updated_reels["format"] == "REELS"
+        assert updated_reels["width"] == 1080
+        assert updated_reels["height"] == 1920
+        assert updated_reels["render_engine"] == "BrandedReelVideo"
+        assert updated_reels["is_editor_enabled"] is False
+
+        # Tekrar POST'a çevir (hala bağlı kampanya yok -> 200)
+        post_recipe = json.loads(json.dumps(custom_post["recipe"]))
+        post_recipe["format"] = "POST"
+        post_recipe["engine_mode"] = "vision_layout"
+        put_to_post = client.put(
+            f"/api/v1/templates/custom/{custom_post['code']}",
+            json={
+                "name": "Esnek Özel Şablon Post",
+                "brief_tr": "Tekrar Post formatına çevrildi.",
+                "recipe": post_recipe,
+                "activate_immediately": True,
+            },
+        )
+        assert put_to_post.status_code == 200
+        assert put_to_post.json()["template"]["version"] == "1.0.2"
+        assert put_to_post.json()["template"]["render_engine"] == "AgencyPosterPost"
+
+        # Kampanya bağla -> linked_batches_count == 1 && linked_jobs_count == 1
+        batch_res = client.post(
+            "/api/v1/batches",
+            data={
+                "concept_code": custom_post["code"],
+                "target_date": "2026-12-28",
+                "branch_ids": [str(branch_ids[0])],
+                "shared__campaign_topic": "Bağlı Kampanya Konusu",
+            },
+        )
+        assert batch_res.status_code == 201
+
+        # Aynı formatla alan/brief güncellemesi -> 200 OK (v1.0.3), geçmiş iş bozulmaz
+        post_recipe["headline_highlight"] = "yellow_strip"
+        same_fmt_put = client.put(
+            f"/api/v1/templates/custom/{custom_post['code']}",
+            json={
+                "name": "Esnek Özel Şablon V3",
+                "brief_tr": "Aynı formatta sarı vurgu şeridi güncellendi.",
+                "recipe": post_recipe,
+                "activate_immediately": True,
+            },
+        )
+        assert same_fmt_put.status_code == 200
+        assert same_fmt_put.json()["template"]["version"] == "1.0.3"
+        assert same_fmt_put.json()["template"]["linked_batches_count"] == 1
+        assert same_fmt_put.json()["template"]["linked_jobs_count"] == 1
+
+        # Q3→B: Bağlı iş varken format değiştirme girişimi -> 409 Conflict (format_locked=True)
+        locked_put = client.put(
+            f"/api/v1/templates/custom/{custom_post['code']}",
+            json={
+                "name": "Kilitli Deneme",
+                "brief_tr": "Bağlı iş varken Reels'e çevrilmemeli.",
+                "recipe": reels_recipe,
+            },
+        )
+        assert locked_put.status_code == 409
+        locked_data = locked_put.json()
+        assert locked_data["format_locked"] is True
+        assert locked_data["linked_batches_count"] == 1
+        assert locked_data["linked_jobs_count"] == 1
+
+        # Çoğaltma: özel şablon -> (Kopya) ve (Kopya 2)
+        dup1 = client.post(f"/api/v1/templates/{custom_post['code']}/duplicate")
+        assert dup1.status_code == 201
+        assert dup1.json()["template"]["origin"] == "custom"
+        assert dup1.json()["template"]["name"].endswith("(Kopya)")
+
+        dup2 = client.post(f"/api/v1/templates/{custom_post['code']}/duplicate")
+        assert dup2.status_code == 201
+        assert dup2.json()["template"]["name"].endswith("(Kopya 2)")
+
+        # Soft-delete edilmiş yerleşik şablonu çoğaltma -> bağımsız özel şablon
+        assert client.delete("/api/v1/templates/agency_poster_post").status_code == 200
+        dup_deleted_builtin = client.post(
+            "/api/v1/templates/agency_poster_post/duplicate",
+            json={"activate_immediately": True},
+        )
+        assert dup_deleted_builtin.status_code == 201
+        dup_tpl = dup_deleted_builtin.json()["template"]
+        assert dup_tpl["origin"] == "custom"
+        assert dup_tpl["is_deleted"] is False
+        assert dup_tpl["is_active"] is True
+        assert dup_tpl["code"].startswith("custom_")
+
+        # Bağlı işi olan özel şablonu silme -> 409 cascade uyarısı (queued_jobs_count ile)
+        bid = batch_res.json()["batch_id"]
+        assert client.post(f"/api/v1/batches/{bid}/enqueue", json={"job_ids": []}).status_code == 200
+        del_no_cascade = client.delete(f"/api/v1/templates/{custom_post['code']}")
+        assert del_no_cascade.status_code == 409
+        del_409_body = del_no_cascade.json()
+        assert del_409_body["linked_batches_count"] == 1
+        assert del_409_body["linked_jobs_count"] == 1
+        assert del_409_body["queued_jobs_count"] == 1
+
+        # Parti silmede aktif render için requires_force -> 409 doğrulaması
+        del_batch_no_force = client.delete(f"/api/v1/batches/{bid}")
+        assert del_batch_no_force.status_code == 409
+        assert del_batch_no_force.json()["requires_force"] is True
+
+        # Toplu silme: cascade=false iken bağlı kaydı raporlar ve atlar
+        bulk_no_cascade = client.post(
+            "/api/v1/templates/bulk-delete",
+            json={
+                "concept_codes": [custom_post["code"], dup1.json()["template"]["code"]],
+                "cascade": False,
+                "force": False,
+            },
+        )
+        assert bulk_no_cascade.status_code == 200
+        bulk_data = bulk_no_cascade.json()
+        assert dup1.json()["template"]["code"] in bulk_data["deleted_codes"]
+        assert custom_post["code"] in bulk_data["skipped_codes"]
+        assert bulk_data["linked_summary"]["total_batches"] == 1
+
+        # cascade=true&force=true ile bağlı parti/işlerle birlikte soft-delete -> 200
+        del_forced = client.delete(
+            f"/api/v1/templates/{custom_post['code']}?cascade=true&force=true"
+        )
+        assert del_forced.status_code == 200
+        assert del_forced.json()["is_deleted"] is True
+        assert del_forced.json()["forced"] is True
+
+        # Geri yükleme (restore) -> recipe ve alanlar korunur
+        restored = client.post(f"/api/v1/templates/{custom_post['code']}/restore")
+        assert restored.status_code == 200
+        r_tpl = restored.json()["template"]
+        assert r_tpl["is_deleted"] is False
+        assert r_tpl["origin"] == "custom"
+        assert r_tpl["recipe"]["headline_highlight"] == "yellow_strip"
+
+        # Kopya şablonun da restore edilebildiğini doğrula
+        restored_dup = client.post(
+            f"/api/v1/templates/{dup1.json()['template']['code']}/restore"
+        )
+        assert restored_dup.status_code == 200
+        assert restored_dup.json()["is_deleted"] is False
+
+
+# ---------------------------------------------------------------------------
+# T029 [US4]: Özel POST editör (200) ve özel REELS (409 + overlay_defaults) sözleşmesi
+# ---------------------------------------------------------------------------
+
+
+def test_t029_custom_post_editor_200_and_custom_reels_409_overlay_defaults(
+    tmp_path: Path,
+) -> None:
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=False, start_worker=True)
+    with TestClient(env["app"]) as client:
+        conn = get_connection(env["db_path"])
+        try:
+            branch_ids = _seed_branches(conn, env["logos_dir"], count=1)
+        finally:
+            conn.close()
+
+        # 1. Özel POST şablonu -> /jobs/{id}/editor 200 OK ve reçete ayarları
+        custom_post = _create_custom_template_via_api(
+            client,
+            name="Editör Test Postu",
+            fmt="POST",
+            engine_preference="vision_layout",
+            brief_tr="Kırmızı şeritli ve ortalı amblemli editör uyumlu afiş.",
+            activate_immediately=True,
+        )
+        post_batch = client.post(
+            "/api/v1/batches",
+            data={
+                "concept_code": custom_post["code"],
+                "target_date": "2026-12-29",
+                "branch_ids": [str(branch_ids[0])],
+                "shared__campaign_topic": "Editör Test Konusu",
+                "shared__headline_highlight": "red_strip",
+                "shared__footer_style": "floating_pill",
+            },
+        )
+        assert post_batch.status_code == 201
+        post_job_id = post_batch.json()["jobs"][0]["id"]
+
+        editor_html = client.get(f"/jobs/{post_job_id}/editor")
+        assert editor_html.status_code == 200
+
+        editor_ctx = client.get(f"/api/jobs/{post_job_id}/editor-context")
+        assert editor_ctx.status_code == 200
+        ctx_data = editor_ctx.json()
+        assert ctx_data["concept"]["composition_id"] == "AgencyPosterPost"
+        assert ctx_data["concept"]["editor"]["enabled"] is True
+        assert ctx_data["render_props"]["shared_params"]["headline_highlight"] == "red_strip"
+        assert ctx_data["render_props"]["shared_params"]["footer_style"] == "floating_pill"
+
+        # Editörde layout_overrides (agencyMode, artPreset, footerStyle, freeLayout) kaydet ve yeniden oku
+        save_res = client.post(
+            f"/api/jobs/{post_job_id}/editor-draft",
+            json={
+                "text_fields": {
+                    "headline": "Güncellenmiş Özel Başlık",
+                    "subheadline": "Düzenlenen alt mesaj",
+                },
+                "caption": "Düzenlenmiş açıklama metni.",
+                "layout_overrides": {
+                    "version": 1,
+                    "agencyMode": "vision_layout",
+                    "artPreset": "royal_blue_doodle",
+                    "footerStyle": "solid_bar",
+                    "freeLayout": {
+                        "text_box": {"x_pct": 8, "y_pct": 10, "width_pct": 64, "align": "left"},
+                        "palette": {
+                            "text_color": "#FFFFFF",
+                            "accent_color": "#FFDE00",
+                            "badge_bg": "#E30613",
+                            "badge_text": "#FFFFFF",
+                            "footer_tone": "light",
+                        },
+                        "scrim": {"direction": "radial", "opacity": 0.35, "color": "#001CA8"},
+                    },
+                },
+            },
+        )
+        assert save_res.status_code == 200, save_res.text
+
+        ctx_after = client.get(f"/api/jobs/{post_job_id}/editor-context")
+        assert ctx_after.status_code == 200
+        ov_after = ctx_after.json()["job"]["layout_overrides"]
+        assert ov_after["agencyMode"] == "vision_layout"
+        assert ov_after["artPreset"] == "royal_blue_doodle"
+        assert ov_after["footerStyle"] == "solid_bar"
+        assert ov_after["freeLayout"]["text_box"]["x_pct"] == 8
+
+        # 2. Özel REELS şablonu -> /jobs/{id}/editor 409 Conflict ve overlay_defaults props aktarımı
+        custom_reels = _create_custom_template_via_api(
+            client,
+            name="Özel Reels Sözleşme Testi",
+            fmt="REELS",
+            engine_preference="video_overlay",
+            brief_tr="Çerçeve bantlı ve sarı temalı özel Reels şablonu.",
+            activate_immediately=True,
+            extra_recipe_patch={
+                "overlay_defaults": {
+                    "overlay_style": "frame_band",
+                    "include_outro": False,
+                    "keep_original_audio": False,
+                    "auto_hide_top_title": False,
+                    "theme_variant": "yellow",
+                }
+            },
+        )
+        reels_batch = client.post(
+            "/api/v1/batches",
+            data={
+                "concept_code": custom_reels["code"],
+                "target_date": "2026-12-30",
+                "branch_ids": [str(branch_ids[0])],
+                "shared__campaign_topic": "Reels Kapanış Kampanyası",
+            },
+        )
+        assert reels_batch.status_code == 201
+        reels_batch_id = reels_batch.json()["batch_id"]
+        reels_job_id = reels_batch.json()["jobs"][0]["id"]
+
+        # Editör HTML 409, editor-context 400
+        assert client.get(f"/jobs/{reels_job_id}/editor").status_code == 409
+        assert client.get(f"/api/jobs/{reels_job_id}/editor-context").status_code == 400
+
+        # Render worker props içinde overlay_defaults ve themeVariant'ın BrandedReelVideo'ya geçtiğini doğrula
+        assert client.post(f"/api/v1/batches/{reels_batch_id}/enqueue", json={"job_ids": []}).status_code == 200
+        assert env["worker"].wait_idle(timeout=5.0)
+
+        reels_calls = [
+            c
+            for c in env["mock_renderer"].calls
+            if c["job_id"] == reels_job_id and c["composition_id"] == "BrandedReelVideo"
+        ]
+        assert len(reels_calls) == 1
+        r_props = reels_calls[0]["props"]
+        assert r_props["shared_params"]["overlay_defaults"] == {
+            "overlay_style": "frame_band",
+            "include_outro": False,
+            "keep_original_audio": False,
+            "auto_hide_top_title": False,
+            "theme_variant": "yellow",
+        }
+        assert r_props["layout_overrides"]["themeVariant"] == "yellow"

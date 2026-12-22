@@ -11,7 +11,7 @@ import {
 } from "remotion";
 import { BranchLogoLockup } from "../shared/BranchLogoLockup";
 import { LOCAL_FONT_STACK, OSWALD_FONT_STACK, resolveFontFamily } from "../shared/fonts";
-import { resolveThemeVariant } from "../shared/layoutOverrides";
+import { ThemeVariant } from "../shared/layoutOverrides";
 import { useResolvedAssetSrc } from "../shared/resolveAssetSrc";
 import { getThemePalette, ThemePalette } from "../shared/themePalette";
 import {
@@ -58,6 +58,60 @@ function getNumericParam(
     if (Number.isFinite(parsed)) {
       return parsed;
     }
+  }
+  return fallback;
+}
+
+function isThemeVariant(value: unknown): value is ThemeVariant {
+  return value === "navy" || value === "yellow" || value === "light";
+}
+
+function resolveOverlayDefaultsObject(
+  sharedParams: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  const raw = sharedParams?.overlay_defaults;
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function resolveStringWithOverlayDefaults(
+  sharedParams: Record<string, unknown> | undefined,
+  overlayDefaults: Record<string, unknown> | undefined,
+  key: string,
+  fallback: string,
+): string {
+  const explicit = getStringParam(sharedParams, key).trim();
+  if (explicit) {
+    return explicit;
+  }
+  const fromDefaults = getStringParam(overlayDefaults, key).trim();
+  if (fromDefaults) {
+    return fromDefaults;
+  }
+  return fallback;
+}
+
+function resolveBoolWithOverlayDefaults(
+  sharedParams: Record<string, unknown> | undefined,
+  overlayDefaults: Record<string, unknown> | undefined,
+  key: string,
+  fallback: boolean,
+): boolean {
+  const explicit = sharedParams?.[key];
+  if (typeof explicit === "boolean") {
+    return explicit;
+  }
+  if (typeof explicit === "string" && explicit.trim() !== "") {
+    return getBoolParam(sharedParams, key, fallback);
+  }
+  const fromDefaults = overlayDefaults?.[key];
+  if (typeof fromDefaults === "boolean") {
+    return fromDefaults;
+  }
+  if (typeof fromDefaults === "string" && fromDefaults.trim() !== "") {
+    return getBoolParam(overlayDefaults, key, fallback);
   }
   return fallback;
 }
@@ -473,7 +527,14 @@ export const BrandedReelVideo: React.FC<ConceptRenderProps> = ({
 }) => {
   const { durationInFrames, fps } = useVideoConfig();
   const overrides = layout_overrides ?? null;
-  const themeVariant = resolveThemeVariant(overrides);
+  const overlayDefaults = resolveOverlayDefaultsObject(shared_params);
+  const themeVariant: ThemeVariant = isThemeVariant(overrides?.themeVariant)
+    ? overrides.themeVariant
+    : isThemeVariant(shared_params?.theme_variant)
+      ? shared_params.theme_variant
+      : isThemeVariant(overlayDefaults?.theme_variant)
+        ? overlayDefaults.theme_variant
+        : "navy";
   const palette = getThemePalette(themeVariant);
   const baseFontFamily = resolveFontFamily(brand_props.font_family);
   const resolvedLogoTone: "light" | "dark" =
@@ -482,16 +543,28 @@ export const BrandedReelVideo: React.FC<ConceptRenderProps> = ({
       : palette.logoTone;
 
   const overlayStyle = resolveOverlayStyle(
-    getStringParam(shared_params, "overlay_style", "minimal_bottom"),
+    resolveStringWithOverlayDefaults(
+      shared_params,
+      overlayDefaults,
+      "overlay_style",
+      "minimal_bottom",
+    ),
   );
-  const includeOutro = getBoolParam(shared_params, "include_outro", true);
-  const keepOriginalAudio = getBoolParam(
+  const includeOutro = resolveBoolWithOverlayDefaults(
     shared_params,
+    overlayDefaults,
+    "include_outro",
+    true,
+  );
+  const keepOriginalAudio = resolveBoolWithOverlayDefaults(
+    shared_params,
+    overlayDefaults,
     "keep_original_audio",
     true,
   );
-  const autoHideTopTitle = getBoolParam(
+  const autoHideTopTitle = resolveBoolWithOverlayDefaults(
     shared_params,
+    overlayDefaults,
     "auto_hide_top_title",
     true,
   );

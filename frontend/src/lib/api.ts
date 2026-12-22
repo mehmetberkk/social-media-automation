@@ -87,9 +87,139 @@ export interface SharedFieldSpec {
   help_text?: string | null
 }
 
+export type TemplateOrigin = 'builtin' | 'custom'
+export type CustomFormat = 'POST' | 'REELS'
+export type CustomEngineMode =
+  | 'ai_full_art'
+  | 'vision_layout'
+  | 'structured_card'
+  | 'video_overlay'
+export type CustomEnginePreference = 'auto' | CustomEngineMode
+export type HeadlineHighlight = 'none' | 'red_strip' | 'yellow_strip'
+export type CustomFieldType = 'text' | 'textarea' | 'list' | 'number' | 'date'
+
+export interface CustomTemplateFieldSpec {
+  name: string
+  label: string
+  type: CustomFieldType
+  required: boolean
+  max_chars?: number | null
+  placeholder?: string
+  default?: string | number | string[] | null
+}
+
+export interface ReelOverlayDefaults {
+  overlay_style: 'minimal_bottom' | 'top_title_and_bottom' | 'frame_band'
+  include_outro: boolean
+  keep_original_audio: boolean
+  auto_hide_top_title: boolean
+  theme_variant: 'navy' | 'yellow' | 'light'
+}
+
+export interface CustomTemplateRecipe {
+  schema_version: 1
+  format: CustomFormat
+  engine_mode: CustomEngineMode
+  engine_rationale_tr: string
+  headline_highlight: HeadlineHighlight
+  footer_style: FooterStyle
+  lock_brand_palette: boolean
+  style_reference_ids: string[]
+  art_preset: string
+  art_direction_tr: string
+  art_direction_en: string
+  fields: CustomTemplateFieldSpec[]
+  sample_values: Record<string, unknown>
+  overlay_defaults: ReelOverlayDefaults
+}
+
+export interface DesignTemplateDraftRequest {
+  name: string
+  format: CustomFormat
+  engine_preference: CustomEnginePreference
+  brief_tr: string
+  lock_brand_palette: boolean
+  footer_style: FooterStyle
+  style_reference_ids: string[]
+  current_recipe?: CustomTemplateRecipe | null
+  revision_note?: string | null
+}
+
+export interface DesignDraftResponse {
+  ok: boolean
+  provider: string
+  fallback_used: boolean
+  fallback_reason: string | null
+  suggested_code: string
+  render_engine: 'AgencyPosterPost' | 'BrandedReelVideo' | string
+  recipe: CustomTemplateRecipe
+}
+
+export interface PreviewTemplateDraftRequest {
+  name: string
+  brief_tr: string
+  recipe: CustomTemplateRecipe
+  sample_values?: Record<string, unknown>
+  revision_note?: string | null
+}
+
+export interface PreviewDraftResponse {
+  ok: boolean
+  preview_id: string
+  preview_filename: string
+  preview_url: string
+  width: number
+  height: number
+  recipe: CustomTemplateRecipe
+  sample_values: Record<string, unknown>
+  provider: string
+  proof_source: string
+  fallback_used: boolean
+  fallback_reason: string | null
+}
+
+export interface CreateCustomTemplateRequest {
+  name: string
+  brief_tr: string
+  recipe: CustomTemplateRecipe
+  preview_filename?: string | null
+  activate_immediately: boolean
+}
+
+export interface UpdateCustomTemplateRequest {
+  name: string
+  brief_tr: string
+  recipe: CustomTemplateRecipe
+  preview_filename?: string | null
+  activate_immediately?: boolean | null
+}
+
+export interface DuplicateTemplateRequest {
+  name?: string | null
+  activate_immediately?: boolean
+}
+
+export interface CustomTemplateMutationResponse {
+  ok: boolean
+  template: StudioTemplate
+}
+
+export interface DuplicateTemplateResponse {
+  ok: boolean
+  source_code: string
+  template: StudioTemplate
+}
+
 export interface StudioTemplate {
   code: string
   name: string
+  origin?: TemplateOrigin
+  render_engine?: 'AgencyPosterPost' | 'BrandedReelVideo' | string | null
+  recipe?: CustomTemplateRecipe | null
+  brief_tr?: string | null
+  preview_image_path?: string | null
+  linked_batches_count?: number
+  linked_jobs_count?: number
   format: string
   media_type: string
   aspect_ratio?: string
@@ -1098,6 +1228,54 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    })
+  },
+
+  designTemplateDraft(payload: DesignTemplateDraftRequest): Promise<DesignDraftResponse> {
+    return requestJson('/api/v1/templates/design-draft', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  previewTemplateDraft(payload: PreviewTemplateDraftRequest): Promise<PreviewDraftResponse> {
+    return requestJson('/api/v1/templates/preview-draft', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  createCustomTemplate(
+    payload: CreateCustomTemplateRequest,
+  ): Promise<CustomTemplateMutationResponse> {
+    return requestJson('/api/v1/templates/custom', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  updateCustomTemplate(
+    conceptCode: string,
+    payload: UpdateCustomTemplateRequest,
+  ): Promise<CustomTemplateMutationResponse> {
+    return requestJson(`/api/v1/templates/custom/${encodeURIComponent(conceptCode)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  },
+
+  duplicateTemplate(
+    conceptCode: string,
+    payload?: DuplicateTemplateRequest,
+  ): Promise<DuplicateTemplateResponse> {
+    return requestJson(`/api/v1/templates/${encodeURIComponent(conceptCode)}/duplicate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload ?? {}),
     })
   },
 }

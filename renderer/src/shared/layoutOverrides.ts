@@ -53,6 +53,8 @@ export type LogoToneOverride = "auto" | "light" | "dark";
 export type FontPreset = "modern" | "poster" | "editorial";
 export type DesignVariant = "top_hero" | "split_left" | "center_stage" | "bottom_band";
 export type AgencyMode = "vision_layout" | "ai_full_art";
+export type EngineMode = "ai_full_art" | "vision_layout" | "structured_card";
+export type HeadlineHighlight = "none" | "red_strip" | "yellow_strip";
 export type FooterStyle =
   | "centered_emblem"
   | "solid_bar"
@@ -108,6 +110,8 @@ export interface LayoutOverrides {
   fontPreset?: FontPreset;
   designVariant?: DesignVariant;
   agencyMode?: AgencyMode;
+  engineMode?: EngineMode;
+  headlineHighlight?: HeadlineHighlight;
   artPreset?: string;
   footerStyle?: FooterStyle;
   freeLayout?: FreeLayoutSpec;
@@ -196,6 +200,50 @@ export function resolveThemeVariant(
     return variant;
   }
   return "navy";
+}
+
+export function resolveHeadlineHighlight(
+  overrides?: LayoutOverrides | null,
+  sharedParams?: Record<string, unknown> | null,
+): HeadlineHighlight {
+  const raw =
+    overrides?.headlineHighlight ??
+    (typeof sharedParams?.headline_highlight === "string"
+      ? sharedParams.headline_highlight
+      : undefined);
+  if (raw === "red_strip" || raw === "yellow_strip") {
+    return raw;
+  }
+  return "none";
+}
+
+export function resolveEngineMode(
+  overrides?: LayoutOverrides | null,
+  sharedParams?: Record<string, unknown> | null,
+): EngineMode {
+  if (
+    overrides?.engineMode === "ai_full_art" ||
+    overrides?.engineMode === "vision_layout" ||
+    overrides?.engineMode === "structured_card"
+  ) {
+    return overrides.engineMode;
+  }
+  if (overrides?.agencyMode === "ai_full_art") {
+    return "ai_full_art";
+  }
+  const rawEngine = sharedParams?.engine_mode;
+  if (
+    rawEngine === "ai_full_art" ||
+    rawEngine === "vision_layout" ||
+    rawEngine === "structured_card"
+  ) {
+    return rawEngine;
+  }
+  const rawAgency = sharedParams?.agency_mode;
+  if (rawAgency === "ai_full_art") {
+    return "ai_full_art";
+  }
+  return "vision_layout";
 }
 
 export function resolveFontPreset(

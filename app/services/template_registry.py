@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -65,6 +65,8 @@ class RegisteredConceptTemplate(ConceptTemplateRecord):
 
     visual_approved: bool = False
     visual_approved_at: datetime | None = None
+    linked_batches_count: int = 0
+    linked_jobs_count: int = 0
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> RegisteredConceptTemplate:
@@ -78,10 +80,22 @@ class RegisteredConceptTemplate(ConceptTemplateRecord):
             approved_at = raw_approved_at
         elif isinstance(raw_approved_at, str) and raw_approved_at.strip():
             approved_at = datetime.fromisoformat(raw_approved_at)
+        linked_batches = (
+            int(row["linked_batches_count"] or 0)
+            if "linked_batches_count" in keys and row["linked_batches_count"] is not None
+            else 0
+        )
+        linked_jobs = (
+            int(row["linked_jobs_count"] or 0)
+            if "linked_jobs_count" in keys and row["linked_jobs_count"] is not None
+            else 0
+        )
         return cls(
             **base.model_dump(),
             visual_approved=bool(raw_approved),
             visual_approved_at=approved_at,
+            linked_batches_count=linked_batches,
+            linked_jobs_count=linked_jobs,
         )
 
 
@@ -645,12 +659,16 @@ def sync_templates(
             existing = conn.execute(
                 """
                 SELECT version, manifest_json, is_active, overflow_validated,
-                       visual_approved, visual_approved_at, is_deleted, deleted_at
+                       visual_approved, visual_approved_at, is_deleted, deleted_at,
+                       COALESCE(origin, 'builtin') AS origin
                 FROM concept_templates
                 WHERE code = ?
                 """,
                 (manifest.code,),
             ).fetchone()
+
+            if existing is not None and str(existing["origin"]).strip().lower() == "custom":
+                continue
 
             if existing is not None and bool(existing["is_deleted"]):
                 if bool(existing["is_active"]):
@@ -776,7 +794,12 @@ def sync_templates(
             synced_codes.append(manifest.code)
 
         existing_rows = conn.execute(
-            "SELECT code, is_active FROM concept_templates ORDER BY code ASC"
+            """
+            SELECT code, is_active
+            FROM concept_templates
+            WHERE COALESCE(origin, 'builtin') != 'custom'
+            ORDER BY code ASC
+            """
         ).fetchall()
         for row in existing_rows:
             code = row["code"]
@@ -795,6 +818,52 @@ def sync_templates(
     )
 
 
+def get_template_link_counts(
+    conn: sqlite3.Connection,
+    concept_codes: Sequence[str] | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Şablon kodları için (linked_batches_count, linked_jobs_count) sayaçlarını döndürür."""
+    counts: dict[str, tuple[int, int]] = {}
+    if concept_codes is not None and not concept_codes:
+        return counts
+    try:
+        if concept_codes is None:
+            rows = conn.execute(
+                """
+                SELECT cb.concept_code AS concept_code,
+                       COUNT(DISTINCT cb.id) AS linked_batches_count,
+                       COUNT(cj.id) AS linked_jobs_count
+                FROM campaign_batches cb
+                LEFT JOIN content_jobs cj ON cj.batch_id = cb.id
+                GROUP BY cb.concept_code
+                """
+            ).fetchall()
+        else:
+            clean_codes = [str(code) for code in concept_codes]
+            placeholders = ", ".join("?" for _ in clean_codes)
+            rows = conn.execute(
+                f"""
+                SELECT cb.concept_code AS concept_code,
+                       COUNT(DISTINCT cb.id) AS linked_batches_count,
+                       COUNT(cj.id) AS linked_jobs_count
+                FROM campaign_batches cb
+                LEFT JOIN content_jobs cj ON cj.batch_id = cb.id
+                WHERE cb.concept_code IN ({placeholders})
+                GROUP BY cb.concept_code
+                """,
+                tuple(clean_codes),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return counts
+
+    for row in rows:
+        counts[str(row["concept_code"])] = (
+            int(row["linked_batches_count"] or 0),
+            int(row["linked_jobs_count"] or 0),
+        )
+    return counts
+
+
 def list_templates(
     conn: sqlite3.Connection,
     *,
@@ -809,7 +878,20 @@ def list_templates(
         query += " WHERE is_deleted = 0"
     query += " ORDER BY name ASC, code ASC"
     rows = conn.execute(query).fetchall()
-    return [RegisteredConceptTemplate.from_row(row) for row in rows]
+    counts_map = get_template_link_counts(conn, [str(row["code"]) for row in rows])
+    items: list[RegisteredConceptTemplate] = []
+    for row in rows:
+        tpl = RegisteredConceptTemplate.from_row(row)
+        batches_cnt, jobs_cnt = counts_map.get(tpl.code, (0, 0))
+        if batches_cnt or jobs_cnt:
+            tpl = tpl.model_copy(
+                update={
+                    "linked_batches_count": batches_cnt,
+                    "linked_jobs_count": jobs_cnt,
+                }
+            )
+        items.append(tpl)
+    return items
 
 
 def list_active_templates(conn: sqlite3.Connection) -> list[RegisteredConceptTemplate]:
@@ -854,7 +936,17 @@ def get_template(conn: sqlite3.Connection, code: str) -> RegisteredConceptTempla
     ).fetchone()
     if row is None:
         raise TemplateNotFoundError(f"Konsept şablonu bulunamadı: '{code}'.")
-    return RegisteredConceptTemplate.from_row(row)
+    tpl = RegisteredConceptTemplate.from_row(row)
+    counts_map = get_template_link_counts(conn, [tpl.code])
+    batches_cnt, jobs_cnt = counts_map.get(tpl.code, (0, 0))
+    if batches_cnt or jobs_cnt:
+        tpl = tpl.model_copy(
+            update={
+                "linked_batches_count": batches_cnt,
+                "linked_jobs_count": jobs_cnt,
+            }
+        )
+    return tpl
 
 
 def parse_template_manifest(record: ConceptTemplateRecord) -> ConceptManifest:

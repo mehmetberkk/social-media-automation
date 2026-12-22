@@ -333,7 +333,41 @@ _CAPTION_PLACEHOLDER_NORMS: frozenset[str] = frozenset(
     }
 )
 _NON_TOPIC_SHARED_PARAM_KEYS: frozenset[str] = frozenset(
-    {"background_tone", "aspect_ratio", "media_type", "layout_variant"}
+    {
+        "background_tone",
+        "aspect_ratio",
+        "media_type",
+        "layout_variant",
+        "engine_mode",
+        "agency_mode",
+        "headline_highlight",
+        "footer_style",
+        "art_preset",
+        "style_reference_ids",
+        "overlay_style",
+        "lock_brand_palette",
+        "use_style_references",
+        "include_outro",
+        "keep_original_audio",
+        "auto_hide_top_title",
+        "base_image_path",
+        "source_video_path",
+        "audio_path",
+        "theme_variant",
+        "overlay_defaults",
+    }
+)
+_INTERNAL_VIDEO_PARAM_KEYS: frozenset[str] = frozenset(
+    {
+        "source_video_duration_seconds",
+        "source_video_fps",
+        "source_video_width",
+        "source_video_height",
+        "source_video_has_audio",
+        "main_duration_frames",
+        "outro_duration_frames",
+        "duration_frames",
+    }
 )
 _YEAR_4DIGIT_RE = re.compile(r"\b(20\d{2})\b")
 
@@ -341,6 +375,7 @@ _YEAR_4DIGIT_RE = re.compile(r"\b(20\d{2})\b")
 CREATIVE_UNIQUE_TEXT_FIELDS: frozenset[str] = frozenset(
     {
         "headline",
+        "overlay_title",
         "caption_hook",
         "badge_text",
         "intro_banner_text",
@@ -427,6 +462,59 @@ def extract_factual_shared_fields(
             if cleaned_topic and topic_key != "card_mode":
                 locked[topic_key] = cleaned_topic
     return locked
+
+
+def _extract_custom_campaign_context(
+    manifest: ConceptManifest,
+    shared_params: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """Kampanya düzeyindeki dinamik shared_params girdilerini ortak bağlam sözlüğüne çıkarır."""
+    if not shared_params:
+        return {}
+    label_by_name = {field.name: field.label for field in manifest.shared_fields}
+    context: dict[str, str] = {}
+    ignored_keys = _NON_TOPIC_SHARED_PARAM_KEYS | _INTERNAL_VIDEO_PARAM_KEYS
+    for key, raw_val in shared_params.items():
+        if key in ignored_keys or raw_val is None or isinstance(raw_val, bool):
+            continue
+        if isinstance(raw_val, list):
+            items = [
+                re.sub(r"\s+", " ", str(item)).strip()
+                for item in raw_val
+                if str(item).strip()
+            ]
+            cleaned = ", ".join(items)
+        elif isinstance(raw_val, Mapping):
+            continue
+        else:
+            cleaned = re.sub(r"\s+", " ", str(raw_val)).strip()
+        if cleaned:
+            label = label_by_name.get(key, key)
+            context[key] = f"{label}: {cleaned}" if label != key else cleaned
+    return context
+
+
+def _extract_custom_raw_values(shared_params: Mapping[str, Any] | None) -> dict[str, str]:
+    """Tasarım anahtarları dışındaki ham kampanya girdi değerlerini döndürür."""
+    if not shared_params:
+        return {}
+    ignored_keys = _NON_TOPIC_SHARED_PARAM_KEYS | _INTERNAL_VIDEO_PARAM_KEYS
+    values: dict[str, str] = {}
+    for key, raw_val in shared_params.items():
+        if key in ignored_keys or raw_val is None or isinstance(raw_val, (bool, Mapping)):
+            continue
+        if isinstance(raw_val, list):
+            items = [
+                re.sub(r"\s+", " ", str(item)).strip()
+                for item in raw_val
+                if str(item).strip()
+            ]
+            cleaned = ", ".join(items)
+        else:
+            cleaned = re.sub(r"\s+", " ", str(raw_val)).strip()
+        if cleaned:
+            values[key] = cleaned
+    return values
 
 
 def _extract_explicit_years(
@@ -943,12 +1031,23 @@ class MockVariationProvider(VariationProvider):
         retry_tag = f" [V{attempt}.{len(avoid_texts) + 1}]" if attempt > 1 or avoid_texts else ""
         active_year = date.today().year
 
+        custom_raw_values = _extract_custom_raw_values(shared_params)
+        custom_context = _extract_custom_campaign_context(manifest, shared_params)
+        is_custom = manifest.code.startswith("custom_")
+        fallback_custom_topic = ""
+        if is_custom and custom_raw_values:
+            fallback_custom_topic = str(
+                custom_raw_values.get("shared_headline")
+                or custom_raw_values.get("headline")
+                or next(iter(custom_raw_values.values()), "")
+            ).strip()
         topic = str(
             shared_params.get("campaign_topic")
             or shared_params.get("occasion_name")
             or shared_params.get("exam_name")
             or shared_params.get("campaign_title")
             or shared_params.get("card_mode")
+            or fallback_custom_topic
             or manifest.name
         ).strip()
         locked_factual = extract_factual_shared_fields(shared_params)
@@ -963,7 +1062,7 @@ class MockVariationProvider(VariationProvider):
         for spec in manifest.text_fields:
             if spec.name in FACTUAL_LOCKABLE_TEXT_FIELDS:
                 candidate = locked_factual.get(spec.name) or factual_defaults[spec.name]
-            elif spec.name in ("headline", "intro_banner_text"):
+            elif spec.name in ("headline", "intro_banner_text", "overlay_title"):
                 candidate = f"{district}: {topic}{retry_tag}"
             elif spec.name == "caption_hook":
                 candidate = f"{district} şubemizde {angle} yeni döneme hazırız.{retry_tag}"
@@ -971,7 +1070,10 @@ class MockVariationProvider(VariationProvider):
                 badge_phrase = self._BADGE_PHRASES[variant_idx % len(self._BADGE_PHRASES)]
                 candidate = f"{district} {badge_phrase}{retry_tag}"
             elif spec.name == "subheadline":
-                candidate = f"{city} / {district} öğrencileri için özel program"
+                if is_custom:
+                    candidate = f"{branch.display_name} ile {angle}{retry_tag}"
+                else:
+                    candidate = f"{city} / {district} öğrencileri için özel program"
             elif spec.name in ("body_or_quote", "mid_quote_text"):
                 candidate = (
                     f"{branch.display_name} ile {district} merkezde {angle} "
@@ -988,9 +1090,15 @@ class MockVariationProvider(VariationProvider):
 
             text_fields[spec.name] = _fit_text(candidate, spec.max_chars)
 
+        context_clause = ""
+        if is_custom and custom_context:
+            joined_ctx = "; ".join(custom_context.values())
+            if len(joined_ctx) > 180:
+                joined_ctx = joined_ctx[:177].rstrip() + "..."
+            context_clause = f" Kampanya detayları: {joined_ctx}."
         caption_body = (
             f"{branch.display_name} ({district}/{city}) olarak {topic} kapsamında "
-            f"{angle} yanınızdayız. İletişim tonu: {tone}.{retry_tag}"
+            f"{angle} yanınızdayız.{context_clause} İletişim tonu: {tone}.{retry_tag}"
         )
 
         district_tag = re.sub(r"[^a-z0-9]", "", branch.slug.split("-")[0]) or "sube"
@@ -1194,6 +1302,7 @@ def _build_structured_variation_prompts(
     active_date = today or date.today()
     active_year = active_date.year
     locked_factual = extract_factual_shared_fields(shared_params)
+    custom_context = _extract_custom_campaign_context(manifest, shared_params)
     one_shot_example = json.dumps(
         {
             "text_fields": {
@@ -1277,6 +1386,13 @@ def _build_structured_variation_prompts(
             "şubeler için sabitlenmiştir; ilgili `text_fields` alanlarında ve `caption_body` içinde "
             "bu bilgilere birebir sadık kal."
         )
+    if custom_context or manifest.code.startswith("custom_"):
+        system_parts.append(
+            "KAMPANYA DÜZEYİNDE ORTAK BAĞLAM (Q1→A): `campaign_shared_context` içindeki dinamik "
+            "alan girdileri tüm şubeler için ortak olgusal/kampanya bağlamıdır; bu veriyi koruyarak "
+            "her şube için `headline` / `overlay_title`, `subheadline`, `badge_text` ve `caption_body` "
+            "metinlerini şubenin ilçesine ve iletişim tonuna göre özgün çeşitlendir."
+        )
     concept_guide = _CONCEPT_WRITING_GUIDES.get(manifest.code)
     if concept_guide:
         system_parts.append(concept_guide)
@@ -1315,6 +1431,7 @@ def _build_structured_variation_prompts(
             "tone_notes": branch.tone_notes,
         },
         "shared_params": dict(shared_params),
+        **({"campaign_shared_context": custom_context} if custom_context else {}),
         **({"locked_factual_fields": locked_factual} if locked_factual else {}),
         "text_fields": fields_desc,
         "caption_rules": {
@@ -1531,6 +1648,7 @@ _GEMINI_UNSUPPORTED_SCHEMA_KEYS: frozenset[str] = frozenset(
         "$ref",
         "default",
         "title",
+        "const",
         "exclusiveMinimum",
         "exclusiveMaximum",
     }

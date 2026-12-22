@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS concept_templates (
     fps INTEGER,
     manifest_json TEXT NOT NULL,
     manifest_path TEXT,
+    origin TEXT NOT NULL DEFAULT 'builtin',
+    recipe_json TEXT DEFAULT NULL,
+    render_engine TEXT DEFAULT NULL,
+    brief_tr TEXT DEFAULT NULL,
+    preview_image_path TEXT DEFAULT NULL,
     is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0, 1)),
     overflow_validated INTEGER NOT NULL DEFAULT 0 CHECK(overflow_validated IN (0, 1)),
     visual_approved INTEGER DEFAULT 0,
@@ -210,6 +215,11 @@ CONCEPT_TEMPLATE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("visual_approved_at", "TEXT"),
     ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
     ("deleted_at", "TEXT DEFAULT NULL"),
+    ("origin", "TEXT NOT NULL DEFAULT 'builtin'"),
+    ("recipe_json", "TEXT DEFAULT NULL"),
+    ("render_engine", "TEXT DEFAULT NULL"),
+    ("brief_tr", "TEXT DEFAULT NULL"),
+    ("preview_image_path", "TEXT DEFAULT NULL"),
 )
 
 PUBLICATION_RECORD_MIGRATIONS: tuple[tuple[str, str], ...] = (

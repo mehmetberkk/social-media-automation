@@ -1,0 +1,2590 @@
+"""Özel şablon reçetesi (CustomTemplateRecipe), AI/Mock şablon mimarı, prova ve CRUD servisi."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import sqlite3
+import tempfile
+import uuid
+from collections.abc import Iterable, Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from app import config as app_config
+from app.config import Settings, get_settings
+from app.db.models import BranchAccount, MediaType, slugify_custom_code
+from app.services import art_direction_service, google_ai_service, style_reference_service
+from app.services.template_registry import (
+    ALLOWED_BRANCH_BINDINGS,
+    FORBIDDEN_TEXT_FIELD_NAMES,
+    CaptionRules,
+    ConceptManifest,
+    EditorManifestSpec,
+    RegisteredConceptTemplate,
+    SharedFieldSpec,
+    TextFieldSpec,
+    _get_longest_branch_name,
+    get_default_safe_zone,
+    get_template,
+    parse_template_manifest,
+    validate_template_layout_constraints,
+)
+from app.services.variation_agent import _sanitize_gemini_schema
+
+CustomFormat = Literal["POST", "REELS"]
+CustomEngineMode = Literal["ai_full_art", "vision_layout", "structured_card", "video_overlay"]
+CustomEnginePreference = Literal[
+    "auto", "ai_full_art", "vision_layout", "structured_card", "video_overlay"
+]
+HeadlineHighlight = Literal["none", "red_strip", "yellow_strip"]
+FooterStyle = Literal["centered_emblem", "minimal_transparent", "floating_pill", "solid_bar"]
+FieldType = Literal["text", "textarea", "list", "number", "date"]
+
+_FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+_PREVIEW_FILENAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}\.(jpg|jpeg|png|webp)$", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+_DEFAULT_MAX_CHARS_BY_TYPE: dict[str, int] = {
+    "text": 80,
+    "textarea": 240,
+    "list": 400,
+    "number": 20,
+    "date": 32,
+}
+
+_POST_ENGINE_MODES: frozenset[str] = frozenset(
+    {"ai_full_art", "vision_layout", "structured_card"}
+)
+_REELS_ENGINE_MODES: frozenset[str] = frozenset({"video_overlay"})
+
+_POST_RESERVED_TEXT_FIELDS: frozenset[str] = frozenset(
+    {"headline", "subheadline", "badge_text"}
+)
+_REELS_RESERVED_TEXT_FIELDS: frozenset[str] = frozenset(
+    {"overlay_title", "caption_hook"}
+)
+
+_DESIGN_CONFIG_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "engine_mode",
+        "agency_mode",
+        "headline_highlight",
+        "footer_style",
+        "lock_brand_palette",
+        "art_preset",
+        "style_reference_ids",
+        "use_style_references",
+        "base_image_path",
+        "source_video_path",
+        "overlay_style",
+        "include_outro",
+        "keep_original_audio",
+        "auto_hide_top_title",
+        "audio_path",
+        "background_tone",
+    }
+)
+
+_TR_LOWER_MAP = str.maketrans({"İ": "i", "I": "ı"})
+
+
+def _tr_lower(text: str) -> str:
+    return str(text or "").translate(_TR_LOWER_MAP).lower()
+
+
+class CustomTemplateError(Exception):
+    """Özel şablon servisi temel hatası."""
+
+    status_code: int = 400
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        status_code: int | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        if status_code is not None:
+            self.status_code = status_code
+        self.extra: dict[str, Any] = dict(extra or {})
+
+    def to_payload(self) -> dict[str, Any]:
+        return {"detail": self.detail, **self.extra}
+
+
+class CustomTemplateValidationError(CustomTemplateError):
+    """Reçete, brief veya alan doğrulama hatası (422)."""
+
+    status_code: int = 422
+
+
+class CustomTemplateBuiltinError(CustomTemplateError):
+    """Yerleşik şablon üzerinde doğrudan değişiklik girişimi hatası (400)."""
+
+    status_code: int = 400
+
+
+class CustomTemplateFormatLockedError(CustomTemplateError):
+    """Bağlı kampanya/iş varken format değişikliği yapıldığında fırlatılır (409)."""
+
+    status_code: int = 409
+
+
+class CustomTemplatePreviewForbiddenError(CustomTemplateError):
+    """Geçersiz veya path-traversal içeren önizleme dosya yolu (403)."""
+
+    status_code: int = 403
+
+
+class CustomTemplatePreviewNotFoundError(CustomTemplateError):
+    """Geçici önizleme dosyası bulunamadığında fırlatılır (404)."""
+
+    status_code: int = 404
+
+
+class CustomTemplateFieldSpec(BaseModel):
+    """Özel şablon reçetesindeki dinamik kampanya form alanı tanımı."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = Field(..., pattern=r"^[a-z][a-z0-9_]{0,47}$")
+    label: str = Field(..., min_length=1, max_length=80)
+    type: FieldType
+    required: bool = False
+    max_chars: int | None = Field(default=None, ge=1, le=600)
+    placeholder: str = Field(default="", max_length=160)
+    default: str | int | list[str] | None = None
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _validate_field_name(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Alan adı (name) metin olmalıdır.")
+        cleaned = value.strip()
+        if not _FIELD_NAME_RE.match(cleaned):
+            raise ValueError(
+                f"Geçersiz alan adı '{cleaned}'. Küçük harf ile başlamalı, yalnızca "
+                "a-z, 0-9 ve '_' içermelidir (maks. 48 karakter)."
+            )
+        if cleaned in FORBIDDEN_TEXT_FIELD_NAMES:
+            raise ValueError(
+                f"Sabit marka alanı '{cleaned}' reçete alanlarında kullanılamaz; "
+                "marka bilgileri yalnızca SQLite veritabanından okunur."
+            )
+        return cleaned
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _clean_label(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Alan etiketi (label) boş olamaz.")
+        return value.strip()
+
+    @field_validator("placeholder", mode="before")
+    @classmethod
+    def _clean_placeholder(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()[:160]
+
+    @model_validator(mode="after")
+    def _apply_default_max_chars(self) -> CustomTemplateFieldSpec:
+        if self.max_chars is None:
+            self.max_chars = _DEFAULT_MAX_CHARS_BY_TYPE[self.type]
+        return self
+
+
+class ReelOverlayDefaults(BaseModel):
+    """Özel 9:16 Reels şablonları için video giydirme varsayılanları."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    overlay_style: Literal["minimal_bottom", "top_title_and_bottom", "frame_band"] = (
+        "top_title_and_bottom"
+    )
+    include_outro: bool = True
+    keep_original_audio: bool = True
+    auto_hide_top_title: bool = True
+    theme_variant: Literal["navy", "yellow", "light"] = "navy"
+
+
+class CustomTemplateRecipe(BaseModel):
+    """Kod üretmeden özel şablon davranışını tanımlayan JSON reçete sözleşmesi."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    schema_version: Literal[1] = 1
+    format: CustomFormat
+    engine_mode: CustomEngineMode
+    engine_rationale_tr: str = Field(..., min_length=1, max_length=400)
+    headline_highlight: HeadlineHighlight = "none"
+    footer_style: FooterStyle = "centered_emblem"
+    lock_brand_palette: bool = True
+    style_reference_ids: list[str] = Field(default_factory=list, max_length=3)
+    art_preset: str = Field(default="royal_blue_doodle", min_length=1, max_length=64)
+    art_direction_tr: str = Field(default="", max_length=1200)
+    art_direction_en: str = Field(default="", max_length=1200)
+    fields: list[CustomTemplateFieldSpec] = Field(..., min_length=1, max_length=12)
+    sample_values: dict[str, Any] = Field(default_factory=dict)
+    overlay_defaults: ReelOverlayDefaults = Field(default_factory=ReelOverlayDefaults)
+
+    @field_validator("engine_rationale_tr", mode="before")
+    @classmethod
+    def _clean_rationale(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Motor seçim gerekçesi (engine_rationale_tr) boş olamaz.")
+        return value.strip()[:400]
+
+    @field_validator("style_reference_ids", mode="before")
+    @classmethod
+    def _validate_style_refs(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("style_reference_ids bir liste olmalıdır.")
+        if len(value) > 3:
+            raise ValueError("En fazla 3 stil referansı seçilebilir.")
+        cleaned: list[str] = []
+        for raw_id in value:
+            ref_id = style_reference_service._validate_ref_id(str(raw_id or ""))
+            if ref_id not in cleaned:
+                cleaned.append(ref_id)
+        return cleaned
+
+    @field_validator("art_preset", mode="before")
+    @classmethod
+    def _clean_art_preset(cls, value: Any) -> str:
+        cleaned = str(value or "").strip() or "royal_blue_doodle"
+        return cleaned[:64]
+
+    @field_validator("art_direction_tr", "art_direction_en", mode="before")
+    @classmethod
+    def _clean_art_directions(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()[:1200]
+
+    @model_validator(mode="after")
+    def _validate_recipe_constraints(self) -> CustomTemplateRecipe:
+        if self.format == "REELS" and self.engine_mode not in _REELS_ENGINE_MODES:
+            raise ValueError(
+                "9:16 Reels formatı yalnızca 'video_overlay' motor modu ile uyumludur."
+            )
+        if self.format == "POST" and self.engine_mode not in _POST_ENGINE_MODES:
+            raise ValueError(
+                "4:5 Post formatı için 'video_overlay' kullanılamaz; "
+                "'ai_full_art', 'vision_layout' veya 'structured_card' seçin."
+            )
+
+        seen_names: set[str] = set()
+        for field in self.fields:
+            if field.name in seen_names:
+                raise ValueError(f"Reçetede yinelenen alan adı tespit edildi: '{field.name}'.")
+            seen_names.add(field.name)
+        return self
+
+
+def _validate_brief_tr(brief_tr: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(brief_tr or "")).strip()
+    if len(cleaned) < 5:
+        raise CustomTemplateValidationError(
+            "Türkçe şablon tarifi (brief_tr) en az 5 karakter olmalıdır."
+        )
+    if len(cleaned) > 2000:
+        raise CustomTemplateValidationError(
+            "Türkçe şablon tarifi (brief_tr) en fazla 2000 karakter olabilir."
+        )
+    return cleaned
+
+
+def _validate_template_name(name: str) -> str:
+    cleaned = re.sub(r"\s+", " ", str(name or "")).strip()
+    if not cleaned:
+        raise CustomTemplateValidationError("Şablon adı boş bırakılamaz.")
+    if len(cleaned) > 120:
+        raise CustomTemplateValidationError("Şablon adı en fazla 120 karakter olabilir.")
+    return cleaned
+
+
+def _validate_format_and_engine_preference(
+    fmt: CustomFormat,
+    engine_preference: CustomEnginePreference,
+) -> None:
+    if engine_preference == "auto":
+        return
+    if fmt == "REELS" and engine_preference not in _REELS_ENGINE_MODES:
+        raise CustomTemplateValidationError(
+            "9:16 Reels formatı yalnızca 'video_overlay' (veya 'auto') motor tercihiyle uyumludur."
+        )
+    if fmt == "POST" and engine_preference not in _POST_ENGINE_MODES:
+        raise CustomTemplateValidationError(
+            "4:5 Post formatında 'video_overlay' seçilemez; 'auto', 'ai_full_art', "
+            "'vision_layout' veya 'structured_card' kullanın."
+        )
+
+
+def _validate_style_reference_ids_input(raw_ids: Iterable[str] | None) -> list[str]:
+    if raw_ids is None:
+        return []
+    items = list(raw_ids)
+    if len(items) > 3:
+        raise CustomTemplateValidationError("En fazla 3 stil referansı seçilebilir.")
+    cleaned: list[str] = []
+    for raw in items:
+        try:
+            ref_id = style_reference_service._validate_ref_id(str(raw or ""))
+        except style_reference_service.StyleReferenceValidationError as exc:
+            raise CustomTemplateValidationError(str(exc)) from exc
+        if ref_id not in cleaned:
+            cleaned.append(ref_id)
+    return cleaned
+
+
+def _load_existing_style_references_safe(
+    ref_ids: list[str],
+    *,
+    style_references_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Kayıtlı/mevcut stil referanslarını yükler; havuzdan silinen ID'lerde çökmez."""
+    if not ref_ids:
+        return []
+    loaded: list[dict[str, Any]] = []
+    root = style_reference_service._resolve_root(style_references_dir)
+    if not root.is_dir():
+        return loaded
+    manifest = style_reference_service._load_manifest(root)
+    by_name = style_reference_service._manifest_by_filename(manifest)
+    for rid in ref_ids[:3]:
+        try:
+            path = style_reference_service.resolve_style_reference_path(
+                rid, style_refs_dir=root, must_exist=True
+            )
+            item = style_reference_service._serialize_item(path, by_name.get(path.name))
+            item["bytes"] = path.read_bytes()
+            loaded.append(item)
+        except style_reference_service.StyleReferenceError:
+            continue
+    return loaded
+
+
+def _choose_engine_mode_from_brief(
+    fmt: CustomFormat,
+    engine_preference: CustomEnginePreference,
+    brief_tr: str,
+    name: str,
+) -> tuple[CustomEngineMode, str]:
+    if fmt == "REELS":
+        return (
+            "video_overlay",
+            "9:16 dikey video formatı seçildiği için kurumsal Reels video giydirme motoru (BrandedReelVideo) seçildi.",
+        )
+    if engine_preference != "auto":
+        rationales = {
+            "ai_full_art": "Operatör tercihiyle tam sanat görseli ve gömülü tipografi motoru (ai_full_art) seçildi.",
+            "vision_layout": "Operatör tercihiyle akıllı serbest tuval ve deterministik tipografi yerleşim motoru (vision_layout) seçildi.",
+            "structured_card": "Operatör tercihiyle düzenli madde/takvim kartı motoru (structured_card) seçildi.",
+        }
+        return engine_preference, rationales[engine_preference]
+
+    combined = _tr_lower(f"{name} {brief_tr}")
+    structured_keywords = (
+        "madde",
+        "liste",
+        "takvim",
+        "program",
+        "tablo",
+        "karşılaştırma",
+        "karsilastirma",
+        "sıralama",
+        "siralama",
+        "saat",
+        "satır",
+        "satir",
+        "adım",
+        "adim",
+        "ders",
+        "deneme",
+    )
+    if any(kw in combined for kw in structured_keywords):
+        return (
+            "structured_card",
+            "Tarifte madde listesi, program veya takvim satırları yer aldığı için yüksek okunaklı yapılandırılmış kart motoru seçildi.",
+        )
+
+    full_art_keywords = (
+        "tam sanat",
+        "komple afiş",
+        "komple afis",
+        "illüstrasyon",
+        "illustrasyon",
+        "dergi kapağı",
+        "dergi kapagi",
+        "gömülü tipografi",
+        "gomulu tipografi",
+        "full art",
+        "sanatsal afiş",
+        "sanatsal afis",
+    )
+    if any(kw in combined for kw in full_art_keywords):
+        return (
+            "ai_full_art",
+            "Tarifte sanatsal bütünlük veya dergi/illüstrasyon kompozisyonu vurgulandığı için tam sanat motoru (ai_full_art) seçildi.",
+        )
+
+    return (
+        "vision_layout",
+        "Türkçe metinlerin netliğini koruyarak görsel boşluklara akıllı yerleşim sağlayan serbest tuval motoru (vision_layout) seçildi.",
+    )
+
+
+def _infer_headline_highlight(brief_tr: str) -> HeadlineHighlight:
+    lowered = _tr_lower(brief_tr)
+    if "kırmızı" in lowered or "kirmizi" in lowered:
+        return "red_strip"
+    if "sarı" in lowered or "sari" in lowered:
+        return "yellow_strip"
+    return "none"
+
+
+def _infer_art_preset(brief_tr: str, name: str) -> str:
+    combined = _tr_lower(f"{name} {brief_tr}")
+    if any(
+        kw in combined
+        for kw in ("özel gün", "ozel gun", "24 kasım", "23 nisan", "30 ağustos", "10 kasım", "19 mayıs", "anma", "bayram")
+    ):
+        return "special_day"
+    if any(kw in combined for kw in ("defter", "beyaz zemin", "kolaj", "kağıt", "kagit")):
+        return "white_notebook_collage"
+    if any(kw in combined for kw in ("bursluluk", "kampanya", "erken kayıt", "duyuru", "kırmızı")):
+        return "red_yellow_campaign"
+    if any(kw in combined for kw in ("masa", "flatlay", "pusula", "obje", "kronometre")):
+        return "conceptual_flatlay"
+    return "royal_blue_doodle"
+
+
+def _infer_fields_and_samples(
+    *,
+    name: str,
+    fmt: CustomFormat,
+    engine_mode: CustomEngineMode,
+    brief_tr: str,
+) -> tuple[list[CustomTemplateFieldSpec], dict[str, Any]]:
+    combined = _tr_lower(f"{name} {brief_tr}")
+    fields: list[CustomTemplateFieldSpec] = []
+    samples: dict[str, Any] = {}
+
+    if fmt == "REELS":
+        fields.append(
+            CustomTemplateFieldSpec(
+                name="campaign_topic",
+                label="Reels Konu Başlığı",
+                type="text",
+                required=True,
+                max_chars=60,
+                placeholder="Örn: YKS Hızlandırma Programı",
+            )
+        )
+        samples["campaign_topic"] = name[:60]
+        fields.append(
+            CustomTemplateFieldSpec(
+                name="key_message",
+                label="Ana Mesaj / Vurgu",
+                type="textarea",
+                required=False,
+                max_chars=180,
+                placeholder="Videonun öne çıkardığı ana faydayı yazın",
+            )
+        )
+        samples["key_message"] = "Birebir rehberlik ve haftalık deneme analiziyle hedeflerine ulaş."
+        if any(kw in combined for kw in ("tarih", "son gün", "son gun", "sınav", "sinav")):
+            fields.append(
+                CustomTemplateFieldSpec(
+                    name="target_date_note",
+                    label="Hedef Tarih / Dönem",
+                    type="date",
+                    required=False,
+                    max_chars=32,
+                    placeholder="Örn: 2026-12-30",
+                )
+            )
+            samples["target_date_note"] = "2026-12-30"
+        return fields, samples
+
+    if engine_mode == "structured_card":
+        fields.append(
+            CustomTemplateFieldSpec(
+                name="campaign_title",
+                label="Kart Ana Başlığı",
+                type="text",
+                required=True,
+                max_chars=70,
+                placeholder="Örn: Haftalık Deneme Programı",
+            )
+        )
+        samples["campaign_title"] = name[:70]
+        fields.append(
+            CustomTemplateFieldSpec(
+                name="program_items",
+                label="Program / Madde Satırları",
+                type="list",
+                required=True,
+                max_chars=400,
+                placeholder="Her satıra bir madde yazın",
+            )
+        )
+        samples["program_items"] = [
+            "Cumartesi 10:00 — TYT Genel Deneme Sınavı",
+            "Pazar 10:00 — AYT Alan Denemesi",
+            "Salı 16:30 — Birebir Soru Çözüm & Analiz",
+        ]
+        if any(kw in combined for kw in ("tarih", "takvim", "saat", "sınav", "sinav")):
+            fields.append(
+                CustomTemplateFieldSpec(
+                    name="event_date",
+                    label="Tarih / Dönem",
+                    type="date",
+                    required=False,
+                    max_chars=32,
+                    placeholder="Örn: 16 - 17 Ocak",
+                )
+            )
+            samples["event_date"] = "16 - 17 Ocak"
+        if any(kw in combined for kw in ("kontenjan", "oran", "indirim", "puan", "sayı", "sayi")):
+            fields.append(
+                CustomTemplateFieldSpec(
+                    name="quota_count",
+                    label="Kontenjan / Sayı",
+                    type="number",
+                    required=False,
+                    max_chars=20,
+                    placeholder="Örn: 40",
+                )
+            )
+            samples["quota_count"] = 40
+        return fields, samples
+
+    fields.append(
+        CustomTemplateFieldSpec(
+            name="campaign_topic",
+            label="Ana Başlık / Kampanya Konusu",
+            type="text",
+            required=True,
+            max_chars=80,
+            placeholder="Örn: Yeni Dönem Başarı Kampanyası",
+        )
+    )
+    samples["campaign_topic"] = name[:80]
+    fields.append(
+        CustomTemplateFieldSpec(
+            name="campaign_detail",
+            label="Alt Mesaj / Açıklama",
+            type="textarea",
+            required=False,
+            max_chars=220,
+            placeholder="Kampanyanın sunduğu temel avantajı özetleyin",
+        )
+    )
+    samples["campaign_detail"] = (
+        "Düzenli deneme analizi ve birebir rehberlik desteğiyle sınav sürecinde fark yaratın."
+    )
+    if any(kw in combined for kw in ("tarih", "sınav", "sinav", "takvim", "son gün", "son gun")):
+        fields.append(
+            CustomTemplateFieldSpec(
+                name="event_date",
+                label="Etkinlik / Sınav Tarihi",
+                type="date",
+                required=False,
+                max_chars=32,
+                placeholder="Örn: 2026-12-30",
+            )
+        )
+        samples["event_date"] = "2026-12-30"
+    if any(kw in combined for kw in ("indirim", "burs", "oran", "kontenjan", "sayı", "sayi", "%")):
+        fields.append(
+            CustomTemplateFieldSpec(
+                name="highlight_number",
+                label="Öne Çıkan Oran / Sayı",
+                type="number",
+                required=False,
+                max_chars=20,
+                placeholder="Örn: 50",
+            )
+        )
+        samples["highlight_number"] = 50
+    return fields, samples
+
+
+def _build_deterministic_recipe(
+    *,
+    name: str,
+    fmt: CustomFormat,
+    engine_preference: CustomEnginePreference,
+    brief_tr: str,
+    lock_brand_palette: bool,
+    footer_style: FooterStyle,
+    style_reference_ids: list[str],
+    templates_dir: Path | None = None,
+) -> CustomTemplateRecipe:
+    engine_mode, rationale = _choose_engine_mode_from_brief(
+        fmt, engine_preference, brief_tr, name
+    )
+    highlight = _infer_headline_highlight(brief_tr)
+    art_preset = _infer_art_preset(brief_tr, name)
+    fields, samples = _infer_fields_and_samples(
+        name=name, fmt=fmt, engine_mode=engine_mode, brief_tr=brief_tr
+    )
+
+    preset_obj = None
+    try:
+        preset_obj = art_direction_service.get_art_direction_preset(
+            art_preset, templates_dir=templates_dir
+        )
+    except art_direction_service.ArtDirectionRegistryError:
+        try:
+            preset_obj = art_direction_service.get_art_direction_preset(art_preset)
+        except art_direction_service.ArtDirectionRegistryError:
+            preset_obj = None
+    preset_en = (
+        preset_obj.prompt_directive_en
+        if preset_obj is not None
+        else "Electric royal blue (#001CA8) and crisp white (#FFFFFF) Turkish education poster."
+    )
+    palette_en = (
+        "Locked to corporate Final VIP palette (#001CA8 electric blue, #E30613 flag red, #FFDE00 yellow, #FFFFFF white)."
+        if lock_brand_palette
+        else "Flexible balanced palette harmonious with studio brand identity."
+    )
+    art_direction_tr = (
+        f"{brief_tr} — Alt %14 ortalanmış şube imza alanı temiz bırakılır."
+    )[:1200]
+    art_direction_en = (
+        f"{preset_en} {palette_en} Leave bottom 14% center uncluttered for branch lockup."
+    )[:1200]
+
+    overlay_defaults = ReelOverlayDefaults()
+    lowered_brief = _tr_lower(brief_tr)
+    if fmt == "REELS":
+        if "sarı" in lowered_brief or "sari" in lowered_brief:
+            overlay_defaults.theme_variant = "yellow"
+        elif "açık" in lowered_brief or "acik" in lowered_brief or "beyaz" in lowered_brief:
+            overlay_defaults.theme_variant = "light"
+        if "çerçeve" in lowered_brief or "cerceve" in lowered_brief or "şerit" in lowered_brief:
+            overlay_defaults.overlay_style = "frame_band"
+        elif "sade" in lowered_brief or "minimal" in lowered_brief:
+            overlay_defaults.overlay_style = "minimal_bottom"
+
+    return CustomTemplateRecipe(
+        schema_version=1,
+        format=fmt,
+        engine_mode=engine_mode,
+        engine_rationale_tr=rationale,
+        headline_highlight=highlight,
+        footer_style=footer_style,
+        lock_brand_palette=lock_brand_palette,
+        style_reference_ids=style_reference_ids,
+        art_preset=art_preset,
+        art_direction_tr=art_direction_tr,
+        art_direction_en=art_direction_en,
+        fields=fields,
+        sample_values=samples,
+        overlay_defaults=overlay_defaults,
+    )
+
+
+def _apply_deterministic_revision(
+    base_recipe: CustomTemplateRecipe,
+    revision_note: str,
+) -> CustomTemplateRecipe:
+    note = re.sub(r"\s+", " ", str(revision_note or "")).strip()
+    if not note:
+        return base_recipe
+
+    lowered = _tr_lower(note)
+    updated_data = copy.deepcopy(base_recipe.model_dump(mode="json"))
+    fields_list: list[dict[str, Any]] = list(updated_data.get("fields") or [])
+    samples: dict[str, Any] = dict(updated_data.get("sample_values") or {})
+    existing_names = {str(f.get("name") or "") for f in fields_list}
+
+    # 1. Başlık vurgu şeridi revizeleri
+    if any(kw in lowered for kw in ("vurgusuz", "şeridi kaldır", "seridi kaldir", "şerit yok", "serit yok")):
+        updated_data["headline_highlight"] = "none"
+    elif any(kw in lowered for kw in ("kırmızı", "kirmizi")):
+        updated_data["headline_highlight"] = "red_strip"
+    elif any(kw in lowered for kw in ("sarı", "sari")):
+        updated_data["headline_highlight"] = "yellow_strip"
+
+    # 2. Post motor geçişleri
+    if updated_data["format"] == "POST":
+        if any(kw in lowered for kw in ("yapılandırılmış kart", "yapilandirilmis kart", "liste kart", "madde kart")):
+            updated_data["engine_mode"] = "structured_card"
+            updated_data["engine_rationale_tr"] = (
+                "Revize notu doğrultusunda yapılandırılmış kart motoruna geçildi."
+            )
+        elif any(kw in lowered for kw in ("tam sanat", "komple ai", "full art")):
+            updated_data["engine_mode"] = "ai_full_art"
+            updated_data["engine_rationale_tr"] = (
+                "Revize notu doğrultusunda tam sanat motoruna (ai_full_art) geçildi."
+            )
+        elif any(kw in lowered for kw in ("vision", "serbest tuval")):
+            updated_data["engine_mode"] = "vision_layout"
+            updated_data["engine_rationale_tr"] = (
+                "Revize notu doğrultusunda serbest tuval motoruna (vision_layout) geçildi."
+            )
+
+    # 3. Alt imza stili
+    if any(kw in lowered for kw in ("ortalanmış", "ortalanmis", "amblem")):
+        updated_data["footer_style"] = "centered_emblem"
+    elif any(kw in lowered for kw in ("dolu bant", "solid")):
+        updated_data["footer_style"] = "solid_bar"
+    elif any(kw in lowered for kw in ("hap", "pill")):
+        updated_data["footer_style"] = "floating_pill"
+    elif any(kw in lowered for kw in ("şeffaf", "seffaf")):
+        updated_data["footer_style"] = "minimal_transparent"
+
+    # 4. Marka renk kilidi
+    if any(kw in lowered for kw in ("renk kilidini aç", "renk kilidi kapalı", "serbest renk")):
+        updated_data["lock_brand_palette"] = False
+    elif "renk kilidi" in lowered and ("açık" in lowered or "acik" in lowered or "etkin" in lowered):
+        updated_data["lock_brand_palette"] = True
+
+    # 5. Alan ekleme revizeleri
+    if ("tarih" in lowered) and ("ekle" in lowered or "alan" in lowered):
+        if "event_date" not in existing_names and len(fields_list) < 12:
+            fields_list.append(
+                {
+                    "name": "event_date",
+                    "label": "Tarih",
+                    "type": "date",
+                    "required": False,
+                    "max_chars": 32,
+                    "placeholder": "Örn: 2026-12-30",
+                }
+            )
+            samples.setdefault("event_date", "2026-12-30")
+    if ("liste" in lowered or "madde" in lowered) and ("ekle" in lowered or "alan" in lowered):
+        if "extra_items" not in existing_names and len(fields_list) < 12:
+            fields_list.append(
+                {
+                    "name": "extra_items",
+                    "label": "Maddeler",
+                    "type": "list",
+                    "required": False,
+                    "max_chars": 400,
+                    "placeholder": "Her satıra bir madde yazın",
+                }
+            )
+            samples.setdefault("extra_items", ["Örnek Madde 1", "Örnek Madde 2"])
+    if ("sayı" in lowered or "sayi" in lowered or "kontenjan" in lowered) and (
+        "ekle" in lowered or "alan" in lowered
+    ):
+        if "target_number" not in existing_names and len(fields_list) < 12:
+            fields_list.append(
+                {
+                    "name": "target_number",
+                    "label": "Kontenjan / Sayı",
+                    "type": "number",
+                    "required": False,
+                    "max_chars": 20,
+                    "placeholder": "Örn: 30",
+                }
+            )
+            samples.setdefault("target_number", 30)
+
+    updated_data["fields"] = fields_list
+    updated_data["sample_values"] = samples
+
+    existing_dir_tr = str(updated_data.get("art_direction_tr") or "").strip()
+    revision_suffix = f"Revize: {note}"
+    if revision_suffix not in existing_dir_tr:
+        combined_tr = f"{existing_dir_tr} | {revision_suffix}".strip(" |")
+        updated_data["art_direction_tr"] = combined_tr[:1200]
+
+    existing_dir_en = str(updated_data.get("art_direction_en") or "").strip()
+    combined_en = f"{existing_dir_en} Revision instruction (TR): {note}".strip()
+    updated_data["art_direction_en"] = combined_en[:1200]
+
+    return CustomTemplateRecipe.model_validate(updated_data)
+
+
+def _design_with_gemini(
+    *,
+    name: str,
+    fmt: CustomFormat,
+    engine_preference: CustomEnginePreference,
+    brief_tr: str,
+    lock_brand_palette: bool,
+    footer_style: FooterStyle,
+    style_reference_ids: list[str],
+    current_recipe: CustomTemplateRecipe | None,
+    revision_note: str | None,
+    settings: Settings,
+    client: Any | None,
+    style_references_dir: Path | None,
+    templates_dir: Path | None,
+) -> CustomTemplateRecipe:
+    from google.genai import types
+
+    active_client = client or google_ai_service.create_genai_client(settings)
+    text_model = (settings.gemini_text_model or "gemini-2.5-flash").strip()
+
+    brand_dna = art_direction_service.load_brand_dna(templates_dir=templates_dir)
+    brand_dna_summary = (
+        json.dumps(brand_dna, ensure_ascii=False)
+        if lock_brand_palette and brand_dna
+        else "Marka Renk Kilidi kapalı; ancak yüksek kontrast ve okunaklılık korunmalıdır."
+    )
+
+    ref_items = _load_existing_style_references_safe(
+        style_reference_ids,
+        style_references_dir=style_references_dir,
+    )
+    ref_parts: list[Any] = []
+    for item in ref_items:
+        raw_bytes = item.get("bytes")
+        if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+            ref_parts.append(
+                types.Part.from_bytes(
+                    data=bytes(raw_bytes),
+                    mime_type=str(item.get("mime_type") or "image/jpeg"),
+                )
+            )
+
+    allowed_modes = (
+        sorted(_REELS_ENGINE_MODES) if fmt == "REELS" else sorted(_POST_ENGINE_MODES)
+    )
+    system_instruction = (
+        "Sen Final VIP Eğitim Kurumları için sosyal medya şablon mimarısın. "
+        "Görevin kullanıcının Türkçe tarifinden yapılandırılmış `CustomTemplateRecipe` JSON üretmektir. "
+        f"Format: '{fmt}'. İzin verilen engine_mode değerleri: {allowed_modes}. "
+        "Sabit marka alanları (display_name, phone, phone_primary, logo_path, primary_color, secondary_color, "
+        "address, application_url, brand_tagline vb.) ASLA `fields` içine konulmaz; bunlar SQLite'tan gelir. "
+        "Desteklenen alan tipleri: text, textarea, list, number, date. "
+        f"Marka Görsel DNA kuralı: {brand_dna_summary}. "
+        "Yalnızca geçerli JSON döndür."
+    )
+
+    user_payload: dict[str, Any] = {
+        "template_name": name,
+        "format": fmt,
+        "engine_preference": engine_preference,
+        "brief_tr": brief_tr,
+        "lock_brand_palette": lock_brand_palette,
+        "footer_style": footer_style,
+        "style_reference_ids": style_reference_ids,
+    }
+    if current_recipe is not None:
+        user_payload["current_recipe"] = current_recipe.model_dump(mode="json")
+    if revision_note and revision_note.strip():
+        user_payload["revision_note"] = revision_note.strip()
+
+    prompt_text = json.dumps(user_payload, ensure_ascii=False)
+    contents: Any = [*ref_parts, prompt_text] if ref_parts else prompt_text
+    sanitized_schema = _sanitize_gemini_schema(CustomTemplateRecipe.model_json_schema())
+    props_map = sanitized_schema.get("properties")
+    if isinstance(props_map, dict) and "sample_values" in props_map:
+        props_map["sample_values"] = {
+            "type": "string",
+            "description": "JSON object string mapping field names to realistic Turkish sample values.",
+        }
+
+    response = active_client.models.generate_content(
+        model=text_model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=sanitized_schema,
+            temperature=0.35,
+        ),
+    )
+
+    raw_text = getattr(response, "text", None)
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValueError("Gemini yanıtında geçerli JSON metni bulunamadı.")
+
+    cleaned_json = _CODE_FENCE_RE.sub("", raw_text.strip()).strip()
+    decoded = json.loads(cleaned_json)
+    if not isinstance(decoded, dict):
+        raise ValueError("Gemini yanıtı JSON nesnesi olmalıdır.")
+
+    raw_samples = decoded.get("sample_values")
+    if isinstance(raw_samples, str):
+        stripped_samples = raw_samples.strip()
+        if stripped_samples:
+            try:
+                parsed_samples = json.loads(stripped_samples)
+                decoded["sample_values"] = parsed_samples if isinstance(parsed_samples, dict) else {}
+            except json.JSONDecodeError:
+                decoded["sample_values"] = {}
+        else:
+            decoded["sample_values"] = {}
+    elif not isinstance(raw_samples, dict):
+        decoded["sample_values"] = {}
+
+    # İstemci tarafından sabitlenen uyumluluk kurallarını güvenceye al
+    decoded["schema_version"] = 1
+    decoded["format"] = fmt
+    if engine_preference != "auto":
+        decoded["engine_mode"] = engine_preference
+    elif fmt == "REELS":
+        decoded["engine_mode"] = "video_overlay"
+    decoded["style_reference_ids"] = style_reference_ids
+    if current_recipe is None:
+        decoded["lock_brand_palette"] = lock_brand_palette
+        decoded["footer_style"] = footer_style
+
+    return CustomTemplateRecipe.model_validate(decoded)
+
+
+def design_template_draft(
+    *,
+    name: str,
+    format: CustomFormat = "POST",
+    engine_preference: CustomEnginePreference = "auto",
+    brief_tr: str,
+    lock_brand_palette: bool = True,
+    footer_style: FooterStyle = "centered_emblem",
+    style_reference_ids: Iterable[str] = (),
+    current_recipe: CustomTemplateRecipe | Mapping[str, Any] | None = None,
+    revision_note: str | None = None,
+    existing_codes: Iterable[str] | None = None,
+    settings: Settings | None = None,
+    client: Any | None = None,
+    style_references_dir: Path | None = None,
+    templates_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Türkçe tariften AI veya deterministik mock destekli özel şablon reçete taslağı üretir."""
+    clean_name = _validate_template_name(name)
+    clean_brief = _validate_brief_tr(brief_tr)
+    _validate_format_and_engine_preference(format, engine_preference)
+    clean_refs = _validate_style_reference_ids_input(style_reference_ids)
+
+    parsed_current: CustomTemplateRecipe | None = None
+    if current_recipe is not None:
+        try:
+            parsed_current = (
+                current_recipe
+                if isinstance(current_recipe, CustomTemplateRecipe)
+                else CustomTemplateRecipe.model_validate(dict(current_recipe))
+            )
+        except ValidationError as exc:
+            raise CustomTemplateValidationError(f"Mevcut reçete geçersiz: {exc}") from exc
+
+    active_settings = settings or get_settings()
+    provider_name = active_settings.llm_provider
+    fallback_used = False
+    fallback_reason: str | None = None
+
+    if parsed_current is not None and revision_note and revision_note.strip():
+        deterministic_recipe = _apply_deterministic_revision(
+            parsed_current, revision_note.strip()
+        )
+    elif parsed_current is not None:
+        deterministic_recipe = parsed_current
+    else:
+        deterministic_recipe = _build_deterministic_recipe(
+            name=clean_name,
+            fmt=format,
+            engine_preference=engine_preference,
+            brief_tr=clean_brief,
+            lock_brand_palette=lock_brand_palette,
+            footer_style=footer_style,
+            style_reference_ids=clean_refs,
+            templates_dir=templates_dir,
+        )
+
+    final_recipe = deterministic_recipe
+    if provider_name == "gemini":
+        try:
+            final_recipe = _design_with_gemini(
+                name=clean_name,
+                fmt=format,
+                engine_preference=engine_preference,
+                brief_tr=clean_brief,
+                lock_brand_palette=lock_brand_palette,
+                footer_style=footer_style,
+                style_reference_ids=clean_refs,
+                current_recipe=parsed_current,
+                revision_note=revision_note,
+                settings=active_settings,
+                client=client,
+                style_references_dir=style_references_dir,
+                templates_dir=templates_dir,
+            )
+        except Exception as exc:
+            fallback_used = True
+            fallback_reason = str(exc)[:280]
+            final_recipe = deterministic_recipe
+
+    suggested_code = slugify_custom_code(clean_name, existing_codes=existing_codes)
+    render_engine = "BrandedReelVideo" if final_recipe.format == "REELS" else "AgencyPosterPost"
+    return {
+        "ok": True,
+        "provider": provider_name,
+        "fallback_used": fallback_used,
+        "fallback_reason": fallback_reason,
+        "suggested_code": suggested_code,
+        "render_engine": render_engine,
+        "recipe": final_recipe.model_dump(mode="json"),
+    }
+
+
+def _atomic_write_bytes(target_path: Path, payload: bytes) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target_path.parent,
+            prefix=".custom_tpl_tmp_",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(payload)
+            tmp_file.flush()
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def resolve_custom_preview_path(
+    filename: str,
+    *,
+    custom_previews_dir: Path | None = None,
+    must_exist: bool = True,
+) -> Path:
+    """`data/tmp/custom_template_previews/` için katı path-traversal korumalı dosya yolu çözer."""
+    raw = str(filename or "").strip()
+    if (
+        not raw
+        or "\x00" in raw
+        or "/" in raw
+        or "\\" in raw
+        or ".." in raw
+        or not _PREVIEW_FILENAME_RE.match(raw)
+    ):
+        raise CustomTemplatePreviewForbiddenError("Yetkisiz özel şablon önizleme dosya yolu.")
+
+    root = Path(
+        custom_previews_dir
+        if custom_previews_dir is not None
+        else app_config.CUSTOM_TEMPLATE_PREVIEWS_DIR
+    ).resolve()
+    candidate = (root / raw).resolve()
+    if not candidate.is_relative_to(root) or candidate.parent != root:
+        raise CustomTemplatePreviewForbiddenError("Yetkisiz özel şablon önizleme dosya yolu.")
+
+    if must_exist and not candidate.is_file():
+        raise CustomTemplatePreviewNotFoundError(
+            f"Özel şablon prova görseli bulunamadı: '{raw}'."
+        )
+    return candidate
+
+
+def _load_tr_font(size: int, *, bold: bool = False) -> Any:
+    candidates = (
+        [
+            "C:/Windows/Fonts/segoeuib.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+            "C:/Windows/Fonts/calibrib.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]
+        if bold
+        else [
+            "C:/Windows/Fonts/segoeui.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/calibri.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    )
+    for font_path in candidates:
+        if Path(font_path).is_file():
+            try:
+                return ImageFont.truetype(font_path, size)
+            except OSError:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _wrap_text_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: Any,
+    max_width: int,
+    *,
+    max_lines: int = 4,
+) -> list[str]:
+    words = re.sub(r"\s+", " ", str(text or "")).strip().split(" ")
+    words = [w for w in words if w]
+    if not words:
+        return []
+    lines: list[str] = []
+    current = words[0]
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+            if len(lines) >= max_lines:
+                break
+    if len(lines) < max_lines and current:
+        lines.append(current)
+    return lines[:max_lines]
+
+
+def _pick_sample_branch_for_proof(conn: sqlite3.Connection | None) -> BranchAccount:
+    if conn is not None:
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM branch_accounts
+                WHERE is_active = 1
+                ORDER BY id ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM branch_accounts ORDER BY id ASC LIMIT 1"
+                ).fetchone()
+            if row is not None:
+                return BranchAccount.from_row(row)
+        except sqlite3.Error:
+            pass
+    now = datetime.now(timezone.utc)
+    return BranchAccount(
+        id=0,
+        slug="ornek-sube",
+        handle="finalvipkurs",
+        display_name="Final VIP Kurs Örnek Şube",
+        city="Ankara",
+        district="Çankaya",
+        phone="0312 000 00 00",
+        phone_primary="0312 000 00 00",
+        brand_tagline="final eğitim kurumları",
+        primary_color="#001CA8",
+        secondary_color="#FFDE00",
+        font_family="Inter",
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _extract_proof_copy(
+    recipe: CustomTemplateRecipe,
+    sample_values: Mapping[str, Any],
+    name: str,
+) -> tuple[str, str, list[str]]:
+    merged: dict[str, Any] = {**dict(recipe.sample_values), **dict(sample_values)}
+    headline_text = ""
+    subtext_text = ""
+    list_items: list[str] = []
+
+    for key in ("headline", "shared_headline", "campaign_topic", "campaign_title", "overlay_title"):
+        raw = merged.get(key)
+        if isinstance(raw, str) and raw.strip():
+            headline_text = raw.strip()
+            break
+
+    for field in recipe.fields:
+        val = merged.get(field.name)
+        if val is None:
+            continue
+        if field.type == "list":
+            if isinstance(val, list):
+                list_items.extend(str(item).strip() for item in val if str(item).strip())
+            elif isinstance(val, str):
+                list_items.extend(line.strip() for line in val.splitlines() if line.strip())
+        elif not headline_text and field.type == "text" and str(val).strip():
+            headline_text = str(val).strip()
+        elif not subtext_text and field.type in ("textarea", "text") and str(val).strip():
+            cand = str(val).strip()
+            if cand != headline_text:
+                subtext_text = cand
+
+    for extra_key in ("bullet_list", "rows"):
+        if list_items:
+            break
+        raw = merged.get(extra_key)
+        if isinstance(raw, list):
+            list_items.extend(str(item).strip() for item in raw if str(item).strip())
+        elif isinstance(raw, str) and raw.strip():
+            list_items.extend(line.strip() for line in raw.splitlines() if line.strip())
+
+    if not headline_text:
+        headline_text = name.strip() or "Özel Şablon Örneği"
+    if not subtext_text:
+        subtext_text = "Birebir rehberlik ve planlı çalışma sistemiyle hedeflerine ulaş."
+    return headline_text, subtext_text, list_items[:6]
+
+
+def _composite_centered_emblem_signature(
+    img: Image.Image,
+    branch: BranchAccount,
+    *,
+    is_light_bg: bool = False,
+    base_dir: Path | None = None,
+) -> Image.Image:
+    """Görselin alt %14 bandına deterministik `centered_emblem` şube imza kompoziti uygular."""
+    width, height = img.size
+    canvas = img.convert("RGBA")
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ov_draw = ImageDraw.Draw(overlay)
+
+    band_top = int(height * 0.855)
+    # Alt %14 okunabilirlik degrade bandı
+    for y in range(band_top, height):
+        progress = (y - band_top) / max(1, height - band_top)
+        alpha = int(170 * progress) if not is_light_bg else int(120 * progress)
+        fill = (248, 250, 252, alpha) if is_light_bg else (4, 14, 52, alpha)
+        ov_draw.line([(0, y), (width, y)], fill=fill)
+    canvas = Image.alpha_composite(canvas, overlay)
+
+    draw = ImageDraw.Draw(canvas)
+    center_x = width // 2
+
+    # Logo yerleştirme (varsa dosya sisteminden yükle)
+    raw_logo = (
+        branch.logo_dark_path if (is_light_bg and branch.logo_dark_path) else branch.logo_path
+    ) or branch.logo_path
+    logo_bottom_y = band_top + 18
+    if raw_logo and str(raw_logo).strip():
+        cand = Path(str(raw_logo).strip())
+        if not cand.is_absolute() and base_dir is not None:
+            cand = base_dir / cand
+        if cand.is_file():
+            try:
+                with Image.open(cand) as logo_img:
+                    rgba_logo = logo_img.convert("RGBA")
+                    target_h = 54 if height <= 1400 else 64
+                    ratio = target_h / max(1, rgba_logo.height)
+                    target_w = max(1, min(260, int(rgba_logo.width * ratio)))
+                    resized = rgba_logo.resize((target_w, target_h), Image.Resampling.LANCZOS)
+                    paste_x = center_x - (target_w // 2)
+                    paste_y = band_top + 10
+                    canvas.paste(resized, (paste_x, paste_y), resized)
+                    logo_bottom_y = paste_y + target_h + 6
+            except (UnidentifiedImageError, OSError, ValueError):
+                pass
+
+    text_color = (7, 26, 82, 255) if is_light_bg else (255, 255, 255, 255)
+    eyebrow_color = (7, 26, 82, 225) if is_light_bg else (255, 222, 0, 245)
+
+    eyebrow = (branch.brand_tagline or "final eğitim kurumları").strip()
+    eyebrow_font = _load_tr_font(20, bold=False)
+    eb_box = draw.textbbox((0, 0), eyebrow, font=eyebrow_font)
+    eb_w = eb_box[2] - eb_box[0]
+    eb_y = max(band_top + 18, logo_bottom_y)
+    draw.text((center_x - eb_w // 2, eb_y), eyebrow, font=eyebrow_font, fill=eyebrow_color)
+
+    branch_font = _load_tr_font(28, bold=True)
+    b_name = (branch.display_name or "Final VIP Kurs").strip()
+    b_box = draw.textbbox((0, 0), b_name, font=branch_font)
+    b_w = b_box[2] - b_box[0]
+    b_y = eb_y + (eb_box[3] - eb_box[1]) + 6
+    draw.text((center_x - b_w // 2, b_y), b_name, font=branch_font, fill=text_color)
+
+    return canvas.convert("RGB")
+
+
+def _draw_headline_with_highlight(
+    draw: ImageDraw.ImageDraw,
+    lines: list[str],
+    *,
+    x: int,
+    y: int,
+    font: Any,
+    highlight: HeadlineHighlight,
+    default_text_color: tuple[int, int, int],
+) -> int:
+    curr_y = y
+    for line in lines:
+        bbox = draw.textbbox((0, 0), line, font=font)
+        line_w = bbox[2] - bbox[0]
+        line_h = bbox[3] - bbox[1]
+        pad_x = 18
+        pad_y = 8
+        if highlight == "red_strip":
+            draw.rectangle(
+                [x - 4, curr_y, x + line_w + pad_x * 2, curr_y + line_h + pad_y * 2],
+                fill=(227, 6, 19),
+            )
+            draw.text((x + pad_x - 4, curr_y + pad_y - bbox[1]), line, font=font, fill=(255, 255, 255))
+            curr_y += line_h + pad_y * 2 + 12
+        elif highlight == "yellow_strip":
+            draw.rectangle(
+                [x - 4, curr_y, x + line_w + pad_x * 2, curr_y + line_h + pad_y * 2],
+                fill=(255, 222, 0),
+            )
+            draw.text((x + pad_x - 4, curr_y + pad_y - bbox[1]), line, font=font, fill=(0, 28, 168))
+            curr_y += line_h + pad_y * 2 + 12
+        else:
+            draw.text((x, curr_y - bbox[1]), line, font=font, fill=default_text_color)
+            curr_y += line_h + 16
+    return curr_y
+
+
+def _render_local_pillow_proof(
+    recipe: CustomTemplateRecipe,
+    *,
+    name: str,
+    sample_values: Mapping[str, Any],
+    branch: BranchAccount,
+    base_dir: Path | None = None,
+) -> tuple[bytes, int, int]:
+    width, height = (1080, 1920) if recipe.format == "REELS" else (1080, 1350)
+    is_light_bg = (
+        recipe.art_preset == "white_notebook_collage"
+        or (recipe.format == "REELS" and recipe.overlay_defaults.theme_variant == "light")
+    )
+    is_yellow_bg = recipe.format == "REELS" and recipe.overlay_defaults.theme_variant == "yellow"
+
+    if is_light_bg:
+        top_rgb, bot_rgb = (255, 255, 255), (240, 244, 250)
+        text_rgb = (0, 28, 168)
+        sub_rgb = (30, 41, 59)
+    elif is_yellow_bg:
+        top_rgb, bot_rgb = (255, 222, 0), (242, 194, 0)
+        text_rgb = (7, 26, 82)
+        sub_rgb = (15, 23, 42)
+    else:
+        top_rgb, bot_rgb = (0, 34, 184), (7, 26, 82)
+        text_rgb = (255, 255, 255)
+        sub_rgb = (226, 232, 240)
+
+    img = Image.new("RGB", (width, height), top_rgb)
+    draw = ImageDraw.Draw(img)
+    for y in range(height):
+        t = y / max(1, height - 1)
+        r = int(top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * t)
+        g = int(top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * t)
+        b = int(top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * t)
+        draw.line([(0, y), (width, y)], fill=(r, g, b))
+
+    headline_text, subtext_text, list_items = _extract_proof_copy(recipe, sample_values, name)
+    margin_x = 76
+    usable_w = width - (margin_x * 2)
+
+    badge_font = _load_tr_font(22, bold=True)
+    badge_label = f"{'9:16 REELS' if recipe.format == 'REELS' else '4:5 POST'} • {recipe.engine_mode.upper()}"
+    badge_y = 225 if recipe.format == "REELS" else 76
+    b_box = draw.textbbox((0, 0), badge_label, font=badge_font)
+    draw.rectangle(
+        [margin_x, badge_y, margin_x + (b_box[2] - b_box[0]) + 32, badge_y + 46],
+        fill=(227, 6, 19),
+    )
+    draw.text((margin_x + 16, badge_y + 10), badge_label, font=badge_font, fill=(255, 255, 255))
+
+    head_font = _load_tr_font(62 if recipe.format == "POST" else 56, bold=True)
+    head_lines = _wrap_text_to_width(draw, headline_text, head_font, usable_w - 36, max_lines=3)
+    next_y = _draw_headline_with_highlight(
+        draw,
+        head_lines,
+        x=margin_x,
+        y=badge_y + 80,
+        font=head_font,
+        highlight=recipe.headline_highlight,
+        default_text_color=text_rgb,
+    )
+
+    sub_font = _load_tr_font(28, bold=False)
+    sub_lines = _wrap_text_to_width(draw, subtext_text, sub_font, usable_w, max_lines=3)
+    curr_y = next_y + 16
+    for sline in sub_lines:
+        draw.text((margin_x, curr_y), sline, font=sub_font, fill=sub_rgb)
+        curr_y += 38
+
+    if recipe.engine_mode == "structured_card":
+        rows_to_draw = list_items or [
+            "1. Haftalık düzenli konu ve soru çözüm programı",
+            "2. Birebir rehberlik ve deneme analiz seansları",
+            "3. Türkiye geneli ölçme değerlendirme sınavları",
+        ]
+        card_y = max(curr_y + 34, 480)
+        row_font = _load_tr_font(26, bold=True)
+        safe_bottom_limit = int(height * 0.83)
+        for idx, item in enumerate(rows_to_draw[:6], start=1):
+            if card_y + 86 > safe_bottom_limit:
+                break
+            card_fill = (255, 255, 255) if not is_light_bg else (239, 246, 255)
+            draw.rounded_rectangle(
+                [margin_x, card_y, width - margin_x, card_y + 74],
+                radius=14,
+                fill=card_fill,
+                outline=(255, 222, 0) if not is_light_bg else (0, 28, 168),
+                width=2,
+            )
+            draw.rectangle([margin_x, card_y, margin_x + 12, card_y + 74], fill=(227, 6, 19))
+            row_label = item if len(item) <= 58 else item[:55] + "..."
+            draw.text(
+                (margin_x + 32, card_y + 20),
+                f"{idx}. {row_label}",
+                font=row_font,
+                fill=(7, 26, 82),
+            )
+            card_y += 90
+    elif recipe.format == "REELS":
+        frame_top = max(curr_y + 40, 620)
+        frame_bottom = height - 450
+        draw.rounded_rectangle(
+            [margin_x, frame_top, width - margin_x, frame_bottom],
+            radius=24,
+            outline=(255, 222, 0),
+            width=4,
+        )
+        center_font = _load_tr_font(30, bold=True)
+        msg = f"Video Giydirme Alanı ({recipe.overlay_defaults.overlay_style})"
+        mbox = draw.textbbox((0, 0), msg, font=center_font)
+        draw.text(
+            ((width - (mbox[2] - mbox[0])) // 2, (frame_top + frame_bottom) // 2 - 18),
+            msg,
+            font=center_font,
+            fill=text_rgb,
+        )
+
+    composited = _composite_centered_emblem_signature(
+        img, branch, is_light_bg=is_light_bg, base_dir=base_dir
+    )
+    from io import BytesIO
+
+    buf = BytesIO()
+    composited.save(buf, format="JPEG", quality=92)
+    return buf.getvalue(), width, height
+
+
+def _composite_live_ai_proof(
+    raw_png_bytes: bytes,
+    recipe: CustomTemplateRecipe,
+    *,
+    name: str,
+    sample_values: Mapping[str, Any],
+    branch: BranchAccount,
+    base_dir: Path | None = None,
+) -> tuple[bytes, int, int]:
+    """Canlı AI görselini 1080×1350 profiline oturtup alt %14 `centered_emblem` imzasıyla birleştirir."""
+    from io import BytesIO
+
+    with Image.open(BytesIO(raw_png_bytes)) as src_img:
+        canvas = ImageOps.fit(
+            src_img.convert("RGB"),
+            (1080, 1350),
+            method=Image.Resampling.LANCZOS,
+        )
+
+    if recipe.engine_mode == "vision_layout":
+        headline_text, subtext_text, _ = _extract_proof_copy(recipe, sample_values, name)
+        rgba = canvas.convert("RGBA")
+        scrim = Image.new("RGBA", (1080, 1350), (0, 0, 0, 0))
+        scrim_draw = ImageDraw.Draw(scrim)
+        for y in range(0, 560):
+            alpha = int(165 * (1.0 - y / 560.0))
+            scrim_draw.line([(0, y), (1080, y)], fill=(4, 14, 52, alpha))
+        canvas = Image.alpha_composite(rgba, scrim).convert("RGB")
+        draw = ImageDraw.Draw(canvas)
+        head_font = _load_tr_font(62, bold=True)
+        head_lines = _wrap_text_to_width(draw, headline_text, head_font, 900, max_lines=3)
+        next_y = _draw_headline_with_highlight(
+            draw,
+            head_lines,
+            x=76,
+            y=92,
+            font=head_font,
+            highlight=recipe.headline_highlight,
+            default_text_color=(255, 255, 255),
+        )
+        sub_font = _load_tr_font(28, bold=False)
+        sub_lines = _wrap_text_to_width(draw, subtext_text, sub_font, 920, max_lines=2)
+        curr_y = next_y + 14
+        for sline in sub_lines:
+            draw.text((76, curr_y), sline, font=sub_font, fill=(241, 245, 249))
+            curr_y += 38
+
+    # Hem ai_full_art hem vision_layout canlı provaları 1080x1350 + alt %14 centered_emblem kompozitinden geçer (C1)
+    composited = _composite_centered_emblem_signature(
+        canvas, branch, is_light_bg=False, base_dir=base_dir
+    )
+    out = BytesIO()
+    composited.save(out, format="JPEG", quality=92)
+    return out.getvalue(), 1080, 1350
+
+
+def generate_recipe_proof_preview(
+    *,
+    name: str = "Özel Şablon",
+    brief_tr: str = "",
+    recipe: CustomTemplateRecipe | Mapping[str, Any],
+    sample_values: Mapping[str, Any] | None = None,
+    revision_note: str | None = None,
+    conn: sqlite3.Connection | None = None,
+    settings: Settings | None = None,
+    client: Any | None = None,
+    custom_previews_dir: Path | None = None,
+    ai_drafts_dir: Path | None = None,
+    style_references_dir: Path | None = None,
+    templates_dir: Path | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Reçete için Q2→B ayrımına göre canlı AI veya $0 yerel deterministik örnek prova üretir."""
+    try:
+        active_recipe = (
+            recipe
+            if isinstance(recipe, CustomTemplateRecipe)
+            else CustomTemplateRecipe.model_validate(dict(recipe))
+        )
+    except ValidationError as exc:
+        raise CustomTemplateValidationError(f"Geçersiz şablon reçetesi: {exc}") from exc
+
+    active_settings = settings or get_settings()
+    clean_name = str(name or "").strip() or "Özel Şablon"
+    clean_brief = str(brief_tr or "").strip() or active_recipe.art_direction_tr or clean_name
+    fallback_used = False
+    fallback_reason: str | None = None
+
+    if revision_note and revision_note.strip():
+        if len(clean_brief) < 5:
+            clean_brief = f"{clean_name} şablon tarifi"
+        draft_res = design_template_draft(
+            name=clean_name,
+            format=active_recipe.format,
+            engine_preference=active_recipe.engine_mode,
+            brief_tr=clean_brief,
+            lock_brand_palette=active_recipe.lock_brand_palette,
+            footer_style=active_recipe.footer_style,
+            style_reference_ids=active_recipe.style_reference_ids,
+            current_recipe=active_recipe,
+            revision_note=revision_note.strip(),
+            settings=active_settings,
+            client=client,
+            style_references_dir=style_references_dir,
+            templates_dir=templates_dir,
+        )
+        active_recipe = CustomTemplateRecipe.model_validate(draft_res["recipe"])
+        if draft_res.get("fallback_used"):
+            fallback_used = True
+            fallback_reason = draft_res.get("fallback_reason")
+
+    merged_samples: dict[str, Any] = {
+        **dict(active_recipe.sample_values),
+        **dict(sample_values or {}),
+    }
+    branch = _pick_sample_branch_for_proof(conn)
+    use_live_ai = (
+        active_settings.llm_provider == "gemini"
+        and active_recipe.engine_mode in ("ai_full_art", "vision_layout")
+    )
+
+    proof_bytes: bytes
+    out_w: int
+    out_h: int
+    proof_source: str
+
+    if use_live_ai:
+        try:
+            headline_text, subtext_text, _ = _extract_proof_copy(
+                active_recipe, merged_samples, clean_name
+            )
+            valid_ref_items = _load_existing_style_references_safe(
+                active_recipe.style_reference_ids,
+                style_references_dir=style_references_dir,
+            )
+            valid_ref_ids = [
+                str(item["id"]) for item in valid_ref_items if item.get("id")
+            ]
+            agency_mode: Literal["vision_layout", "ai_full_art"] = (
+                "ai_full_art"
+                if active_recipe.engine_mode == "ai_full_art"
+                else "vision_layout"
+            )
+            effective_templates_dir = (
+                templates_dir
+                if templates_dir is not None
+                and (Path(templates_dir) / "agency_poster_post" / "art_direction_presets.json").is_file()
+                else None
+            )
+            candidates = google_ai_service.generate_background_candidates(
+                concept_code=slugify_custom_code(clean_name),
+                layout="top_hero",
+                theme="navy",
+                user_idea_tr=active_recipe.art_direction_tr or clean_brief,
+                count=1,
+                agency_mode=agency_mode,
+                art_preset=active_recipe.art_preset,
+                headline_tr=headline_text,
+                subtext_tr=subtext_text,
+                lock_brand_palette=active_recipe.lock_brand_palette,
+                style_reference_ids=valid_ref_ids or None,
+                style_reference_items=valid_ref_items if valid_ref_items else None,
+                style_references_dir=style_references_dir,
+                media_type=MediaType.POST,
+                aspect_ratio="4:5",
+                settings=active_settings,
+                client=client,
+                drafts_dir=ai_drafts_dir,
+                templates_dir=effective_templates_dir,
+            )
+            draft_path = google_ai_service.resolve_draft_path(
+                candidates[0]["draft_id"],
+                drafts_dir=ai_drafts_dir,
+                settings=active_settings,
+                must_exist=True,
+            )
+            proof_bytes, out_w, out_h = _composite_live_ai_proof(
+                draft_path.read_bytes(),
+                active_recipe,
+                name=clean_name,
+                sample_values=merged_samples,
+                branch=branch,
+                base_dir=base_dir,
+            )
+            proof_source = "live_gemini"
+        except Exception as exc:
+            fallback_used = True
+            fallback_reason = str(exc)[:280]
+            proof_bytes, out_w, out_h = _render_local_pillow_proof(
+                active_recipe,
+                name=clean_name,
+                sample_values=merged_samples,
+                branch=branch,
+                base_dir=base_dir,
+            )
+            proof_source = "local_fallback"
+    else:
+        proof_bytes, out_w, out_h = _render_local_pillow_proof(
+            active_recipe,
+            name=clean_name,
+            sample_values=merged_samples,
+            branch=branch,
+            base_dir=base_dir,
+        )
+        proof_source = (
+            "local_mock"
+            if active_settings.llm_provider == "mock"
+            else "local_deterministic"
+        )
+
+    preview_id = f"prev_{uuid.uuid4().hex[:12]}"
+    preview_filename = f"{preview_id}.jpg"
+    target_path = resolve_custom_preview_path(
+        preview_filename,
+        custom_previews_dir=custom_previews_dir,
+        must_exist=False,
+    )
+    _atomic_write_bytes(target_path, proof_bytes)
+
+    return {
+        "ok": True,
+        "preview_id": preview_id,
+        "preview_filename": preview_filename,
+        "preview_url": f"/api/v1/templates/custom-previews/{preview_filename}",
+        "width": out_w,
+        "height": out_h,
+        "recipe": active_recipe.model_dump(mode="json"),
+        "sample_values": merged_samples,
+        "provider": active_settings.llm_provider,
+        "proof_source": proof_source,
+        "fallback_used": fallback_used,
+        "fallback_reason": fallback_reason,
+    }
+
+
+def _map_field_default(field: CustomTemplateFieldSpec) -> str | int | bool | None:
+    if field.default is None:
+        return None
+    if isinstance(field.default, list):
+        return "\n".join(str(item).strip() for item in field.default if str(item).strip())
+    if field.type == "number":
+        try:
+            return int(field.default)
+        except (ValueError, TypeError):
+            return None
+    return str(field.default)
+
+
+def build_manifest_from_recipe(
+    *,
+    code: str,
+    name: str,
+    recipe: CustomTemplateRecipe,
+    brief_tr: str = "",
+    version: str = "1.0.0",
+    activate_immediately: bool = False,
+    longest_branch_name: str | None = None,
+) -> ConceptManifest:
+    """Doğrulanmış CustomTemplateRecipe reçetesinden ConceptManifest derler ve taşma/SafeZone doğrular."""
+    media_type = MediaType.REELS if recipe.format == "REELS" else MediaType.POST
+    width, height = (1080, 1920) if media_type == MediaType.REELS else (1080, 1350)
+    duration_frames = 540 if media_type == MediaType.REELS else 1
+    composition_id = "BrandedReelVideo" if media_type == MediaType.REELS else "AgencyPosterPost"
+    safe_zone = get_default_safe_zone(media_type)
+
+    reserved_text = (
+        _REELS_RESERVED_TEXT_FIELDS
+        if media_type == MediaType.REELS
+        else _POST_RESERVED_TEXT_FIELDS
+    )
+
+    shared_fields: list[SharedFieldSpec] = []
+    seen_shared_names: set[str] = set()
+
+    for r_field in recipe.fields:
+        mapped_name = (
+            f"shared_{r_field.name}"
+            if r_field.name in reserved_text
+            else r_field.name
+        )
+        while mapped_name in seen_shared_names or mapped_name in reserved_text:
+            mapped_name = f"{mapped_name}_param"
+        seen_shared_names.add(mapped_name)
+
+        mapped_type: Literal[
+            "text",
+            "textarea",
+            "integer",
+            "date",
+            "bool",
+            "select",
+            "asset_path",
+            "asset_list",
+            "json",
+        ]
+        if r_field.type == "list":
+            mapped_type = "textarea"
+        elif r_field.type == "number":
+            mapped_type = "integer"
+        elif r_field.type == "date":
+            mapped_type = "date"
+        elif r_field.type == "textarea":
+            mapped_type = "textarea"
+        else:
+            mapped_type = "text"
+
+        shared_fields.append(
+            SharedFieldSpec(
+                name=mapped_name,
+                label=r_field.label,
+                type=mapped_type,
+                required=r_field.required,
+                max_chars=None if mapped_type in ("integer", "date") else r_field.max_chars,
+                default=_map_field_default(r_field),
+                placeholder=r_field.placeholder,
+            )
+        )
+
+    def _add_design_shared_field(spec: SharedFieldSpec) -> None:
+        if spec.name in seen_shared_names or spec.name in reserved_text:
+            return
+        seen_shared_names.add(spec.name)
+        shared_fields.append(spec)
+
+    if media_type == MediaType.POST:
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="engine_mode",
+                label="Üretim Motoru Modu",
+                type="select",
+                options=["ai_full_art", "vision_layout", "structured_card"],
+                required=False,
+                default=recipe.engine_mode,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="agency_mode",
+                label="Ajans Yerleşim Modu",
+                type="select",
+                options=["vision_layout", "ai_full_art"],
+                required=False,
+                default="ai_full_art" if recipe.engine_mode == "ai_full_art" else "vision_layout",
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="headline_highlight",
+                label="Başlık Vurgu Şeridi",
+                type="select",
+                options=["none", "red_strip", "yellow_strip"],
+                required=False,
+                default=recipe.headline_highlight,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="footer_style",
+                label="Alt İmza Stili",
+                type="select",
+                options=[
+                    "centered_emblem",
+                    "minimal_transparent",
+                    "floating_pill",
+                    "solid_bar",
+                ],
+                required=False,
+                default=recipe.footer_style,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="lock_brand_palette",
+                label="Marka Renk Kilidi",
+                type="bool",
+                required=False,
+                default=recipe.lock_brand_palette,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="art_preset",
+                label="Sanat Stili",
+                type="text",
+                required=False,
+                max_chars=64,
+                default=recipe.art_preset,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="style_reference_ids",
+                label="Stil Referansları",
+                type="text",
+                required=False,
+                max_chars=160,
+                default=",".join(recipe.style_reference_ids),
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="base_image_path",
+                label="Hazır Arka Plan / Afiş Görseli",
+                type="asset_path",
+                required=False,
+            )
+        )
+        text_fields = [
+            TextFieldSpec(
+                name="headline",
+                label="Ana Başlık",
+                type="text",
+                required=True,
+                max_chars=70,
+                max_lines=3,
+            ),
+            TextFieldSpec(
+                name="subheadline",
+                label="Alt Mesaj",
+                type="textarea",
+                required=False,
+                max_chars=140,
+                max_lines=3,
+            ),
+            TextFieldSpec(
+                name="badge_text",
+                label="Vurgu Rozeti",
+                type="text",
+                required=False,
+                max_chars=36,
+                max_lines=1,
+            ),
+        ]
+        caption_rules = CaptionRules(
+            include_contact_block=True,
+            include_address=False,
+            include_brand_tagline=True,
+            max_hashtags=6,
+            max_chars=600,
+            required=True,
+        )
+        editor_spec: EditorManifestSpec | None = EditorManifestSpec(
+            enabled=True,
+            editable_blocks=[
+                "headline",
+                "subheadline",
+                "badge_text",
+                "media_block",
+                "footer_logo",
+            ],
+            photo_orientation="portrait",
+            target_frame_width=1080,
+            target_frame_height=1350,
+        )
+    else:
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="source_video_path",
+                label="Ham Video Dosyası (.mp4, .mov, .webm)",
+                type="asset_path",
+                required=False,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="overlay_style",
+                label="Giydirme Stili",
+                type="select",
+                options=["minimal_bottom", "top_title_and_bottom", "frame_band"],
+                required=False,
+                default=recipe.overlay_defaults.overlay_style,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="include_outro",
+                label="2 sn Kapanış Kartı (Outro) Ekle",
+                type="bool",
+                required=False,
+                default=recipe.overlay_defaults.include_outro,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="keep_original_audio",
+                label="Ham Videonun Orijinal Sesini Koru",
+                type="bool",
+                required=False,
+                default=recipe.overlay_defaults.keep_original_audio,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="auto_hide_top_title",
+                label="Üst Başlığı 4 sn Sonra Gizle",
+                type="bool",
+                required=False,
+                default=recipe.overlay_defaults.auto_hide_top_title,
+            )
+        )
+        _add_design_shared_field(
+            SharedFieldSpec(
+                name="audio_path",
+                label="Ek Arka Plan Müziği (Opsiyonel)",
+                type="asset_path",
+                required=False,
+            )
+        )
+        text_fields = [
+            TextFieldSpec(
+                name="overlay_title",
+                label="Üst Konu Başlığı",
+                type="text",
+                required=True,
+                max_chars=60,
+                max_lines=2,
+            ),
+            TextFieldSpec(
+                name="caption_hook",
+                label="Açıklama Kancası",
+                type="textarea",
+                required=True,
+                max_chars=120,
+                max_lines=3,
+            ),
+        ]
+        caption_rules = CaptionRules(
+            include_contact_block=False,
+            include_address=False,
+            include_brand_tagline=True,
+            max_hashtags=5,
+            max_chars=600,
+            required=True,
+        )
+        editor_spec = None
+
+    branch_bindings = [
+        binding
+        for binding in (
+            "display_name",
+            "city",
+            "district",
+            "phone_primary",
+            "application_url",
+            "logo_path",
+            "logo_dark_path",
+            "primary_color",
+            "secondary_color",
+            "font_family",
+        )
+        if binding in ALLOWED_BRANCH_BINDINGS
+    ]
+
+    try:
+        draft_manifest = ConceptManifest(
+            code=code,
+            name=name,
+            version=version,
+            description=(brief_tr or recipe.art_direction_tr or name)[:300],
+            media_type=media_type,
+            renderer_composition_id=composition_id,
+            width=width,
+            height=height,
+            fps=30,
+            duration_frames=duration_frames,
+            safe_zone=safe_zone,
+            shared_fields=shared_fields,
+            text_fields=text_fields,
+            branch_bindings=branch_bindings,
+            caption_rules=caption_rules,
+            editor=editor_spec,
+            reference_screenshots=[],
+            overflow_validated=False,
+            is_active=False,
+        )
+    except ValidationError as exc:
+        raise CustomTemplateValidationError(f"Manifest derleme hatası: {exc}") from exc
+
+    layout_check = validate_template_layout_constraints(
+        draft_manifest,
+        longest_branch_name=longest_branch_name,
+    )
+    if not layout_check.is_valid:
+        raise CustomTemplateValidationError(
+            "Şablon taşma ve güvenli alan doğrulamasından geçemedi: "
+            + " | ".join(layout_check.errors)
+        )
+
+    return draft_manifest.model_copy(
+        update={
+            "overflow_validated": True,
+            "is_active": bool(activate_immediately),
+        }
+    )
+
+
+def _persist_preview_for_template(
+    *,
+    code: str,
+    fmt: CustomFormat,
+    preview_filename: str | None,
+    custom_previews_dir: Path | None,
+    previews_dir: Path | None,
+    base_dir: Path | None,
+) -> str | None:
+    if not preview_filename or not preview_filename.strip():
+        return None
+    source_path = resolve_custom_preview_path(
+        preview_filename.strip(),
+        custom_previews_dir=custom_previews_dir,
+        must_exist=True,
+    )
+    resolved_previews = Path(
+        previews_dir if previews_dir is not None else app_config.PREVIEWS_DIR
+    ).resolve()
+    target_filename = "poster.jpg" if fmt == "REELS" else "sample.jpg"
+    target_dir = (resolved_previews / code).resolve()
+    if not target_dir.is_relative_to(resolved_previews) or target_dir.parent != resolved_previews:
+        raise CustomTemplatePreviewForbiddenError("Yetkisiz önizleme hedef dizini.")
+    target_path = (target_dir / target_filename).resolve()
+    _atomic_write_bytes(target_path, source_path.read_bytes())
+
+    resolved_base = Path(base_dir if base_dir is not None else app_config.BASE_DIR).resolve()
+    if target_path.is_relative_to(resolved_base):
+        return target_path.relative_to(resolved_base).as_posix()
+    return f"data/assets/previews/{code}/{target_filename}"
+
+
+def create_custom_template(
+    conn: sqlite3.Connection,
+    *,
+    name: str,
+    brief_tr: str,
+    recipe: CustomTemplateRecipe | Mapping[str, Any],
+    preview_filename: str | None = None,
+    activate_immediately: bool = True,
+    custom_previews_dir: Path | None = None,
+    previews_dir: Path | None = None,
+    base_dir: Path | None = None,
+    now: datetime | None = None,
+) -> RegisteredConceptTemplate:
+    """Onaylanan özel şablonu `origin='custom'` olarak kalıcı veritabanına kaydeder."""
+    clean_name = _validate_template_name(name)
+    clean_brief = _validate_brief_tr(brief_tr)
+    try:
+        validated_recipe = (
+            recipe
+            if isinstance(recipe, CustomTemplateRecipe)
+            else CustomTemplateRecipe.model_validate(dict(recipe))
+        )
+    except ValidationError as exc:
+        raise CustomTemplateValidationError(f"Geçersiz şablon reçetesi: {exc}") from exc
+
+    existing_codes = [
+        str(r["code"]) for r in conn.execute("SELECT code FROM concept_templates").fetchall()
+    ]
+    code = slugify_custom_code(clean_name, existing_codes=existing_codes)
+    longest_branch = _get_longest_branch_name(conn)
+    manifest = build_manifest_from_recipe(
+        code=code,
+        name=clean_name,
+        recipe=validated_recipe,
+        brief_tr=clean_brief,
+        version="1.0.0",
+        activate_immediately=activate_immediately,
+        longest_branch_name=longest_branch,
+    )
+
+    preview_image_path = _persist_preview_for_template(
+        code=code,
+        fmt=validated_recipe.format,
+        preview_filename=preview_filename,
+        custom_previews_dir=custom_previews_dir,
+        previews_dir=previews_dir,
+        base_dir=base_dir,
+    )
+
+    timestamp = (now or datetime.now(timezone.utc)).isoformat()
+    serialized_manifest = json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False)
+    serialized_recipe = json.dumps(validated_recipe.model_dump(mode="json"), ensure_ascii=False)
+    render_engine = manifest.renderer_composition_id
+
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO concept_templates (
+                code, name, version, media_type, width, height,
+                duration_seconds, fps, manifest_json, manifest_path,
+                origin, recipe_json, render_engine, brief_tr, preview_image_path,
+                is_active, overflow_validated, visual_approved, visual_approved_at,
+                is_deleted, deleted_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'custom', ?, ?, ?, ?, ?, 1, ?, ?, 0, NULL, ?, ?)
+            """,
+            (
+                code,
+                clean_name,
+                manifest.version,
+                manifest.media_type.value,
+                manifest.width,
+                manifest.height,
+                manifest.duration_seconds,
+                manifest.fps,
+                serialized_manifest,
+                serialized_recipe,
+                render_engine,
+                clean_brief,
+                preview_image_path,
+                1 if activate_immediately else 0,
+                1 if activate_immediately else 0,
+                timestamp if activate_immediately else None,
+                timestamp,
+                timestamp,
+            ),
+        )
+    return get_template(conn, code)
+
+
+def _bump_patch_version(raw_version: str) -> str:
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)$", str(raw_version or "").strip())
+    if not match:
+        return "1.0.1"
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    return f"{major}.{minor}.{patch + 1}"
+
+
+def update_custom_template(
+    conn: sqlite3.Connection,
+    concept_code: str,
+    *,
+    name: str,
+    brief_tr: str,
+    recipe: CustomTemplateRecipe | Mapping[str, Any],
+    preview_filename: str | None = None,
+    activate_immediately: bool | None = None,
+    custom_previews_dir: Path | None = None,
+    previews_dir: Path | None = None,
+    base_dir: Path | None = None,
+    now: datetime | None = None,
+) -> RegisteredConceptTemplate:
+    """Mevcut özel şablonu günceller; yerleşik için 400, bağlı işte format değişikliği için 409 döner."""
+    existing = get_template(conn, concept_code)
+    if existing.origin != "custom":
+        raise CustomTemplateBuiltinError(
+            "Yerleşik şablonlar doğrudan değiştirilemez; önce çoğaltın."
+        )
+
+    clean_name = _validate_template_name(name)
+    clean_brief = _validate_brief_tr(brief_tr)
+    try:
+        validated_recipe = (
+            recipe
+            if isinstance(recipe, CustomTemplateRecipe)
+            else CustomTemplateRecipe.model_validate(dict(recipe))
+        )
+    except ValidationError as exc:
+        raise CustomTemplateValidationError(f"Geçersiz şablon reçetesi: {exc}") from exc
+
+    current_format: CustomFormat = (
+        "REELS"
+        if existing.media_type in (MediaType.REELS, MediaType.VIDEO_STORY)
+        else "POST"
+    )
+    if validated_recipe.format != current_format and (
+        existing.linked_batches_count > 0 or existing.linked_jobs_count > 0
+    ):
+        raise CustomTemplateFormatLockedError(
+            f"Bu şablona bağlı {existing.linked_batches_count} kampanya ve "
+            f"{existing.linked_jobs_count} iş bulunduğu için format değiştirilemez.",
+            extra={
+                "format_locked": True,
+                "linked_batches_count": existing.linked_batches_count,
+                "linked_jobs_count": existing.linked_jobs_count,
+            },
+        )
+
+    next_version = _bump_patch_version(existing.version)
+    next_active = (
+        bool(activate_immediately)
+        if activate_immediately is not None
+        else bool(existing.is_active)
+    )
+    next_visual_approved = (
+        bool(activate_immediately)
+        if activate_immediately is not None
+        else bool(existing.visual_approved)
+    )
+
+    longest_branch = _get_longest_branch_name(conn)
+    manifest = build_manifest_from_recipe(
+        code=existing.code,
+        name=clean_name,
+        recipe=validated_recipe,
+        brief_tr=clean_brief,
+        version=next_version,
+        activate_immediately=next_active,
+        longest_branch_name=longest_branch,
+    )
+
+    new_preview_path = _persist_preview_for_template(
+        code=existing.code,
+        fmt=validated_recipe.format,
+        preview_filename=preview_filename,
+        custom_previews_dir=custom_previews_dir,
+        previews_dir=previews_dir,
+        base_dir=base_dir,
+    )
+    effective_preview_path = (
+        new_preview_path if new_preview_path is not None else existing.preview_image_path
+    )
+
+    timestamp = (now or datetime.now(timezone.utc)).isoformat()
+    next_approved_at = (
+        (existing.visual_approved_at.isoformat() if existing.visual_approved_at else timestamp)
+        if next_visual_approved
+        else None
+    )
+    serialized_manifest = json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False)
+    serialized_recipe = json.dumps(validated_recipe.model_dump(mode="json"), ensure_ascii=False)
+
+    with conn:
+        conn.execute(
+            """
+            UPDATE concept_templates
+            SET name = ?,
+                version = ?,
+                media_type = ?,
+                width = ?,
+                height = ?,
+                duration_seconds = ?,
+                fps = ?,
+                manifest_json = ?,
+                recipe_json = ?,
+                render_engine = ?,
+                brief_tr = ?,
+                preview_image_path = ?,
+                is_active = ?,
+                overflow_validated = 1,
+                visual_approved = ?,
+                visual_approved_at = ?,
+                updated_at = ?
+            WHERE code = ?
+            """,
+            (
+                clean_name,
+                next_version,
+                manifest.media_type.value,
+                manifest.width,
+                manifest.height,
+                manifest.duration_seconds,
+                manifest.fps,
+                serialized_manifest,
+                serialized_recipe,
+                manifest.renderer_composition_id,
+                clean_brief,
+                effective_preview_path,
+                1 if next_active else 0,
+                1 if next_visual_approved else 0,
+                next_approved_at,
+                timestamp,
+                existing.code,
+            ),
+        )
+    return get_template(conn, existing.code)
+
+
+def _resolve_duplicate_name(
+    conn: sqlite3.Connection,
+    source_name: str,
+    requested_name: str | None,
+) -> str:
+    if requested_name is not None and requested_name.strip():
+        return _validate_template_name(requested_name)
+    base_name = re.sub(r"\s+", " ", source_name.strip())[:105] or "Özel Şablon"
+    existing_names = {
+        str(r["name"]).strip()
+        for r in conn.execute("SELECT name FROM concept_templates").fetchall()
+    }
+    candidate = f"{base_name} (Kopya)"
+    if candidate not in existing_names:
+        return candidate
+    idx = 2
+    while True:
+        candidate = f"{base_name} (Kopya {idx})"
+        if candidate not in existing_names:
+            return candidate
+        idx += 1
+
+
+def _derive_recipe_from_manifest(
+    source: RegisteredConceptTemplate,
+    manifest: ConceptManifest,
+) -> CustomTemplateRecipe:
+    fmt: CustomFormat = (
+        "REELS"
+        if manifest.media_type in (MediaType.REELS, MediaType.VIDEO_STORY)
+        else "POST"
+    )
+    if fmt == "REELS":
+        engine_mode: CustomEngineMode = "video_overlay"
+        rationale = f"{source.name} Reels şablonundan çoğaltıldı (video giydirme motoru)."
+    elif source.code == "exam_schedule_post" or any(
+        f.name in ("schedule_rows", "sections_json") for f in manifest.shared_fields
+    ):
+        engine_mode = "structured_card"
+        rationale = f"{source.name} şablonundan çoğaltıldı (yapılandırılmış kart motoru)."
+    else:
+        engine_mode = "vision_layout"
+        rationale = f"{source.name} şablonundan çoğaltıldı (serbest tuval motoru)."
+
+    fields: list[CustomTemplateFieldSpec] = []
+    seen_names: set[str] = set()
+    samples: dict[str, Any] = {}
+
+    for sfield in manifest.shared_fields:
+        if sfield.name in _DESIGN_CONFIG_FIELD_NAMES or sfield.name in FORBIDDEN_TEXT_FIELD_NAMES:
+            continue
+        if not _FIELD_NAME_RE.match(sfield.name) or sfield.name in seen_names:
+            continue
+        if sfield.type in ("asset_path", "asset_list", "bool", "select"):
+            continue
+        seen_names.add(sfield.name)
+        mapped_type: FieldType
+        if sfield.type == "integer":
+            mapped_type = "number"
+        elif sfield.type == "date":
+            mapped_type = "date"
+        elif sfield.type == "json":
+            mapped_type = "list"
+        elif sfield.type == "textarea":
+            mapped_type = "textarea"
+        else:
+            mapped_type = "text"
+        fields.append(
+            CustomTemplateFieldSpec(
+                name=sfield.name,
+                label=sfield.label[:80],
+                type=mapped_type,
+                required=sfield.required,
+                max_chars=min(600, sfield.max_chars) if sfield.max_chars else None,
+                placeholder=sfield.placeholder[:160],
+                default=(
+                    sfield.default
+                    if isinstance(sfield.default, (str, int))
+                    else None
+                ),
+            )
+        )
+        if sfield.placeholder or sfield.default:
+            samples[sfield.name] = sfield.default or sfield.placeholder
+        if len(fields) >= 12:
+            break
+
+    if not fields:
+        for tfield in manifest.text_fields:
+            if tfield.name in FORBIDDEN_TEXT_FIELD_NAMES or tfield.name in seen_names:
+                continue
+            seen_names.add(tfield.name)
+            fields.append(
+                CustomTemplateFieldSpec(
+                    name=tfield.name,
+                    label=tfield.label[:80],
+                    type="textarea" if tfield.type == "textarea" else "text",
+                    required=tfield.required,
+                    max_chars=min(600, tfield.max_chars),
+                    placeholder=tfield.placeholder[:160],
+                )
+            )
+            if tfield.placeholder:
+                samples[tfield.name] = tfield.placeholder
+            if len(fields) >= 12:
+                break
+
+    if not fields:
+        fields.append(
+            CustomTemplateFieldSpec(
+                name="campaign_topic",
+                label="Kampanya Konusu",
+                type="text",
+                required=True,
+                max_chars=80,
+                placeholder="Örn: Yeni Dönem Kayıt Duyurusu",
+            )
+        )
+        samples["campaign_topic"] = source.name[:80]
+
+    shared_defaults = {f.name: f.default for f in manifest.shared_fields if f.default is not None}
+    overlay_defaults = ReelOverlayDefaults(
+        overlay_style=(
+            shared_defaults.get("overlay_style")
+            if shared_defaults.get("overlay_style")
+            in ("minimal_bottom", "top_title_and_bottom", "frame_band")
+            else "top_title_and_bottom"
+        ),
+        include_outro=bool(shared_defaults.get("include_outro", True)),
+        keep_original_audio=bool(shared_defaults.get("keep_original_audio", True)),
+        auto_hide_top_title=bool(shared_defaults.get("auto_hide_top_title", True)),
+        theme_variant="navy",
+    )
+
+    footer_default = shared_defaults.get("footer_style")
+    footer_style: FooterStyle = (
+        footer_default
+        if footer_default
+        in ("centered_emblem", "minimal_transparent", "floating_pill", "solid_bar")
+        else "centered_emblem"
+    )
+    art_preset = str(shared_defaults.get("art_preset") or "royal_blue_doodle")[:64]
+
+    return CustomTemplateRecipe(
+        schema_version=1,
+        format=fmt,
+        engine_mode=engine_mode,
+        engine_rationale_tr=rationale[:400],
+        headline_highlight="none",
+        footer_style=footer_style,
+        lock_brand_palette=bool(shared_defaults.get("lock_brand_palette", True)),
+        style_reference_ids=[],
+        art_preset=art_preset,
+        art_direction_tr=(manifest.description or source.name)[:1200],
+        art_direction_en=f"Derived from builtin template '{source.code}'.",
+        fields=fields,
+        sample_values=samples,
+        overlay_defaults=overlay_defaults,
+    )
+
+
+def _copy_source_preview_for_duplicate(
+    *,
+    source: RegisteredConceptTemplate,
+    target_code: str,
+    target_format: CustomFormat,
+    previews_dir: Path | None,
+    base_dir: Path | None,
+) -> str | None:
+    resolved_previews = Path(
+        previews_dir if previews_dir is not None else app_config.PREVIEWS_DIR
+    ).resolve()
+    resolved_base = Path(base_dir if base_dir is not None else app_config.BASE_DIR).resolve()
+
+    candidates: list[Path] = []
+    if source.preview_image_path:
+        raw_p = Path(source.preview_image_path)
+        candidates.append(raw_p if raw_p.is_absolute() else (resolved_base / raw_p))
+    candidates.append(resolved_previews / source.code / "sample.jpg")
+    candidates.append(resolved_previews / source.code / "poster.jpg")
+
+    src_file = next((c.resolve() for c in candidates if c.is_file() and c.stat().st_size > 0), None)
+    if src_file is None:
+        return None
+
+    target_filename = "poster.jpg" if target_format == "REELS" else "sample.jpg"
+    target_dir = (resolved_previews / target_code).resolve()
+    if not target_dir.is_relative_to(resolved_previews) or target_dir.parent != resolved_previews:
+        return None
+    target_path = (target_dir / target_filename).resolve()
+    _atomic_write_bytes(target_path, src_file.read_bytes())
+
+    if target_path.is_relative_to(resolved_base):
+        return target_path.relative_to(resolved_base).as_posix()
+    return f"data/assets/previews/{target_code}/{target_filename}"
+
+
+def duplicate_template(
+    conn: sqlite3.Connection,
+    source_code: str,
+    *,
+    name: str | None = None,
+    activate_immediately: bool = False,
+    previews_dir: Path | None = None,
+    base_dir: Path | None = None,
+    now: datetime | None = None,
+) -> RegisteredConceptTemplate:
+    """Aktif, bekleyen veya silinmiş herhangi bir şablonu bağımsız `origin='custom'` kaydına kopyalar."""
+    source = get_template(conn, source_code)
+    source_manifest = parse_template_manifest(source)
+
+    if isinstance(source.recipe, Mapping):
+        cloned_recipe = CustomTemplateRecipe.model_validate(copy.deepcopy(dict(source.recipe)))
+    else:
+        cloned_recipe = _derive_recipe_from_manifest(source, source_manifest)
+
+    dup_name = _resolve_duplicate_name(conn, source.name, name)
+    dup_brief = (
+        source.brief_tr
+        or source_manifest.description
+        or f"{source.name} şablonundan çoğaltılmış özel şablon."
+    )
+    if len(dup_brief.strip()) < 5:
+        dup_brief = f"{dup_name} özel şablon tarifi"
+
+    created = create_custom_template(
+        conn,
+        name=dup_name,
+        brief_tr=dup_brief,
+        recipe=cloned_recipe,
+        preview_filename=None,
+        activate_immediately=activate_immediately,
+        previews_dir=previews_dir,
+        base_dir=base_dir,
+        now=now,
+    )
+
+    copied_preview = _copy_source_preview_for_duplicate(
+        source=source,
+        target_code=created.code,
+        target_format=cloned_recipe.format,
+        previews_dir=previews_dir,
+        base_dir=base_dir,
+    )
+    if copied_preview:
+        with conn:
+            conn.execute(
+                "UPDATE concept_templates SET preview_image_path = ? WHERE code = ?",
+                (copied_preview, created.code),
+            )
+        created = get_template(conn, created.code)
+
+    return created

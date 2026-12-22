@@ -21,6 +21,7 @@ from fastapi.templating import Jinja2Templates
 from app.config import (
     BACKGROUNDS_DIR,
     BASE_DIR,
+    CUSTOM_TEMPLATE_PREVIEWS_DIR,
     DATA_DIR,
     EXPORTS_DIR,
     LOGOS_DIR,
@@ -112,6 +113,7 @@ class AppContext:
     settings: Settings
     start_worker: bool = True
     style_references_dir: Path = STYLE_REFERENCES_DIR
+    custom_template_previews_dir: Path = CUSTOM_TEMPLATE_PREVIEWS_DIR
 
 
 def get_ctx(request: Request) -> AppContext:
@@ -224,6 +226,7 @@ def create_app(
     backgrounds_dir: Path | None = None,
     previews_dir: Path | None = None,
     style_references_dir: Path | None = None,
+    custom_template_previews_dir: Path | None = None,
     base_dir: Path | None = None,
     variation_service: VariationService | None = None,
     render_worker: RenderWorker | None = None,
@@ -272,6 +275,15 @@ def create_app(
             else STYLE_REFERENCES_DIR
         )
     )
+    resolved_custom_template_previews_dir = (
+        Path(custom_template_previews_dir)
+        if custom_template_previews_dir is not None
+        else (
+            resolved_base_dir / "data" / "tmp" / "custom_template_previews"
+            if base_dir is not None
+            else CUSTOM_TEMPLATE_PREVIEWS_DIR
+        )
+    )
 
     active_publisher = publisher or LocalPanelPublisher(exports_dir=resolved_exports_dir)
     active_variation = variation_service or VariationService(
@@ -309,6 +321,7 @@ def create_app(
         settings=active_settings,
         start_worker=start_worker,
         style_references_dir=resolved_style_refs_dir,
+        custom_template_previews_dir=resolved_custom_template_previews_dir,
     )
 
     @asynccontextmanager
@@ -322,6 +335,7 @@ def create_app(
             ctx.backgrounds_dir,
             ctx.previews_dir,
             ctx.style_references_dir,
+            ctx.custom_template_previews_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 

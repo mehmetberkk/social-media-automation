@@ -673,8 +673,44 @@ async def parse_batch_shared_params(
                     )
                 shared_params[field.name] = saved_paths
             else:
-                raw_val = form.get(text_key)
-                val_str = raw_val.strip() if isinstance(raw_val, str) else ""
+                raw_vals = form.getlist(text_key)
+                if len(raw_vals) <= 1 and field.name.startswith("shared_"):
+                    alias_vals = form.getlist(f"shared__{field.name[7:]}")
+                    if alias_vals:
+                        raw_vals = alias_vals
+                if len(raw_vals) > 1:
+                    val_str = "\n".join(
+                        str(v).strip() for v in raw_vals if isinstance(v, str) and v.strip()
+                    )
+                else:
+                    raw_val = raw_vals[0] if raw_vals else form.get(text_key)
+                    if raw_val is None and field.name.startswith("shared_"):
+                        raw_val = form.get(f"shared__{field.name[7:]}")
+                    val_str = raw_val.strip() if isinstance(raw_val, str) else ""
+
+                if (
+                    manifest.renderer_composition_id == "AgencyPosterPost"
+                    and field.type == "textarea"
+                    and val_str
+                ):
+                    if val_str.startswith("[") and val_str.endswith("]"):
+                        try:
+                            parsed_list = json.loads(val_str)
+                            if isinstance(parsed_list, list):
+                                val_str = "\n".join(
+                                    str(item).strip()
+                                    for item in parsed_list
+                                    if str(item).strip()
+                                )
+                        except json.JSONDecodeError:
+                            pass
+                    elif "\n" in val_str:
+                        val_str = "\n".join(
+                            line.strip()
+                            for line in val_str.splitlines()
+                            if line.strip()
+                        )
+
                 if field.required and not val_str:
                     raise ValueError(f"'{field.label}' alanı zorunludur.")
                 if field.max_chars and len(val_str) > field.max_chars:
@@ -686,6 +722,10 @@ async def parse_batch_shared_params(
                         f"'{field.label}' için geçersiz seçim: '{val_str}'."
                     )
                 shared_params[field.name] = val_str
+                if field.name.startswith("shared_") and val_str:
+                    alias_name = field.name[7:]
+                    if alias_name and alias_name not in shared_params:
+                        shared_params[alias_name] = val_str
         except (UploadValidationError, ValueError) as exc:
             raise BatchFormValidationError(
                 str(exc),
@@ -700,13 +740,25 @@ async def parse_batch_shared_params(
         "exam_days",
         "target_grades",
         "cta_text",
+        "bullet_list",
+        "rows",
     ):
         if extra_key not in shared_params:
-            raw_extra = form.get(f"shared__{extra_key}")
-            if isinstance(raw_extra, str) and raw_extra.strip():
-                shared_params[extra_key] = raw_extra.strip()
+            raw_extra_vals = form.getlist(f"shared__{extra_key}")
+            if len(raw_extra_vals) > 1:
+                joined = "\n".join(
+                    str(item).strip()
+                    for item in raw_extra_vals
+                    if isinstance(item, str) and item.strip()
+                )
+                if joined:
+                    shared_params[extra_key] = joined
+            else:
+                raw_extra = form.get(f"shared__{extra_key}")
+                if isinstance(raw_extra, str) and raw_extra.strip():
+                    shared_params[extra_key] = raw_extra.strip()
 
-    if manifest.code == "agency_poster_post":
+    if manifest.code == "agency_poster_post" or manifest.renderer_composition_id == "AgencyPosterPost":
         from app.services.style_reference_service import (
             StyleReferenceValidationError,
             parse_style_reference_ids,
@@ -725,7 +777,23 @@ async def parse_batch_shared_params(
             ) from exc
         shared_params["lock_brand_palette"] = bool(shared_params.get("lock_brand_palette", True))
 
-    if manifest.code == "branded_reel_video":
+        for list_key in ("bullet_list", "rows"):
+            raw_list_val = shared_params.get(list_key)
+            if isinstance(raw_list_val, str) and raw_list_val.strip().startswith("["):
+                try:
+                    parsed_items = json.loads(raw_list_val.strip())
+                    if isinstance(parsed_items, list):
+                        shared_params[list_key] = [
+                            str(item).strip() for item in parsed_items if str(item).strip()
+                        ]
+                except json.JSONDecodeError:
+                    pass
+            elif isinstance(raw_list_val, str) and "\n" in raw_list_val:
+                shared_params[list_key] = [
+                    line.strip() for line in raw_list_val.splitlines() if line.strip()
+                ]
+
+    if manifest.code == "branded_reel_video" or manifest.renderer_composition_id == "BrandedReelVideo":
         raw_dur = shared_params.get("source_video_duration_seconds")
         if isinstance(raw_dur, (int, float)) and raw_dur > 0:
             raw_outro = shared_params.get("include_outro", True)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
@@ -189,6 +189,37 @@ def slugify_tr(text: str) -> str:
     if not slug:
         raise ValueError("Geçerli bir slug oluşturulamadı: metin en az bir harf veya rakam içermelidir.")
     return slug
+
+
+def slugify_custom_code(
+    name: str,
+    existing_codes: Iterable[str] | None = None,
+) -> str:
+    """Türkçe şablon adını `custom_<slug>` (`^[a-z0-9_]+$`) koduna çevirir."""
+    normalized = str(name or "").translate(_TR_CHAR_MAP).lower()
+    slug = re.sub(r"[^a-z0-9]+", "_", normalized)
+    slug = re.sub(r"_+", "_", slug).strip("_")
+    if len(slug) > 54:
+        slug = slug[:54].rstrip("_")
+    if not slug:
+        slug = "sablon"
+
+    base_code = f"custom_{slug}"
+    if not existing_codes:
+        return base_code
+
+    existing_set = {str(c).strip() for c in existing_codes if str(c).strip()}
+    if base_code not in existing_set:
+        return base_code
+
+    idx = 2
+    while True:
+        suffix = f"_{idx}"
+        trimmed_slug = slug[: max(1, 54 - len(suffix))].rstrip("_") or "sablon"
+        candidate = f"custom_{trimmed_slug}{suffix}"
+        if candidate not in existing_set:
+            return candidate
+        idx += 1
 
 
 LAYOUT_OVERRIDES_VERSION: Literal[1] = 1
@@ -524,6 +555,11 @@ class ConceptTemplateRecord(BaseModel):
     fps: int | None = None
     manifest: dict[str, Any] = Field(default_factory=dict)
     manifest_path: str | None = None
+    origin: Literal["builtin", "custom"] = "builtin"
+    recipe: dict[str, Any] | None = None
+    render_engine: str | None = None
+    brief_tr: str | None = None
+    preview_image_path: str | None = None
     is_active: bool = False
     overflow_validated: bool = False
     is_deleted: bool = False
@@ -571,6 +607,54 @@ class ConceptTemplateRecord(BaseModel):
             if isinstance(raw_deleted_at, str) and raw_deleted_at.strip()
             else (raw_deleted_at if isinstance(raw_deleted_at, datetime) else None)
         )
+
+        raw_origin = row["origin"] if "origin" in keys and row["origin"] else "builtin"
+        origin: Literal["builtin", "custom"] = (
+            "custom" if str(raw_origin).strip().lower() == "custom" else "builtin"
+        )
+
+        recipe: dict[str, Any] | None = None
+        raw_recipe: Any = None
+        if "recipe" in keys and row["recipe"] is not None:
+            raw_recipe = row["recipe"]
+        elif "recipe_json" in keys and row["recipe_json"] is not None:
+            raw_recipe = row["recipe_json"]
+        if isinstance(raw_recipe, str):
+            cleaned_recipe = raw_recipe.strip()
+            if cleaned_recipe:
+                try:
+                    decoded_recipe = json.loads(cleaned_recipe)
+                    if isinstance(decoded_recipe, dict):
+                        recipe = decoded_recipe
+                except json.JSONDecodeError:
+                    recipe = None
+        elif isinstance(raw_recipe, Mapping):
+            recipe = dict(raw_recipe)
+
+        raw_render_engine = row["render_engine"] if "render_engine" in keys else None
+        render_engine = (
+            str(raw_render_engine).strip()
+            if isinstance(raw_render_engine, str) and raw_render_engine.strip()
+            else None
+        )
+        if render_engine is None and origin == "custom" and isinstance(manifest, Mapping):
+            comp_id = manifest.get("renderer_composition_id")
+            if isinstance(comp_id, str) and comp_id.strip():
+                render_engine = comp_id.strip()
+
+        raw_brief_tr = row["brief_tr"] if "brief_tr" in keys else None
+        brief_tr = (
+            str(raw_brief_tr)
+            if isinstance(raw_brief_tr, str) and raw_brief_tr.strip()
+            else None
+        )
+        raw_preview_path = row["preview_image_path"] if "preview_image_path" in keys else None
+        preview_image_path = (
+            str(raw_preview_path).strip()
+            if isinstance(raw_preview_path, str) and raw_preview_path.strip()
+            else None
+        )
+
         return cls(
             id=row["id"],
             code=row["code"],
@@ -583,6 +667,11 @@ class ConceptTemplateRecord(BaseModel):
             fps=row["fps"],
             manifest=manifest,
             manifest_path=row["manifest_path"],
+            origin=origin,
+            recipe=recipe,
+            render_engine=render_engine,
+            brief_tr=brief_tr,
+            preview_image_path=preview_image_path,
             is_active=bool(row["is_active"]),
             overflow_validated=bool(row["overflow_validated"]),
             is_deleted=is_deleted,

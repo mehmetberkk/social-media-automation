@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -68,6 +68,7 @@ from app.routes.dashboard import (
 from app.services import (
     art_direction_service,
     background_pool,
+    custom_template_service,
     deletion_service,
     style_reference_service,
     vision_layout_service,
@@ -202,6 +203,82 @@ class SamplePreviewRequest(BaseModel):
 
     theme: Literal["navy", "yellow", "light"] = "navy"
     overlay_mode: Literal["themed", "clean"] | None = None
+
+
+class DesignTemplateDraftRequest(BaseModel):
+    """Özel şablon AI/Mock tasarım taslağı ve tek cümlelik revize isteği."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    format: Literal["POST", "REELS"] = "POST"
+    engine_preference: Literal[
+        "auto", "ai_full_art", "vision_layout", "structured_card", "video_overlay"
+    ] = "auto"
+    brief_tr: str = Field(..., min_length=5, max_length=2000)
+    lock_brand_palette: bool = True
+    footer_style: Literal[
+        "centered_emblem", "minimal_transparent", "floating_pill", "solid_bar"
+    ] = "centered_emblem"
+    style_reference_ids: list[str] = Field(default_factory=list, max_length=3)
+    current_recipe: dict[str, Any] | None = None
+    revision_note: str | None = None
+
+    @field_validator("name", "brief_tr", mode="before")
+    @classmethod
+    def _strip_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class PreviewTemplateDraftRequest(BaseModel):
+    """Adım 2 reçete örnek prova üretim isteği."""
+
+    name: str = "Özel Şablon"
+    brief_tr: str = ""
+    recipe: dict[str, Any]
+    sample_values: dict[str, Any] = Field(default_factory=dict)
+    revision_note: str | None = None
+
+
+class CreateCustomTemplateRequest(BaseModel):
+    """Yeni özel şablon kalıcı kayıt isteği."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    brief_tr: str = Field(..., min_length=5, max_length=2000)
+    recipe: dict[str, Any]
+    preview_filename: str | None = None
+    activate_immediately: bool = True
+
+    @field_validator("name", "brief_tr", mode="before")
+    @classmethod
+    def _strip_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class UpdateCustomTemplateRequest(BaseModel):
+    """Mevcut özel şablon güncelleme isteği."""
+
+    name: str = Field(..., min_length=1, max_length=120)
+    brief_tr: str = Field(..., min_length=5, max_length=2000)
+    recipe: dict[str, Any]
+    preview_filename: str | None = None
+    activate_immediately: bool | None = None
+
+    @field_validator("name", "brief_tr", mode="before")
+    @classmethod
+    def _strip_text(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class DuplicateTemplateRequest(BaseModel):
+    """Yerleşik veya özel şablonu kopyalama isteği."""
+
+    name: str | None = None
+    activate_immediately: bool = False
 
 
 class ReelJobSettingsRequest(BaseModel):
@@ -494,6 +571,33 @@ def _resolve_template_preview_url(
     return None
 
 
+def _resolve_custom_preview_fallback_url(
+    ctx: AppContext,
+    tpl: RegisteredConceptTemplate,
+) -> str | None:
+    raw = (tpl.preview_image_path or "").strip()
+    if not raw:
+        return None
+    raw_path = Path(raw)
+    previews_root = ctx.previews_dir.resolve()
+    by_name = (previews_root / tpl.code / raw_path.name).resolve()
+    if by_name.is_file() and by_name.stat().st_size > 0 and by_name.is_relative_to(previews_root):
+        return f"/api/v1/previews/{quote(tpl.code)}/{quote(by_name.name)}"
+
+    candidate = (raw_path if raw_path.is_absolute() else (ctx.base_dir / raw_path)).resolve()
+    if not candidate.is_file() or candidate.stat().st_size == 0:
+        return None
+    if candidate.is_relative_to(previews_root):
+        return f"/api/v1/previews/{quote(tpl.code)}/{quote(candidate.name)}"
+    custom_tmp_root = ctx.custom_template_previews_dir.resolve()
+    if candidate.is_relative_to(custom_tmp_root):
+        return f"/api/v1/templates/custom-previews/{quote(candidate.name)}"
+    bg_root = ctx.backgrounds_dir.resolve()
+    if candidate.is_relative_to(bg_root):
+        return f"/api/v1/backgrounds/{quote(tpl.code)}/{quote(candidate.name)}"
+    return None
+
+
 def _serialize_template(
     conn: sqlite3.Connection,
     ctx: AppContext,
@@ -505,12 +609,20 @@ def _serialize_template(
     sample_preview_url, sample_video_url = _find_sample_preview_urls(
         ctx, tpl.code, manifest.media_type
     )
+    fallback_sample_url = sample_preview_url or _resolve_custom_preview_fallback_url(ctx, tpl)
     preview_url = _resolve_template_preview_url(
-        conn, ctx, tpl.code, pool_files, sample_preview_url=sample_preview_url
+        conn, ctx, tpl.code, pool_files, sample_preview_url=fallback_sample_url
     )
     return {
         "code": tpl.code,
         "name": tpl.name,
+        "origin": tpl.origin,
+        "render_engine": tpl.render_engine,
+        "recipe": tpl.recipe,
+        "brief_tr": tpl.brief_tr,
+        "preview_image_path": tpl.preview_image_path,
+        "linked_batches_count": tpl.linked_batches_count,
+        "linked_jobs_count": tpl.linked_jobs_count,
         "format": manifest.media_type.value,
         "media_type": manifest.media_type.value,
         "aspect_ratio": _template_aspect_ratio(manifest),
@@ -534,7 +646,7 @@ def _serialize_template(
         "required_brand_fields": list(manifest.branch_bindings),
         "pool_count": len(pool_files),
         "preview_url": preview_url,
-        "sample_preview_url": sample_preview_url,
+        "sample_preview_url": fallback_sample_url,
         "sample_video_url": sample_video_url,
     }
 
@@ -991,7 +1103,10 @@ def api_run_job_visual_qa(
         )
         agency_mode = None
         free_layout = overrides_obj.get("freeLayout") if isinstance(overrides_obj.get("freeLayout"), dict) else None
-        if batch.concept_code == "agency_poster_post":
+        if (
+            batch.concept_code == "agency_poster_post"
+            or manifest.renderer_composition_id == "AgencyPosterPost"
+        ):
             raw_mode = overrides_obj.get("agencyMode") or effective_shared.get("agency_mode") or "vision_layout"
             agency_mode = raw_mode if raw_mode in ("vision_layout", "ai_full_art") else "vision_layout"
 
@@ -1291,6 +1406,181 @@ def api_list_templates(
     return JSONResponse(content={"templates": items})
 
 
+@router.post("/templates/design-draft")
+def api_design_template_draft(
+    payload: DesignTemplateDraftRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Türkçe tariften AI veya mock destekli CustomTemplateRecipe taslağı oluşturur/revize eder."""
+    with open_db(ctx) as conn:
+        existing_codes = [
+            str(r["code"]) for r in conn.execute("SELECT code FROM concept_templates").fetchall()
+        ]
+    try:
+        result = custom_template_service.design_template_draft(
+            name=payload.name,
+            format=payload.format,
+            engine_preference=payload.engine_preference,
+            brief_tr=payload.brief_tr,
+            lock_brand_palette=payload.lock_brand_palette,
+            footer_style=payload.footer_style,
+            style_reference_ids=payload.style_reference_ids,
+            current_recipe=payload.current_recipe,
+            revision_note=payload.revision_note,
+            existing_codes=existing_codes,
+            settings=ctx.settings,
+            style_references_dir=ctx.style_references_dir,
+            templates_dir=ctx.templates_dir,
+        )
+    except custom_template_service.CustomTemplateError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
+
+
+@router.post("/templates/preview-draft")
+def api_preview_template_draft(
+    payload: PreviewTemplateDraftRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Adım 2 reçetesi için Q2→B ayrımına göre canlı AI veya $0 yerel prova görseli üretir."""
+    try:
+        with open_db(ctx) as conn:
+            result = custom_template_service.generate_recipe_proof_preview(
+                name=payload.name,
+                brief_tr=payload.brief_tr,
+                recipe=payload.recipe,
+                sample_values=payload.sample_values,
+                revision_note=payload.revision_note,
+                conn=conn,
+                settings=ctx.settings,
+                custom_previews_dir=ctx.custom_template_previews_dir,
+                ai_drafts_dir=_resolve_ai_drafts_dir(ctx),
+                style_references_dir=ctx.style_references_dir,
+                templates_dir=ctx.templates_dir,
+                base_dir=ctx.base_dir,
+            )
+    except custom_template_service.CustomTemplateError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content=result)
+
+
+@router.get("/templates/custom-previews/{filename:path}")
+def api_get_custom_template_preview(
+    filename: str,
+    ctx: AppContext = Depends(get_ctx),
+) -> FileResponse:
+    """`data/tmp/custom_template_previews/` içindeki geçici prova görselini güvenle sunar."""
+    try:
+        target = custom_template_service.resolve_custom_preview_path(
+            filename,
+            custom_previews_dir=ctx.custom_template_previews_dir,
+            must_exist=True,
+        )
+    except custom_template_service.CustomTemplatePreviewForbiddenError as exc:
+        raise HTTPException(status_code=403, detail=exc.detail) from exc
+    except custom_template_service.CustomTemplatePreviewNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=exc.detail) from exc
+
+    return FileResponse(
+        path=target,
+        media_type=_guess_media_type(target),
+        filename=target.name,
+    )
+
+
+@router.post("/templates/custom")
+def api_create_custom_template(
+    payload: CreateCustomTemplateRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Onaylanan özel şablonu kalıcı `origin='custom'` kaydı olarak oluşturur."""
+    try:
+        with open_db(ctx) as conn:
+            created = custom_template_service.create_custom_template(
+                conn,
+                name=payload.name,
+                brief_tr=payload.brief_tr,
+                recipe=payload.recipe,
+                preview_filename=payload.preview_filename,
+                activate_immediately=payload.activate_immediately,
+                custom_previews_dir=ctx.custom_template_previews_dir,
+                previews_dir=ctx.previews_dir,
+                base_dir=ctx.base_dir,
+            )
+            serialized = _serialize_template(conn, ctx, created)
+    except custom_template_service.CustomTemplateError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(status_code=201, content={"ok": True, "template": serialized})
+
+
+@router.put("/templates/custom/{concept_code}")
+def api_update_custom_template(
+    concept_code: str,
+    payload: UpdateCustomTemplateRequest,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Mevcut özel şablonu günceller; Q3→B bağlı iş varsa format değişimini 409 ile kilitler."""
+    try:
+        with open_db(ctx) as conn:
+            updated = custom_template_service.update_custom_template(
+                conn,
+                concept_code,
+                name=payload.name,
+                brief_tr=payload.brief_tr,
+                recipe=payload.recipe,
+                preview_filename=payload.preview_filename,
+                activate_immediately=payload.activate_immediately,
+                custom_previews_dir=ctx.custom_template_previews_dir,
+                previews_dir=ctx.previews_dir,
+                base_dir=ctx.base_dir,
+            )
+            serialized = _serialize_template(conn, ctx, updated)
+    except TemplateNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except custom_template_service.CustomTemplateError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(content={"ok": True, "template": serialized})
+
+
+@router.post("/templates/{concept_code}/duplicate")
+async def api_duplicate_template(
+    concept_code: str,
+    request: Request,
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Aktif, bekleyen veya silinmiş herhangi bir şablonu bağımsız özel şablona kopyalar."""
+    raw_body = await request.body()
+    req_params = DuplicateTemplateRequest()
+    if raw_body.strip():
+        try:
+            req_params = DuplicateTemplateRequest.model_validate(json.loads(raw_body))
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Geçersiz çoğaltma isteği gövdesi: {exc}",
+            ) from exc
+
+    try:
+        with open_db(ctx) as conn:
+            duplicated = custom_template_service.duplicate_template(
+                conn,
+                concept_code,
+                name=req_params.name,
+                activate_immediately=req_params.activate_immediately,
+                previews_dir=ctx.previews_dir,
+                base_dir=ctx.base_dir,
+            )
+            serialized = _serialize_template(conn, ctx, duplicated)
+    except TemplateNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except custom_template_service.CustomTemplateError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(
+        status_code=201,
+        content={"ok": True, "source_code": concept_code, "template": serialized},
+    )
+
+
 @router.post("/templates/bulk-delete")
 def api_bulk_delete_templates(
     payload: BulkDeleteTemplatesRequest,
@@ -1375,20 +1665,26 @@ def _build_sample_preview_data(
     theme: Literal["navy", "yellow", "light"] = "navy",
     overlay_mode: Literal["themed", "clean"] | None = None,
     background_image_path: str | None = None,
+    recipe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Şablon manifestindeki örnek alanlardan $0 maliyetli gerçekçi örnek render props üretir."""
+    recipe_samples = (
+        dict(recipe.get("sample_values") or {})
+        if isinstance(recipe, dict) and isinstance(recipe.get("sample_values"), dict)
+        else {}
+    )
     sample_text_fields: dict[str, str] = {}
     for field in manifest.text_fields:
-        val = (field.placeholder or "").strip()
+        val = str(recipe_samples.get(field.name) or "").strip() or (field.placeholder or "").strip()
         if not val:
             if field.name == "headline":
-                val = "ÖSYM 2027 SINAV TAKVİMİ"
+                val = str(recipe_samples.get("campaign_topic") or recipe_samples.get("campaign_title") or "ÖSYM 2027 SINAV TAKVİMİ").strip()
             elif field.name == "footer_tagline":
                 val = branch.brand_tagline or "Türkiye’nin eğitim markası"
             elif field.name == "intro_banner_text":
                 val = "Hayallerine giden yolda seninleyiz!"
             elif field.name == "overlay_title":
-                val = "2026 Yeni Dönem Duyurusu"
+                val = str(recipe_samples.get("campaign_topic") or "2026 Yeni Dönem Duyurusu").strip()
             elif field.name == "caption_hook":
                 val = "Şubemizde yeni dönem kayıt fırsatları başladı!"
             elif field.name == "mid_quote_text":
@@ -1401,12 +1697,19 @@ def _build_sample_preview_data(
 
     sample_shared_params: dict[str, Any] = {}
     for sfield in manifest.shared_fields:
-        if sfield.default is not None:
+        if sfield.name in recipe_samples and recipe_samples[sfield.name] is not None:
+            raw_sv = recipe_samples[sfield.name]
+            sample_shared_params[sfield.name] = (
+                "\n".join(str(x) for x in raw_sv) if isinstance(raw_sv, list) else raw_sv
+            )
+        elif sfield.default is not None:
             sample_shared_params[sfield.name] = sfield.default
         elif sfield.type == "json" and sfield.placeholder:
             sample_shared_params[sfield.name] = sfield.placeholder
         elif sfield.type in ("text", "textarea") and sfield.placeholder:
             sample_shared_params[sfield.name] = sfield.placeholder
+    if isinstance(recipe, dict) and isinstance(recipe.get("overlay_defaults"), dict):
+        sample_shared_params.setdefault("overlay_defaults", dict(recipe["overlay_defaults"]))
 
     effective_overlay: Literal["themed", "clean"] = (
         overlay_mode
@@ -1414,9 +1717,11 @@ def _build_sample_preview_data(
         else ("clean" if background_image_path else "themed")
     )
     bg_preset = parse_background_preset(background_image_path)
-    default_design_variant = (
-        "center_stage" if manifest.code == "exam_schedule_post" else "top_hero"
+    is_schedule_engine = (
+        manifest.code == "exam_schedule_post"
+        or manifest.renderer_composition_id == "ExamSchedulePost"
     )
+    default_design_variant = "center_stage" if is_schedule_engine else "top_hero"
     layout_overrides: dict[str, Any] = {
         "version": 1,
         "themeVariant": bg_preset["themeVariant"] if bg_preset else theme,
@@ -1426,7 +1731,7 @@ def _build_sample_preview_data(
             if bg_preset
             else ("light" if theme == "navy" else "dark")
         ),
-        "fontPreset": "poster" if manifest.code == "exam_schedule_post" else "modern",
+        "fontPreset": "poster" if is_schedule_engine else "modern",
         "designVariant": (
             bg_preset["designVariant"] if bg_preset else default_design_variant
         ),
@@ -1520,7 +1825,11 @@ async def api_generate_template_sample_preview(
         sample_branch = _pick_sample_branch(conn)
 
     pool_files = list_concept_backgrounds(clean_code, backgrounds_dir=ctx.backgrounds_dir)
-    target_variant = "center_stage" if manifest.code == "exam_schedule_post" else "top_hero"
+    is_schedule_engine = (
+        manifest.code == "exam_schedule_post"
+        or manifest.renderer_composition_id == "ExamSchedulePost"
+    )
+    target_variant = "center_stage" if is_schedule_engine else "top_hero"
     matching_pool = [
         p
         for p in pool_files
@@ -1544,6 +1853,7 @@ async def api_generate_template_sample_preview(
         theme=req_params.theme,
         overlay_mode=req_params.overlay_mode,
         background_image_path=sample_bg_path,
+        recipe=tpl.recipe,
     )
 
     concept_preview_dir = (ctx.previews_dir / clean_code).resolve()
@@ -1569,7 +1879,10 @@ async def api_generate_template_sample_preview(
             video_out = concept_preview_dir / "sample.mp4"
             poster_out = concept_preview_dir / "poster.jpg"
             render_frame_range: str | None = "0-119"
-            if clean_code == "branded_reel_video":
+            if (
+                clean_code == "branded_reel_video"
+                or manifest.renderer_composition_id == "BrandedReelVideo"
+            ):
                 sp = props.setdefault("shared_params", {})
                 if not str(sp.get("source_video_path") or "").strip():
                     synth_path = (ctx.campaign_assets_dir / "sample_raw_vertical.mp4").resolve()
@@ -2713,7 +3026,19 @@ def api_generate_ai_backgrounds(
     payload: AIBackgroundGenerateRequest,
     ctx: AppContext = Depends(get_ctx),
 ) -> JSONResponse:
-    """4:5 şablon farkındalıklı arka plan taslak görselleri üretir."""
+    """4:5 veya 9:16 şablon farkındalıklı arka plan taslak görselleri üretir."""
+    db_media_type: str | None = None
+    try:
+        with open_db(ctx) as conn:
+            row = conn.execute(
+                "SELECT media_type FROM concept_templates WHERE code = ?",
+                (payload.concept_code,),
+            ).fetchone()
+            if row is not None:
+                db_media_type = str(row["media_type"])
+    except Exception:
+        db_media_type = None
+
     try:
         candidates = generate_background_candidates(
             concept_code=payload.concept_code,
@@ -2731,6 +3056,8 @@ def api_generate_ai_backgrounds(
             style_reference_ids=payload.style_reference_ids,
             use_style_references=payload.use_style_references,
             style_references_dir=ctx.style_references_dir,
+            media_type=db_media_type,
+            db_path=ctx.db_path,
             settings=ctx.settings,
             drafts_dir=_resolve_ai_drafts_dir(ctx),
             templates_dir=ctx.templates_dir,
@@ -2760,6 +3087,18 @@ def api_edit_ai_background(
     ctx: AppContext = Depends(get_ctx),
 ) -> JSONResponse:
     """Mevcut AI taslak görselini kompozisyonu koruyarak revize eder."""
+    db_media_type: str | None = None
+    try:
+        with open_db(ctx) as conn:
+            row = conn.execute(
+                "SELECT media_type FROM concept_templates WHERE code = ?",
+                (payload.concept_code,),
+            ).fetchone()
+            if row is not None:
+                db_media_type = str(row["media_type"])
+    except Exception:
+        db_media_type = None
+
     try:
         candidate = edit_background_draft(
             draft_id=payload.draft_id,
@@ -2771,6 +3110,8 @@ def api_edit_ai_background(
             art_preset=payload.art_preset,
             brand_colors=payload.brand_colors,
             lock_brand_palette=payload.lock_brand_palette,
+            media_type=db_media_type,
+            db_path=ctx.db_path,
             settings=ctx.settings,
             drafts_dir=_resolve_ai_drafts_dir(ctx),
             templates_dir=ctx.templates_dir,

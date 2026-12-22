@@ -11,10 +11,13 @@ import {
   AgencyMode,
   FooterStyle,
   FreeLayoutSpec,
+  HeadlineHighlight,
   ScrimDirection,
   computeBlockStyle,
   computePhotoCropStyle,
+  resolveEngineMode,
   resolveFontPreset,
+  resolveHeadlineHighlight,
 } from "../shared/layoutOverrides";
 import { useResolvedAssetSrc } from "../shared/resolveAssetSrc";
 import { ConceptRenderProps, getStringParam } from "../types";
@@ -165,6 +168,112 @@ function renderAccentHeadline(
   );
 }
 
+function renderHighlightedHeadline(
+  text: string,
+  highlight: Exclude<HeadlineHighlight, "none">,
+): React.ReactNode {
+  const isRed = highlight === "red_strip";
+  const backgroundColor = isRed ? "#E30613" : "#FFDE00";
+  const color = isRed ? "#FFFFFF" : "#001CA8";
+  return (
+    <span
+      style={{
+        display: "inline",
+        backgroundColor,
+        color,
+        padding: "6px 18px",
+        borderRadius: 4,
+        boxDecorationBreak: "clone",
+        WebkitBoxDecorationBreak: "clone",
+        boxShadow: "0 6px 20px rgba(0, 4, 24, 0.28)",
+      }}
+    >
+      {text}
+    </span>
+  );
+}
+
+const NON_CARD_LIST_SHARED_KEYS = new Set([
+  "engine_mode",
+  "agency_mode",
+  "headline_highlight",
+  "footer_style",
+  "lock_brand_palette",
+  "art_preset",
+  "style_reference_ids",
+  "use_style_references",
+  "base_image_path",
+  "background_image",
+  "background_asset_path",
+  "background_tone",
+  "overlay_defaults",
+  "shared_headline",
+  "shared_subtext",
+  "shared_badge",
+  "campaign_detail",
+  "creative_brief",
+  "art_direction_tr",
+  "art_direction_en",
+  "intro_media_paths",
+]);
+
+function parseListItems(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => String(item ?? "").trim())
+      .filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return parsed.map((item) => String(item ?? "").trim()).filter(Boolean);
+        }
+      } catch {
+        // Satır bazlı ayrıştırmaya düş
+      }
+    }
+    return trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function extractStructuredCardRows(
+  sharedParams: Record<string, unknown> | undefined,
+): string[] {
+  if (!sharedParams) return [];
+  const preferredKeys = [
+    "bullet_list",
+    "rows",
+    "items",
+    "list_items",
+    "program_items",
+    "schedule_rows",
+  ];
+  for (const key of preferredKeys) {
+    const items = parseListItems(sharedParams[key]);
+    if (items.length > 0) {
+      return items.slice(0, 6);
+    }
+  }
+  for (const [key, val] of Object.entries(sharedParams)) {
+    if (NON_CARD_LIST_SHARED_KEYS.has(key)) continue;
+    if (Array.isArray(val) || (typeof val === "string" && val.includes("\n"))) {
+      const items = parseListItems(val);
+      if (items.length > 0) {
+        return items.slice(0, 6);
+      }
+    }
+  }
+  return [];
+}
+
 export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
   shared_params,
   text_fields,
@@ -175,11 +284,14 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
   const overrides = layout_overrides ?? null;
 
   // Mod çözümü: override > shared_params > varsayılan (vision_layout)
-  const rawMode =
-    overrides?.agencyMode ||
-    getStringParam(shared_params, "agency_mode", "vision_layout");
+  const engineMode = resolveEngineMode(overrides, shared_params);
+  const isStructuredCard = engineMode === "structured_card";
   const agencyMode: AgencyMode =
-    rawMode === "ai_full_art" ? "ai_full_art" : "vision_layout";
+    engineMode === "ai_full_art" ? "ai_full_art" : "vision_layout";
+  const headlineHighlight = resolveHeadlineHighlight(overrides, shared_params);
+  const structuredCardRows = isStructuredCard
+    ? extractStructuredCardRows(shared_params)
+    : [];
 
   // Alt imza stili: override > shared_params > YENİ VARSAYILAN (centered_emblem)
   const rawFooterStyle =
@@ -208,7 +320,8 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
       ),
       width_pct: clamp(
         Number(
-          rawFreeLayout?.text_box?.width_pct ?? DEFAULT_FREE_LAYOUT.text_box.width_pct,
+          rawFreeLayout?.text_box?.width_pct ??
+            (isStructuredCard ? 86 : DEFAULT_FREE_LAYOUT.text_box.width_pct),
         ),
         24,
         88,
@@ -336,10 +449,14 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
   );
 
   const headlineFontSize = getHeadlineFontSize(headline.length, clampedWidthPct);
-  const headlineLineHeight = getHeadlineLineHeight(
+  const baseHeadlineLineHeight = getHeadlineLineHeight(
     headlineFontSize,
     fontPreset === "editorial",
   );
+  const headlineLineHeight =
+    headlineHighlight === "none"
+      ? baseHeadlineLineHeight
+      : Math.max(baseHeadlineLineHeight, 1.38);
 
   // Alt %14 ince ajans imza alanı = 189px (1350 * 0.14)
   const footerBandHeight = 189;
@@ -482,8 +599,9 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
             style={{
               width: "100%",
               height: "100%",
-              background:
-                "linear-gradient(155deg, #071A52 0%, #163A8A 52%, #0B1942 100%)",
+              background: isStructuredCard
+                ? "linear-gradient(155deg, #001CA8 0%, #0B2A8E 52%, #071430 100%)"
+                : "linear-gradient(155deg, #071A52 0%, #163A8A 52%, #0B1942 100%)",
             }}
           />
         )}
@@ -563,19 +681,24 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
                 lineHeight: headlineLineHeight,
                 letterSpacing: fontPreset === "poster" ? "0.01em" : "-0.02em",
                 textTransform: fontPreset === "editorial" ? "none" : "uppercase",
-                textShadow: isDarkTextColor
-                  ? "0 1px 12px rgba(255, 255, 255, 0.35)"
-                  : "0 4px 22px rgba(0, 4, 24, 0.46)",
+                textShadow:
+                  headlineHighlight !== "none"
+                    ? "none"
+                    : isDarkTextColor
+                      ? "0 1px 12px rgba(255, 255, 255, 0.35)"
+                      : "0 4px 22px rgba(0, 4, 24, 0.46)",
                 overflowWrap: "break-word",
                 wordBreak: "normal",
                 boxSizing: "border-box",
               }}
             >
-              {renderAccentHeadline(
-                headline,
-                freeLayout.palette.text_color,
-                freeLayout.palette.accent_color,
-              )}
+              {headlineHighlight !== "none"
+                ? renderHighlightedHeadline(headline, headlineHighlight)
+                : renderAccentHeadline(
+                    headline,
+                    freeLayout.palette.text_color,
+                    freeLayout.palette.accent_color,
+                  )}
             </div>
           ) : null}
 
@@ -599,7 +722,7 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
                   ? "0 1px 8px rgba(255, 255, 255, 0.35)"
                   : "0 2px 14px rgba(0, 4, 24, 0.48)",
                 display: "-webkit-box",
-                WebkitLineClamp: 3,
+                WebkitLineClamp: isStructuredCard ? 2 : 3,
                 WebkitBoxOrient: "vertical",
                 overflow: "hidden",
                 overflowWrap: "break-word",
@@ -607,6 +730,87 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
               }}
             >
               {subheadline}
+            </div>
+          ) : null}
+
+          {isStructuredCard && structuredCardRows.length > 0 ? (
+            <div
+              data-editor-block="structured_card_list"
+              style={{
+                width: "100%",
+                marginTop: 6,
+                display: "flex",
+                flexDirection: "column",
+                gap: structuredCardRows.length >= 5 ? 10 : 14,
+                overflow: "hidden",
+                boxSizing: "border-box",
+              }}
+            >
+              {structuredCardRows.map((itemText, idx) => {
+                const isCompact = structuredCardRows.length >= 5;
+                const rowBg = isDarkTextColor
+                  ? "rgba(7, 26, 82, 0.92)"
+                  : "rgba(255, 255, 255, 0.95)";
+                const rowFg = isDarkTextColor ? "#FFFFFF" : "#071A52";
+                const indexBg = isDarkTextColor ? "#FFDE00" : "#E30613";
+                const indexFg = isDarkTextColor ? "#001CA8" : "#FFFFFF";
+                return (
+                  <div
+                    key={`${idx}-${itemText.slice(0, 24)}`}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 16,
+                      width: "100%",
+                      padding: isCompact ? "11px 18px" : "14px 20px",
+                      borderRadius: 12,
+                      backgroundColor: rowBg,
+                      borderLeft: "6px solid #E30613",
+                      borderTop: "1px solid rgba(255, 222, 0, 0.45)",
+                      borderRight: "1px solid rgba(255, 222, 0, 0.25)",
+                      borderBottom: "1px solid rgba(255, 222, 0, 0.25)",
+                      boxShadow: "0 8px 20px rgba(0, 8, 42, 0.22)",
+                      boxSizing: "border-box",
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        width: isCompact ? 30 : 34,
+                        height: isCompact ? 30 : 34,
+                        borderRadius: 999,
+                        backgroundColor: indexBg,
+                        color: indexFg,
+                        fontFamily: LOCAL_FONT_STACK,
+                        fontSize: isCompact ? 15 : 17,
+                        fontWeight: 800,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {idx + 1}
+                    </span>
+                    <span
+                      style={{
+                        color: rowFg,
+                        fontFamily: LOCAL_FONT_STACK,
+                        fontSize: isCompact ? 21 : 24,
+                        fontWeight: 700,
+                        lineHeight: 1.28,
+                        letterSpacing: "-0.01em",
+                        overflow: "hidden",
+                        display: "-webkit-box",
+                        WebkitLineClamp: 2,
+                        WebkitBoxOrient: "vertical",
+                        overflowWrap: "break-word",
+                      }}
+                    >
+                      {itemText}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           ) : null}
         </div>

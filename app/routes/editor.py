@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -655,6 +656,14 @@ def get_editor_context(job_id: int, request: Request) -> JSONResponse:
                     "designVariant": parsed_overrides.designVariant,
                 }
             )
+            if parsed_overrides.agencyMode is not None:
+                layout_overrides_payload["agencyMode"] = parsed_overrides.agencyMode
+            if parsed_overrides.artPreset is not None:
+                layout_overrides_payload["artPreset"] = parsed_overrides.artPreset
+            if parsed_overrides.footerStyle is not None:
+                layout_overrides_payload["footerStyle"] = parsed_overrides.footerStyle
+            if parsed_overrides.freeLayout is not None:
+                layout_overrides_payload["freeLayout"] = parsed_overrides.freeLayout
         has_saved_overrides = bool(
             parsed_overrides is not None and not parsed_overrides.is_empty
         )
@@ -668,6 +677,15 @@ def get_editor_context(job_id: int, request: Request) -> JSONResponse:
         shared_params = dict(
             job.generated_props.get("shared_params") or batch.shared_params
         )
+        if isinstance(getattr(template, "recipe", None), Mapping):
+            from app.services.render_worker import _merge_recipe_defaults_into_shared_params
+
+            shared_params = _merge_recipe_defaults_into_shared_params(
+                shared_params,
+                template.recipe,
+                render_engine=getattr(template, "render_engine", None),
+                media_type=getattr(template, "media_type", None),
+            )
         text_fields = dict(job.text_fields or job.generated_props.get("text_fields") or {})
         raw_brand_props = build_brand_props(branch, shared_params=shared_params)
         tone = shared_params.get("background_tone")

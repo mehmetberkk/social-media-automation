@@ -938,7 +938,10 @@ class RenderWorker:
         variant = _extract_explicit_design_variant(job.layout_overrides_json)
         agency_mode: str | None = None
         free_layout: dict[str, Any] | None = None
-        if batch.concept_code == "agency_poster_post":
+        if (
+            batch.concept_code == "agency_poster_post"
+            or getattr(manifest, "renderer_composition_id", None) == "AgencyPosterPost"
+        ):
             ov_obj: dict[str, Any] = {}
             try:
                 loaded_ov = json.loads(job.layout_overrides_json or "{}")
@@ -997,6 +1000,7 @@ class RenderWorker:
                 branch,
                 background_image_path=str(new_bg),
                 layout_overrides=overrides,
+                template=template,
             )
             staged = target_path.parent / (
                 f".tmp_qa_{job_id}_{uuid4().hex[:8]}.{profile_extension}"
@@ -1089,6 +1093,7 @@ class RenderWorker:
                     branch,
                     background_image_path=background_image_path,
                     layout_overrides=layout_overrides,
+                    template=template,
                 )
                 overflow_errors = validate_job_text_fit(
                     manifest,
@@ -1237,6 +1242,52 @@ def _archive_previous_revision(
     return archive_dir
 
 
+def _merge_recipe_defaults_into_shared_params(
+    shared_params: Mapping[str, Any],
+    recipe: Mapping[str, Any] | None,
+    *,
+    render_engine: str | None = None,
+    media_type: MediaType | None = None,
+) -> dict[str, Any]:
+    """Özel şablon reçete varsayılanlarını operatör girdilerini ezmeden shared_params'a ekler."""
+    merged = dict(shared_params)
+    if not isinstance(recipe, Mapping):
+        return merged
+
+    def _set_if_missing(key: str, value: Any) -> None:
+        if value is None:
+            return
+        if key not in merged or merged.get(key) in (None, "", []):
+            merged[key] = value
+
+    engine_mode = recipe.get("engine_mode")
+    _set_if_missing("engine_mode", engine_mode)
+
+    is_post_engine = (
+        render_engine == "AgencyPosterPost"
+        or media_type == MediaType.POST
+        or recipe.get("format") == "POST"
+    )
+    if is_post_engine and engine_mode:
+        derived_agency_mode = "ai_full_art" if engine_mode == "ai_full_art" else "vision_layout"
+        _set_if_missing("agency_mode", derived_agency_mode)
+
+    _set_if_missing("headline_highlight", recipe.get("headline_highlight"))
+    _set_if_missing("footer_style", recipe.get("footer_style"))
+    if "lock_brand_palette" not in merged or merged.get("lock_brand_palette") is None:
+        if recipe.get("lock_brand_palette") is not None:
+            merged["lock_brand_palette"] = bool(recipe["lock_brand_palette"])
+    _set_if_missing("art_preset", recipe.get("art_preset"))
+    raw_refs = recipe.get("style_reference_ids")
+    if isinstance(raw_refs, list) and raw_refs:
+        _set_if_missing("style_reference_ids", list(raw_refs))
+    raw_overlay = recipe.get("overlay_defaults")
+    if isinstance(raw_overlay, Mapping) and "overlay_defaults" not in merged:
+        merged["overlay_defaults"] = dict(raw_overlay)
+
+    return merged
+
+
 def _build_render_props(
     job: ContentJob,
     batch: CampaignBatch,
@@ -1244,9 +1295,17 @@ def _build_render_props(
     *,
     background_image_path: str | None = None,
     layout_overrides: LayoutOverrides | None = None,
+    template: ConceptTemplateRecord | None = None,
 ) -> dict[str, Any]:
     base_props = copy.deepcopy(job.generated_props) if job.generated_props else {}
     shared_params = base_props.get("shared_params") or dict(batch.shared_params)
+    if template is not None and getattr(template, "recipe", None):
+        shared_params = _merge_recipe_defaults_into_shared_params(
+            shared_params,
+            template.recipe,
+            render_engine=getattr(template, "render_engine", None),
+            media_type=getattr(template, "media_type", None),
+        )
     text_fields = base_props.get("text_fields") or dict(job.text_fields)
     brand_props = build_brand_props(branch, shared_params=shared_params)
     result: dict[str, Any] = {
@@ -1278,11 +1337,38 @@ def _build_render_props(
         if manual_bg:
             result["background_image"] = manual_bg
 
-    if layout_overrides is not None and not layout_overrides.is_empty:
-        result["layout_overrides"] = layout_overrides.model_dump(
-            mode="json",
-            exclude_none=True,
-        )
+    raw_ov_keys: set[str] = set()
+    if job.layout_overrides_json:
+        try:
+            loaded_ov = json.loads(job.layout_overrides_json)
+            if isinstance(loaded_ov, Mapping):
+                raw_ov_keys = set(loaded_ov.keys())
+        except json.JSONDecodeError:
+            raw_ov_keys = set()
+
+    ov_dict: dict[str, Any] = (
+        layout_overrides.model_dump(mode="json", exclude_none=True)
+        if layout_overrides is not None and not layout_overrides.is_empty
+        else {}
+    )
+    if template is not None and isinstance(getattr(template, "recipe", None), Mapping):
+        overlay_defaults = template.recipe.get("overlay_defaults")
+        if isinstance(overlay_defaults, Mapping):
+            theme_default = overlay_defaults.get("theme_variant")
+            is_reels = (
+                template.media_type == MediaType.REELS
+                or template.recipe.get("format") == "REELS"
+            )
+            if (
+                theme_default in ("navy", "yellow", "light")
+                and "themeVariant" not in raw_ov_keys
+                and (is_reels or bool(ov_dict))
+            ):
+                ov_dict.setdefault("version", 1)
+                ov_dict["themeVariant"] = theme_default
+
+    if ov_dict:
+        result["layout_overrides"] = ov_dict
     return result
 
 

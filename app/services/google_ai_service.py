@@ -58,30 +58,92 @@ MANDATORY_NEGATIVE_PROMPT_9_16 = (
 )
 
 
+def _aspect_ratio_from_media_type(media_type: Any) -> Literal["4:5", "9:16"] | None:
+    if media_type is None:
+        return None
+    raw = str(getattr(media_type, "value", media_type) or "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("reels", "story_video", "video_story", "story_image", "static_story"):
+        return "9:16"
+    if raw in ("post", "post_image"):
+        return "4:5"
+    return None
+
+
 def resolve_concept_aspect_ratio(
     concept_code: str,
     *,
+    media_type: Any | None = None,
+    aspect_ratio: str | None = None,
+    db_path: Path | None = None,
+    conn: Any | None = None,
     templates_dir: Path | None = None,
 ) -> Literal["4:5", "9:16"]:
-    """Şablon manifest formatına göre otomatik en-boy oranı (`4:5` veya `9:16`) çözer."""
+    """Şablon medya tipi, SQLite kaydı veya disk manifestine göre (`4:5` / `9:16`) çözer."""
+    explicit_ratio = str(aspect_ratio or "").strip()
+    if explicit_ratio in ("4:5", "9:16"):
+        return explicit_ratio  # type: ignore[return-value]
+
+    from_mt = _aspect_ratio_from_media_type(media_type)
+    if from_mt is not None:
+        return from_mt
+
     clean_code = str(concept_code or "").strip()
     if not clean_code or not _CONCEPT_CODE_RE.match(clean_code):
         return "4:5"
+
+    # 1) SQLite DB fallback (diskte template.json olmayan custom_* şablonlar için)
+    db_conn = conn
+    opened_local = False
+    try:
+        if db_conn is None:
+            target_db = Path(db_path) if db_path is not None else Path(get_settings().db_path)
+            if target_db.is_file():
+                import sqlite3
+
+                db_conn = sqlite3.connect(str(target_db), timeout=5)
+                db_conn.row_factory = sqlite3.Row
+                opened_local = True
+        if db_conn is not None:
+            row = db_conn.execute(
+                "SELECT media_type, width, height FROM concept_templates WHERE code = ?",
+                (clean_code,),
+            ).fetchone()
+            if row is not None:
+                db_mt = _aspect_ratio_from_media_type(row["media_type"])
+                if db_mt is not None:
+                    return db_mt
+                w = int(row["width"] or 0)
+                h = int(row["height"] or 0)
+                if w > 0 and h > 0 and (h / w) >= 1.5:
+                    return "9:16"
+    except Exception:
+        pass
+    finally:
+        if opened_local and db_conn is not None:
+            try:
+                db_conn.close()
+            except Exception:
+                pass
+
+    # 2) Disk manifest fallback
     root = Path(templates_dir) if templates_dir is not None else Path(app_config.TEMPLATES_DIR)
     manifest_path = root / clean_code / "template.json"
     if manifest_path.is_file():
         try:
             raw = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                media_type = str(raw.get("media_type") or "").strip().lower()
-                if media_type in ("reels", "story_video", "video_story", "story_image", "static_story"):
-                    return "9:16"
+                disk_mt = _aspect_ratio_from_media_type(raw.get("media_type"))
+                if disk_mt is not None:
+                    return disk_mt
                 width = int(raw.get("width") or 0)
                 height = int(raw.get("height") or 0)
                 if width > 0 and height > 0 and (height / width) >= 1.5:
                     return "9:16"
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             pass
+
     if "reel" in clean_code or "story" in clean_code:
         return "9:16"
     return "4:5"
@@ -606,11 +668,16 @@ def expand_agency_art_prompt(
         return deterministic_fallback
 
 
-def _get_concept_style_hint(concept_code: str) -> str:
-    return CONCEPT_STYLE_HINTS.get(
-        concept_code,
-        "Clean, trustworthy modern Turkish education academy poster aesthetic.",
-    )
+def _get_concept_style_hint(
+    concept_code: str,
+    *,
+    aspect_ratio: Literal["4:5", "9:16"] = "4:5",
+) -> str:
+    if concept_code in CONCEPT_STYLE_HINTS:
+        return CONCEPT_STYLE_HINTS[concept_code]
+    if aspect_ratio == "9:16":
+        return CONCEPT_STYLE_HINTS["branded_reel_video"]
+    return "Clean, trustworthy modern Turkish education academy poster aesthetic."
 
 
 class GoogleAIError(Exception):
@@ -731,7 +798,7 @@ def _build_deterministic_poster_prompt(
 ) -> str:
     layout_rule = LAYOUT_PROMPTS[layout]
     theme_info = THEME_PALETTES[theme]
-    concept_hint = _get_concept_style_hint(concept_code)
+    concept_hint = _get_concept_style_hint(concept_code, aspect_ratio=aspect_ratio)
     subject = re.sub(r"\s+", " ", str(idea_text or "").strip()) or f"{concept_code} educational campaign scene"
     format_label = (
         "9:16 vertical Instagram Reels video background"
@@ -779,13 +846,21 @@ def build_poster_prompt(
     settings: Settings | None = None,
     client: Any | None = None,
     aspect_ratio: Literal["4:5", "9:16"] | None = None,
+    media_type: Any | None = None,
+    db_path: Path | None = None,
+    conn: Any | None = None,
     templates_dir: Path | None = None,
 ) -> str:
     """Türkçe kullanıcı fikrini Gemini Flash ile şablon kurallı İngilizce görsel promptuna çevirir."""
     clean_code = _validate_concept_code(concept_code)
     clean_layout, clean_theme = _validate_layout_and_theme(layout, theme)
-    effective_ratio = aspect_ratio or resolve_concept_aspect_ratio(
-        clean_code, templates_dir=templates_dir
+    effective_ratio = resolve_concept_aspect_ratio(
+        clean_code,
+        media_type=media_type,
+        aspect_ratio=aspect_ratio,
+        db_path=db_path,
+        conn=conn,
+        templates_dir=templates_dir,
     )
     idea_tr = str(user_idea_tr or "").strip()
     fallback = _build_deterministic_poster_prompt(
@@ -804,7 +879,7 @@ def build_poster_prompt(
     )
     try:
         active_client = client or create_genai_client(active)
-        concept_hint = _get_concept_style_hint(clean_code)
+        concept_hint = _get_concept_style_hint(clean_code, aspect_ratio=effective_ratio)
         instruction = (
             "You are an expert commercial art director writing English image-generation prompts "
             f"for {format_desc} of a Turkish private education academy.\n"
@@ -989,6 +1064,10 @@ def generate_background_candidates(
     use_style_references: bool = False,
     style_references_dir: Path | None = None,
     style_reference_items: list[dict[str, Any]] | None = None,
+    media_type: Any | None = None,
+    aspect_ratio: Literal["4:5", "9:16"] | None = None,
+    db_path: Path | None = None,
+    conn: Any | None = None,
     settings: Settings | None = None,
     client: Any | None = None,
     drafts_dir: Path | None = None,
@@ -1004,7 +1083,14 @@ def generate_background_candidates(
     active_client = client or create_genai_client(active)
     api_key = active.gemini_api_key.get_secret_value().strip()
     image_model = (active.gemini_image_model or "gemini-2.5-flash-image").strip()
-    aspect_ratio = resolve_concept_aspect_ratio(clean_code, templates_dir=templates_dir)
+    resolved_ratio = resolve_concept_aspect_ratio(
+        clean_code,
+        media_type=media_type,
+        aspect_ratio=aspect_ratio,
+        db_path=db_path or active.db_path,
+        conn=conn,
+        templates_dir=templates_dir,
+    )
     effective_agency_mode: Literal["vision_layout", "ai_full_art"] | None = (
         agency_mode
         if agency_mode in ("vision_layout", "ai_full_art")
@@ -1047,7 +1133,7 @@ def generate_background_candidates(
                 prompt_used = f"{prompt_used} {build_brand_palette_lock_clause(brand_colors)}".strip()
         else:
             prompt_used = _ensure_mandatory_rules(
-                cleaned_custom, clean_layout, clean_theme, aspect_ratio=aspect_ratio
+                cleaned_custom, clean_layout, clean_theme, aspect_ratio=resolved_ratio
             )
             if effective_agency_mode is not None and lock_brand_palette:
                 prompt_used = f"{prompt_used} {build_brand_palette_lock_clause(brand_colors)}".strip()
@@ -1061,7 +1147,10 @@ def generate_background_candidates(
             user_idea_tr,
             settings=active,
             client=active_client,
-            aspect_ratio=aspect_ratio,
+            aspect_ratio=resolved_ratio,
+            media_type=media_type,
+            db_path=db_path or active.db_path,
+            conn=conn,
             templates_dir=templates_dir,
         )
 
@@ -1083,7 +1172,7 @@ def generate_background_candidates(
             active_client,
             image_model=image_model,
             contents=image_contents,
-            aspect_ratio=aspect_ratio,
+            aspect_ratio=resolved_ratio,
             api_key=api_key,
         )
         draft_id = f"draft_{uuid.uuid4().hex[:12]}"
@@ -1102,7 +1191,7 @@ def generate_background_candidates(
                 "layout": clean_layout,
                 "theme": clean_theme,
                 "concept_code": clean_code,
-                "aspect_ratio": aspect_ratio,
+                "aspect_ratio": resolved_ratio,
                 "model": image_model,
                 "lock_brand_palette": bool(lock_brand_palette),
                 "style_reference_ids": used_ref_ids,
@@ -1123,6 +1212,10 @@ def edit_background_draft(
     art_preset: str | None = None,
     brand_colors: list[str] | tuple[str, ...] | str | None = None,
     lock_brand_palette: bool = True,
+    media_type: Any | None = None,
+    aspect_ratio: Literal["4:5", "9:16"] | None = None,
+    db_path: Path | None = None,
+    conn: Any | None = None,
     settings: Settings | None = None,
     client: Any | None = None,
     drafts_dir: Path | None = None,
@@ -1146,16 +1239,23 @@ def edit_background_draft(
     active_client = client or create_genai_client(active)
     api_key = active.gemini_api_key.get_secret_value().strip()
     image_model = (active.gemini_image_model or "gemini-2.5-flash-image").strip()
-    aspect_ratio = resolve_concept_aspect_ratio(clean_code, templates_dir=templates_dir)
+    resolved_ratio = resolve_concept_aspect_ratio(
+        clean_code,
+        media_type=media_type,
+        aspect_ratio=aspect_ratio,
+        db_path=db_path or active.db_path,
+        conn=conn,
+        templates_dir=templates_dir,
+    )
     format_label = (
         "9:16 vertical Reels video background"
-        if aspect_ratio == "9:16"
+        if resolved_ratio == "9:16"
         else "4:5 vertical poster background"
     )
-    negative_rule = _mandatory_negative_prompt_for_ratio(aspect_ratio)
+    negative_rule = _mandatory_negative_prompt_for_ratio(resolved_ratio)
 
     source_bytes = source_path.read_bytes()
-    concept_hint = _get_concept_style_hint(clean_code)
+    concept_hint = _get_concept_style_hint(clean_code, aspect_ratio=resolved_ratio)
     palette_clause = (
         f" {build_brand_palette_lock_clause(brand_colors)}"
         if (lock_brand_palette and (clean_code == "agency_poster_post" or agency_mode is not None))
@@ -1186,7 +1286,7 @@ def edit_background_draft(
         active_client,
         image_model=image_model,
         contents=[image_part, edit_prompt],
-        aspect_ratio=aspect_ratio,
+        aspect_ratio=resolved_ratio,
         api_key=api_key,
     )
 
@@ -1207,7 +1307,7 @@ def edit_background_draft(
         "layout": clean_layout,
         "theme": clean_theme,
         "concept_code": clean_code,
-        "aspect_ratio": aspect_ratio,
+        "aspect_ratio": resolved_ratio,
         "model": image_model,
     }
 

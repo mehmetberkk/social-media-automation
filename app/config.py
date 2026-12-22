@@ -17,6 +17,7 @@ BACKGROUNDS_DIR = DATA_DIR / "assets" / "backgrounds"
 PREVIEWS_DIR = DATA_DIR / "assets" / "previews"
 STYLE_REFERENCES_DIR = DATA_DIR / "assets" / "style_references"
 AI_DRAFTS_DIR = DATA_DIR / "tmp" / "ai_drafts"
+CUSTOM_TEMPLATE_PREVIEWS_DIR = DATA_DIR / "tmp" / "custom_template_previews"
 DB_PATH = DATA_DIR / "studio.db"
 
 
@@ -195,6 +196,7 @@ def ensure_directories(settings: Settings | None = None) -> None:
         BACKGROUNDS_DIR,
         PREVIEWS_DIR,
         STYLE_REFERENCES_DIR,
+        CUSTOM_TEMPLATE_PREVIEWS_DIR,
         active.ai_drafts_dir,
         active.db_path.parent,
         active.exports_dir,

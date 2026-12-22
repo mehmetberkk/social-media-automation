@@ -14,6 +14,7 @@ import {
   ApiError,
   type ArtDirectionPreset,
   type BranchItem,
+  type CustomTemplateFieldSpec,
   type SharedFieldSpec,
   type StudioTemplate,
   type StyleReferenceItem,
@@ -26,6 +27,7 @@ import {
   humanizeWarning,
 } from '@/lib/utils'
 import { useStudioDialog } from '@/components/StudioDialogProvider'
+import { Badge } from '@/components/ui/badge'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Input } from '@/components/ui/input'
@@ -56,13 +58,79 @@ function buildDefaultSharedValues(template: StudioTemplate): Record<string, stri
       } else {
         values[field.name] = ''
       }
+    } else if (Array.isArray(field.default)) {
+      values[field.name] = field.default.map((item) => String(item).trim()).filter(Boolean).join('\n')
     } else if (field.default !== undefined && field.default !== null) {
       values[field.name] = String(field.default)
     } else {
       values[field.name] = ''
     }
   }
+
+  if (template.recipe) {
+    const r = template.recipe
+    if (r.format === 'POST') {
+      values.engine_mode = String(values.engine_mode || r.engine_mode || 'vision_layout')
+      values.agency_mode = String(
+        values.agency_mode ||
+          (r.engine_mode === 'ai_full_art' ? 'ai_full_art' : 'vision_layout'),
+      )
+      values.headline_highlight = String(
+        values.headline_highlight || r.headline_highlight || 'none',
+      )
+      values.footer_style = String(values.footer_style || r.footer_style || 'centered_emblem')
+      if (values.lock_brand_palette === undefined) {
+        values.lock_brand_palette = r.lock_brand_palette !== false
+      }
+      values.art_preset = String(values.art_preset || r.art_preset || 'royal_blue_doodle')
+    } else if (r.format === 'REELS' && r.overlay_defaults) {
+      values.overlay_style = String(
+        values.overlay_style || r.overlay_defaults.overlay_style || 'top_title_and_bottom',
+      )
+      if (values.include_outro === undefined) {
+        values.include_outro = r.overlay_defaults.include_outro !== false
+      }
+      if (values.keep_original_audio === undefined) {
+        values.keep_original_audio = r.overlay_defaults.keep_original_audio !== false
+      }
+      if (values.auto_hide_top_title === undefined) {
+        values.auto_hide_top_title = r.overlay_defaults.auto_hide_top_title !== false
+      }
+    }
+  }
+
   return values
+}
+
+function extractValidStyleRefIds(
+  template: StudioTemplate,
+  validRefIds: Set<string>,
+): string[] {
+  let rawIds: string[] = []
+  if (Array.isArray(template.recipe?.style_reference_ids)) {
+    rawIds = template.recipe.style_reference_ids
+      .map((id) => String(id ?? '').trim())
+      .filter(Boolean)
+  } else {
+    const refSpec = template.shared_field_specs.find(
+      (f) => f.name === 'style_reference_ids',
+    )
+    if (typeof refSpec?.default === 'string' && refSpec.default.trim()) {
+      rawIds = refSpec.default
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean)
+    }
+  }
+
+  const filtered: string[] = []
+  for (const id of rawIds) {
+    if (validRefIds.has(id) && !filtered.includes(id)) {
+      filtered.push(id)
+    }
+    if (filtered.length >= 3) break
+  }
+  return filtered
 }
 
 export function NewCampaignPage() {
@@ -108,16 +176,19 @@ export function NewCampaignPage() {
           (t) => t.is_active && t.is_selectable && !t.is_deleted,
         )
         const activeBranches = brRes.branches.filter((b) => b.is_active)
+        const loadedRefs = refRes.references ?? []
+        const validRefIds = new Set(loadedRefs.map((r) => r.id))
 
         setTemplates(activeTemplates)
         setBranches(activeBranches)
         setAgencyPresets(presetRes.presets ?? [])
-        setStyleRefs(refRes.references ?? [])
+        setStyleRefs(loadedRefs)
 
         if (activeTemplates.length > 0) {
           const first = activeTemplates[0]
           setSelectedCode(first.code)
           setSharedValues(buildDefaultSharedValues(first))
+          setSelectedStyleRefIds(extractValidStyleRefIds(first, validRefIds))
         }
         setSelectedBranchIds(activeBranches.map((b) => b.id))
       } catch (err) {
@@ -146,9 +217,33 @@ export function NewCampaignPage() {
     [branches, selectedBranchIds],
   )
 
+  const recipeFieldByName = useMemo(() => {
+    const map = new Map<string, CustomTemplateFieldSpec>()
+    for (const rf of selectedTemplate?.recipe?.fields ?? []) {
+      map.set(rf.name, rf)
+      map.set(`shared_${rf.name}`, rf)
+    }
+    return map
+  }, [selectedTemplate])
+
+  const isAgencyPosterPanel =
+    selectedTemplate?.code === 'agency_poster_post' ||
+    selectedTemplate?.render_engine === 'AgencyPosterPost'
+
+  const isCustomAgencyPosterPanel =
+    isAgencyPosterPanel &&
+    (selectedTemplate?.origin === 'custom' ||
+      Boolean(
+        selectedTemplate?.shared_field_specs.some(
+          (f) => f.name === 'engine_mode' || f.name === 'headline_highlight',
+        ),
+      ))
+
   const handleSelectTemplate = (tpl: StudioTemplate) => {
+    const validRefIds = new Set(styleRefs.map((r) => r.id))
     setSelectedCode(tpl.code)
     setSharedValues(buildDefaultSharedValues(tpl))
+    setSelectedStyleRefIds(extractValidStyleRefIds(tpl, validRefIds))
     setSingleFiles({})
     setMultiFiles({})
     setFieldErrors({})
@@ -273,6 +368,11 @@ export function NewCampaignPage() {
       return
     }
 
+    const validRefIds = new Set(styleRefs.map((r) => r.id))
+    const cleanedSelectedStyleRefs = selectedStyleRefIds.filter((id) =>
+      validRefIds.has(id),
+    )
+
     const formData = new FormData()
     formData.append('concept_code', selectedTemplate.code)
     formData.append('target_date', targetDate)
@@ -280,6 +380,7 @@ export function NewCampaignPage() {
       formData.append('branch_ids', String(id))
     }
 
+    let firstListValueForBulletFallback = ''
     for (const field of selectedTemplate.shared_field_specs) {
       const textKey = `shared__${field.name}`
       if (field.type === 'bool') {
@@ -300,10 +401,25 @@ export function NewCampaignPage() {
         const rawText = String(sharedValues[field.name] ?? '').trim()
         if (rawText) formData.append(textKey, rawText)
       } else if (field.name === 'style_reference_ids') {
-        formData.append(textKey, selectedStyleRefIds.join(','))
+        formData.append(textKey, cleanedSelectedStyleRefs.join(','))
       } else {
-        formData.append(textKey, String(sharedValues[field.name] ?? ''))
+        const strVal = String(sharedValues[field.name] ?? '')
+        formData.append(textKey, strVal)
+        if (
+          !firstListValueForBulletFallback &&
+          recipeFieldByName.get(field.name)?.type === 'list' &&
+          strVal.trim()
+        ) {
+          firstListValueForBulletFallback = strVal
+        }
       }
+    }
+
+    if (
+      firstListValueForBulletFallback &&
+      !selectedTemplate.shared_field_specs.some((f) => f.name === 'bullet_list')
+    ) {
+      formData.append('shared__bullet_list', firstListValueForBulletFallback)
     }
 
     setSubmitting(true)
@@ -336,6 +452,14 @@ export function NewCampaignPage() {
     const fieldErrorKey = `shared__${field.name}`
     const fieldErr = fieldErrors[fieldErrorKey]
     const value = sharedValues[field.name]
+    const recipeField = recipeFieldByName.get(field.name)
+    const isListField = recipeField?.type === 'list'
+    const listLineCount = isListField
+      ? String(value ?? '')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean).length
+      : 0
 
     return (
       <div key={field.name} className="space-y-1.5">
@@ -347,11 +471,18 @@ export function NewCampaignPage() {
             {field.label}
             {field.required && <span className="ml-1 text-status-rose">*</span>}
           </label>
-          {field.max_chars && (
-            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-              {String(value ?? '').length}/{field.max_chars}
-            </span>
-          )}
+          <div className="flex items-center gap-2">
+            {isListField && (
+              <span className="rounded border border-border bg-elevated px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                {listLineCount} madde
+              </span>
+            )}
+            {field.max_chars && (
+              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {String(value ?? '').length}/{field.max_chars}
+              </span>
+            )}
+          </div>
         </div>
 
         {field.type === 'bool' ? (
@@ -383,6 +514,10 @@ export function NewCampaignPage() {
                 frame_band: 'İnce Çerçeve Bandı (frame_band)',
                 vision_layout: 'Akıllı Serbest Tuval (Mod A)',
                 ai_full_art: 'Komple AI Ajans Afişi (Mod B)',
+                structured_card: 'Yapılandırılmış Kart',
+                none: 'Vurgusuz',
+                red_strip: 'Kırmızı Şerit',
+                yellow_strip: 'Sarı Şerit',
                 centered_emblem: 'Ortalı Amblem (Önerilen)',
                 minimal_transparent: 'Şeffaf Alt Perde',
                 floating_pill: 'Yarı Saydam Cam Şerit',
@@ -399,12 +534,17 @@ export function NewCampaignPage() {
               )
             })}
           </Select>
-        ) : field.type === 'textarea' || field.type === 'json' ? (
+        ) : field.type === 'textarea' || field.type === 'json' || isListField ? (
           <Textarea
             id={`field-${field.name}`}
             value={String(value ?? '')}
-            placeholder={field.placeholder ?? ''}
+            placeholder={
+              field.placeholder ||
+              (isListField ? 'Her satıra bir madde yazın' : '')
+            }
             maxLength={field.max_chars ?? undefined}
+            required={Boolean(field.required)}
+            rows={isListField ? 4 : undefined}
             className={field.type === 'json' ? 'font-mono text-xs' : undefined}
             onChange={(e) =>
               setSharedValues((prev) => ({ ...prev, [field.name]: e.target.value }))
@@ -506,6 +646,11 @@ export function NewCampaignPage() {
           />
         )}
 
+        {isListField && (
+          <p className="text-[11px] text-muted-foreground">
+            Her satıra bir madde yazın; tüm şubeler için ortak kampanya bağlamı olarak kullanılır.
+          </p>
+        )}
         {field.help_text && (
           <p className="text-[11px] text-muted-foreground">{field.help_text}</p>
         )}
@@ -633,9 +778,16 @@ export function NewCampaignPage() {
                       )}
                     </div>
                     <div className="p-2.5">
-                      <p className="line-clamp-2 text-xs font-medium leading-snug text-foreground">
-                        {displayTitle}
-                      </p>
+                      <div className="flex items-start justify-between gap-1.5">
+                        <p className="line-clamp-2 text-xs font-medium leading-snug text-foreground">
+                          {displayTitle}
+                        </p>
+                        {tpl.origin === 'custom' && (
+                          <Badge tone="ready" className="shrink-0 px-1.5 py-0 text-[10px]">
+                            Özel
+                          </Badge>
+                        )}
+                      </div>
                       <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
                         {formatMediaTypeLabel(tpl.media_type)} · {tpl.pool_count} görsel
                       </p>
@@ -676,11 +828,16 @@ export function NewCampaignPage() {
               </div>
             </div>
 
-            {selectedTemplate?.code === 'agency_poster_post' && (
+            {isAgencyPosterPanel && (
               <div className="space-y-4 rounded-lg border border-border bg-elevated/40 p-4">
                 <div className="space-y-2">
                   <p className="text-xs font-medium text-foreground">Üretim Modu</p>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div
+                    className={cn(
+                      'grid grid-cols-1 gap-2.5',
+                      isCustomAgencyPosterPanel ? 'sm:grid-cols-3' : 'sm:grid-cols-2',
+                    )}
+                  >
                     {(
                       [
                         {
@@ -693,9 +850,25 @@ export function NewCampaignPage() {
                           title: 'Komple AI Ajans Afişi',
                           desc: 'Tam sanat & alt logo: tipografi görsele gömülü, alt %16 kurumsal şube bandı temiz.',
                         },
+                        ...(isCustomAgencyPosterPanel
+                          ? [
+                              {
+                                value: 'structured_card',
+                                title: 'Yapılandırılmış Kart',
+                                desc: 'Liste, takvim veya program maddelerini yüksek kontrastlı kart şeritleriyle sunar.',
+                              },
+                            ]
+                          : []),
                       ] as const
                     ).map((mode) => {
-                      const active = String(sharedValues.agency_mode ?? 'vision_layout') === mode.value
+                      const activeMode = isCustomAgencyPosterPanel
+                        ? String(
+                            sharedValues.engine_mode ??
+                              sharedValues.agency_mode ??
+                              'vision_layout',
+                          )
+                        : String(sharedValues.agency_mode ?? 'vision_layout')
+                      const active = activeMode === mode.value
                       return (
                         <button
                           key={mode.value}
@@ -703,7 +876,11 @@ export function NewCampaignPage() {
                           onClick={() =>
                             setSharedValues((prev) => ({
                               ...prev,
-                              agency_mode: mode.value,
+                              engine_mode: mode.value,
+                              agency_mode:
+                                mode.value === 'ai_full_art'
+                                  ? 'ai_full_art'
+                                  : 'vision_layout',
                             }))
                           }
                           className={cn(
@@ -722,6 +899,60 @@ export function NewCampaignPage() {
                     })}
                   </div>
                 </div>
+
+                {isCustomAgencyPosterPanel && (
+                  <div className="space-y-2 border-t border-border pt-3">
+                    <p className="text-xs font-medium text-foreground">Başlık Vurgu Şeridi</p>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          {
+                            value: 'none',
+                            label: 'Vurgusuz',
+                            swatchClass: 'bg-zinc-600',
+                          },
+                          {
+                            value: 'red_strip',
+                            label: 'Kırmızı Şerit',
+                            swatchClass: 'bg-[#E30613]',
+                          },
+                          {
+                            value: 'yellow_strip',
+                            label: 'Sarı Şerit',
+                            swatchClass: 'bg-[#FFDE00]',
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const active =
+                          String(sharedValues.headline_highlight ?? 'none') === opt.value
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() =>
+                              setSharedValues((prev) => ({
+                                ...prev,
+                                headline_highlight: opt.value,
+                              }))
+                            }
+                            className={cn(
+                              'flex cursor-pointer items-center justify-center gap-2 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors',
+                              active
+                                ? 'border-foreground bg-surface text-foreground'
+                                : 'border-border bg-surface/40 text-muted-foreground hover:border-border-strong hover:text-foreground',
+                            )}
+                          >
+                            <span
+                              className={cn('h-2.5 w-2.5 shrink-0 rounded-sm', opt.swatchClass)}
+                              aria-hidden="true"
+                            />
+                            <span>{opt.label}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {agencyPresets.length > 0 && (
                   <div className="space-y-2">
@@ -973,8 +1204,10 @@ export function NewCampaignPage() {
                   .filter(
                     (field) =>
                       !(
-                        selectedTemplate.code === 'agency_poster_post' &&
-                        (field.name === 'agency_mode' ||
+                        isAgencyPosterPanel &&
+                        (field.name === 'engine_mode' ||
+                          field.name === 'agency_mode' ||
+                          field.name === 'headline_highlight' ||
                           field.name === 'art_preset' ||
                           field.name === 'footer_style' ||
                           field.name === 'lock_brand_palette' ||

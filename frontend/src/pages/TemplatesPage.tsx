@@ -2,10 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import {
   CheckCircle2,
   ChevronDown,
+  Copy,
   Image as ImageIcon,
   Layers,
   Loader2,
+  Pencil,
   Play,
+  Plus,
   RotateCcw,
   Trash2,
   Upload,
@@ -29,6 +32,7 @@ import {
   humanizeWarning,
 } from '@/lib/utils'
 import { useStudioDialog } from '@/components/StudioDialogProvider'
+import { CustomTemplateWizard } from '@/components/CustomTemplateWizard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -150,6 +154,11 @@ export function TemplatesPage() {
 
   const [cardDeletingCode, setCardDeletingCode] = useState<string | null>(null)
   const [restoringCode, setRestoringCode] = useState<string | null>(null)
+  const [duplicatingCode, setDuplicatingCode] = useState<string | null>(null)
+
+  const [wizardOpen, setWizardOpen] = useState(false)
+  const [wizardMode, setWizardMode] = useState<'create' | 'edit'>('create')
+  const [wizardTemplate, setWizardTemplate] = useState<StudioTemplate | null>(null)
 
   const [poolTab, setPoolTab] = useState<'pool' | 'ai'>('pool')
   const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null)
@@ -882,6 +891,59 @@ export function TemplatesPage() {
     await runBulkDeletePending(targetCodes, false, false)
   }
 
+  const openCreateWizard = () => {
+    setWizardMode('create')
+    setWizardTemplate(null)
+    setWizardOpen(true)
+  }
+
+  const openEditWizard = (tpl: StudioTemplate) => {
+    setWizardMode('edit')
+    setWizardTemplate(tpl)
+    setWizardOpen(true)
+  }
+
+  const handleWizardSaved = (_savedTpl: StudioTemplate, _mode: 'create' | 'edit') => {
+    setPreviewCacheToken(Date.now())
+    void loadTemplates(true)
+  }
+
+  const handleDuplicateTemplate = async (tpl: StudioTemplate) => {
+    setDuplicatingCode(tpl.code)
+    try {
+      const res = await api.duplicateTemplate(tpl.code)
+      setPreviewCacheToken(Date.now())
+      await loadTemplates(true)
+      await notify({
+        title: 'Şablon çoğaltıldı',
+        description: `"${tpl.name}" şablonundan bağımsız bir özel şablon oluşturuldu.`,
+        rows: [
+          { label: 'Kaynak Şablon', value: tpl.name },
+          { label: 'Yeni Şablon', value: res.template.name },
+          { label: 'Kod', value: res.template.code },
+          { label: 'Tür', value: 'Özel Şablon' },
+          {
+            label: 'Durum',
+            value:
+              res.template.is_active && res.template.visual_approved
+                ? 'Aktif'
+                : 'Onay Bekliyor',
+          },
+        ],
+        tone: 'success',
+      })
+    } catch (err) {
+      await notify({
+        title: 'Şablon çoğaltılamadı',
+        description:
+          err instanceof ApiError ? err.message : 'Şablon çoğaltılırken hata oluştu.',
+        tone: 'error',
+      })
+    } finally {
+      setDuplicatingCode(null)
+    }
+  }
+
   const handleRestoreTemplate = async (tpl: StudioTemplate) => {
     setRestoringCode(tpl.code)
     try {
@@ -1039,9 +1101,12 @@ export function TemplatesPage() {
                 <h3 className="line-clamp-2 text-sm font-medium leading-snug tracking-tight text-foreground">
                   {displayTitle}
                 </h3>
-                <Badge tone={isApproved ? 'emerald' : 'amber'} dot>
-                  {isApproved ? 'Aktif' : 'Onay Bekliyor'}
-                </Badge>
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+                  {tpl.origin === 'custom' && <Badge tone="ready">Özel</Badge>}
+                  <Badge tone={isApproved ? 'emerald' : 'amber'} dot>
+                    {isApproved ? 'Aktif' : 'Onay Bekliyor'}
+                  </Badge>
+                </div>
               </div>
 
               {tpl.description && (
@@ -1051,28 +1116,61 @@ export function TemplatesPage() {
               )}
 
               <div className="mt-auto pt-2.5">
-                <div className="flex items-center justify-between gap-2 border-t border-border pt-2 text-[11px] tabular-nums text-muted-foreground">
+                <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border pt-2 text-[11px] tabular-nums text-muted-foreground">
                   <span className="truncate">
                     <span className="font-mono tabular-nums">{ratio}</span> {mediaLabel} ·{' '}
                     {tpl.pool_count} görsel
                   </span>
-                  <button
-                    type="button"
-                    disabled={isCardDeleting}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void handleDeleteCardTemplate(tpl)
-                    }}
-                    aria-label={`${tpl.name} şablonunu sil`}
-                    className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-border bg-elevated/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose disabled:opacity-50"
-                  >
-                    {isCardDeleting ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Trash2 className="h-3 w-3" />
+                  <div className="flex shrink-0 items-center gap-1">
+                    {tpl.origin === 'custom' && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          openEditWizard(tpl)
+                        }}
+                        aria-label={`${tpl.name} şablonunu düzenle`}
+                        className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-border bg-elevated/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-border-strong hover:text-foreground"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        Düzenle
+                      </button>
                     )}
-                    Sil
-                  </button>
+                    <button
+                      type="button"
+                      disabled={duplicatingCode === tpl.code}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleDuplicateTemplate(tpl)
+                      }}
+                      aria-label={`${tpl.name} şablonunu çoğalt`}
+                      className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-border bg-elevated/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-border-strong hover:text-foreground disabled:opacity-50"
+                    >
+                      {duplicatingCode === tpl.code ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      Çoğalt
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isCardDeleting}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleDeleteCardTemplate(tpl)
+                      }}
+                      aria-label={`${tpl.name} şablonunu sil`}
+                      className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-border bg-elevated/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose disabled:opacity-50"
+                    >
+                      {isCardDeleting ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
+                      Sil
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1103,40 +1201,46 @@ export function TemplatesPage() {
           </p>
         </div>
 
-        {!loading && liveTemplates.length > 0 && (
-          <div
-            role="tablist"
-            aria-label="Şablon durum filtresi"
-            className="inline-flex rounded-lg border border-border bg-surface p-1"
-          >
-            {(
-              [
-                { id: 'all', label: `Tümü (${liveTemplates.length})` },
-                { id: 'active', label: `Aktif Şablonlar (${activeTemplates.length})` },
-                { id: 'pending', label: `Onay Bekleyenler (${pendingTemplates.length})` },
-              ] as const
-            ).map((tab) => {
-              const active = filter === tab.id
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setFilter(tab.id)}
-                  className={cn(
-                    'cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium transition-colors duration-150',
-                    active
-                      ? 'bg-elevated text-foreground'
-                      : 'text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  {tab.label}
-                </button>
-              )
-            })}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          {!loading && liveTemplates.length > 0 && (
+            <div
+              role="tablist"
+              aria-label="Şablon durum filtresi"
+              className="inline-flex rounded-lg border border-border bg-surface p-1"
+            >
+              {(
+                [
+                  { id: 'all', label: `Tümü (${liveTemplates.length})` },
+                  { id: 'active', label: `Aktif Şablonlar (${activeTemplates.length})` },
+                  { id: 'pending', label: `Onay Bekleyenler (${pendingTemplates.length})` },
+                ] as const
+              ).map((tab) => {
+                const active = filter === tab.id
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setFilter(tab.id)}
+                    className={cn(
+                      'cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium transition-colors duration-150',
+                      active
+                        ? 'bg-elevated text-foreground'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {tab.label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+          <Button variant="primary" size="md" onClick={openCreateWizard}>
+            <Plus className="h-4 w-4" />
+            Yeni Şablon Oluştur
+          </Button>
+        </div>
       </div>
 
       {loading ? (
@@ -1163,15 +1267,21 @@ export function TemplatesPage() {
             loadError && deletedTemplates.length === 0
               ? loadError
               : deletedTemplates.length > 0
-                ? 'Tüm şablonlar kaldırılmış görünüyor. Aşağıdaki "Silinen Şablonlar" bölümünden geri yükleyebilirsiniz.'
-                : 'Şablon dizininde tanımlı tasarım şablonları burada listelenir.'
+                ? 'Tüm şablonlar kaldırılmış görünüyor. Türkçe tarifle yeni bir özel şablon oluşturabilir veya "Silinen Şablonlar" bölümünden geri yükleyebilirsiniz.'
+                : 'Türkçe tarifle hemen yeni bir özel şablon oluşturabilirsiniz.'
           }
           action={
-            loadError && deletedTemplates.length === 0 ? (
-              <Button variant="outline" size="md" onClick={() => void loadTemplates()}>
-                Tekrar Dene
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {loadError && deletedTemplates.length === 0 && (
+                <Button variant="outline" size="md" onClick={() => void loadTemplates()}>
+                  Tekrar Dene
+                </Button>
+              )}
+              <Button variant="primary" size="md" onClick={openCreateWizard}>
+                <Plus className="h-4 w-4" />
+                Yeni Şablon Oluştur
               </Button>
-            ) : undefined
+            </div>
           }
         />
       ) : filter === 'all' ? (
@@ -1263,9 +1373,12 @@ export function TemplatesPage() {
                       )}
                     </div>
                     <div className="min-w-0 space-y-0.5">
-                      <p className="truncate text-xs font-medium text-foreground">
-                        {tpl.name}
-                      </p>
+                      <div className="flex items-center gap-1.5">
+                        <p className="truncate text-xs font-medium text-foreground">
+                          {tpl.name}
+                        </p>
+                        {tpl.origin === 'custom' && <Badge tone="ready">Özel</Badge>}
+                      </div>
                       <p className="truncate text-[11px] tabular-nums text-muted-foreground">
                         <code className="font-mono text-subtle-foreground">{tpl.code}</code> ·{' '}
                         {formatAspectRatio(tpl.width, tpl.height)}{' '}
@@ -1274,20 +1387,36 @@ export function TemplatesPage() {
                       </p>
                     </div>
                   </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={isRestoring}
-                    onClick={() => void handleRestoreTemplate(tpl)}
-                    className="h-7 shrink-0 px-2.5 text-[11px]"
-                  >
-                    {isRestoring ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <RotateCcw className="h-3 w-3" />
-                    )}
-                    Geri Yükle
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={duplicatingCode === tpl.code}
+                      onClick={() => void handleDuplicateTemplate(tpl)}
+                      className="h-7 shrink-0 px-2.5 text-[11px]"
+                    >
+                      {duplicatingCode === tpl.code ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      Çoğalt
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={isRestoring}
+                      onClick={() => void handleRestoreTemplate(tpl)}
+                      className="h-7 shrink-0 px-2.5 text-[11px]"
+                    >
+                      {isRestoring ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <RotateCcw className="h-3 w-3" />
+                      )}
+                      Geri Yükle
+                    </Button>
+                  </div>
                 </div>
               )
             })}
@@ -1304,18 +1433,46 @@ export function TemplatesPage() {
         size="xl"
         headerExtra={
           selectedTemplate ? (
-            <Badge
-              tone={
-                selectedTemplate.is_active && selectedTemplate.visual_approved
-                  ? 'emerald'
-                  : 'amber'
-              }
-              dot
-            >
-              {selectedTemplate.is_active && selectedTemplate.visual_approved
-                ? 'Aktif'
-                : 'Onay Bekliyor'}
-            </Badge>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {selectedTemplate.origin === 'custom' && <Badge tone="ready">Özel</Badge>}
+              <Badge
+                tone={
+                  selectedTemplate.is_active && selectedTemplate.visual_approved
+                    ? 'emerald'
+                    : 'amber'
+                }
+                dot
+              >
+                {selectedTemplate.is_active && selectedTemplate.visual_approved
+                  ? 'Aktif'
+                  : 'Onay Bekliyor'}
+              </Badge>
+              {selectedTemplate.origin === 'custom' && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    const tpl = selectedTemplate
+                    closeTemplateSheet()
+                    openEditWizard(tpl)
+                  }}
+                  className="h-6 px-2 text-[11px]"
+                >
+                  <Pencil className="h-3 w-3" />
+                  Düzenle
+                </Button>
+              )}
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={duplicatingCode === selectedTemplate.code}
+                onClick={() => void handleDuplicateTemplate(selectedTemplate)}
+                className="h-6 px-2 text-[11px]"
+              >
+                <Copy className="h-3 w-3" />
+                Çoğalt
+              </Button>
+            </div>
           ) : null
         }
       >
@@ -2133,6 +2290,14 @@ export function TemplatesPage() {
           </div>
         )}
       </Sheet>
+
+      <CustomTemplateWizard
+        open={wizardOpen}
+        mode={wizardMode}
+        initialTemplate={wizardTemplate}
+        onClose={() => setWizardOpen(false)}
+        onSaved={handleWizardSaved}
+      />
     </div>
   )
 }
