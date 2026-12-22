@@ -29,6 +29,7 @@ import {
   getJobStatusTone,
   isJobInProgressStatus,
 } from '@/lib/utils'
+import { useStudioDialog } from '@/components/StudioDialogProvider'
 import { Badge } from '@/components/ui/badge'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -37,9 +38,11 @@ import { Select } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 
 export function DashboardPage() {
+  const { confirm, notify } = useStudioDialog()
+
   const [data, setData] = useState<DashboardResponse | null>(null)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   const [selectedDate, setSelectedDate] = useState<string>('')
   const [allDates, setAllDates] = useState<boolean>(true)
@@ -51,37 +54,11 @@ export function DashboardPage() {
   const [copiedJobId, setCopiedJobId] = useState<number | null>(null)
   const [exportingZip, setExportingZip] = useState(false)
   const [includeRenderedInZip, setIncludeRenderedInZip] = useState(false)
-  const [toast, setToast] = useState<{ text: string; tone: 'neutral' | 'rose' } | null>(null)
 
   const [batches, setBatches] = useState<BatchSummaryItem[]>([])
   const [selectedJobIds, setSelectedJobIds] = useState<number[]>([])
-  const [confirmDeleteJob, setConfirmDeleteJob] = useState<{
-    jobId: number
-    requiresForce: boolean
-    message: string | null
-  } | null>(null)
-  const [confirmBulkDelete, setConfirmBulkDelete] = useState<{
-    force: boolean
-    targetIds: number[]
-    message: string | null
-  } | null>(null)
   const [bulkDeleting, setBulkDeleting] = useState(false)
-  const [confirmDeleteBatch, setConfirmDeleteBatch] = useState<{
-    batchId: number
-    requiresForce: boolean
-    message: string | null
-  } | null>(null)
   const [deletingBatchId, setDeletingBatchId] = useState<number | null>(null)
-
-  const showToast = useCallback((text: string, tone: 'neutral' | 'rose' = 'neutral') => {
-    setToast({ text, tone })
-  }, [])
-
-  useEffect(() => {
-    if (!toast) return
-    const timer = window.setTimeout(() => setToast(null), 3000)
-    return () => window.clearTimeout(timer)
-  }, [toast])
 
   const fetchBatches = useCallback(async () => {
     try {
@@ -94,7 +71,7 @@ export function DashboardPage() {
 
   const fetchDashboard = useCallback(async () => {
     setLoading(true)
-    setError(null)
+    setLoadError(null)
     try {
       const res = await api.getDashboard({
         date: allDates ? null : selectedDate || undefined,
@@ -111,11 +88,17 @@ export function DashboardPage() {
         setSelectedDate(res.filters.today)
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Pano verileri yüklenemedi.')
+      const msg = err instanceof ApiError ? err.message : 'Pano verileri yüklenemedi.'
+      setLoadError(msg)
+      void notify({
+        title: 'Pano verileri yüklenemedi',
+        description: msg,
+        tone: 'error',
+      })
     } finally {
       setLoading(false)
     }
-  }, [allDates, branchId, conceptCode, selectedDate, status])
+  }, [allDates, branchId, conceptCode, notify, selectedDate, status])
 
   useEffect(() => {
     void fetchDashboard()
@@ -140,22 +123,47 @@ export function DashboardPage() {
     try {
       const res = await api.approveJob(job.id)
       replaceJob(res.job)
-      showToast(`${job.branch_display_name} içeriği onaylandı.`)
+      await notify({
+        title: 'İçerik onaylandı',
+        description: `${job.branch_display_name} içeriği onaylandı.`,
+        tone: 'success',
+      })
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Onay işlemi başarısız.', 'rose')
+      await notify({
+        title: 'Onay başarısız',
+        description: err instanceof ApiError ? err.message : 'Onay işlemi başarısız.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobId(null)
     }
   }
 
   const handleMarkPublished = async (job: DashboardJob) => {
+    const accepted = await confirm({
+      title: 'Paylaşıldı olarak işaretlensin mi?',
+      description: `${job.branch_display_name} (${job.concept_name}) içeriği "Paylaşıldı" durumuna geçirilecek.`,
+      confirmLabel: 'Paylaşıldı İşaretle',
+      cancelLabel: 'Vazgeç',
+      tone: 'warning',
+    })
+    if (!accepted) return
+
     setBusyJobId(job.id)
     try {
       const res = await api.markJobPublished(job.id)
       replaceJob(res.job)
-      showToast(`${job.branch_display_name} paylaşıldı olarak işaretlendi.`)
+      await notify({
+        title: 'Paylaşıldı olarak işaretlendi',
+        description: `${job.branch_display_name} paylaşıldı olarak işaretlendi.`,
+        tone: 'success',
+      })
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'İşlem başarısız.', 'rose')
+      await notify({
+        title: 'İşlem başarısız',
+        description: err instanceof ApiError ? err.message : 'İşlem başarısız.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobId(null)
     }
@@ -166,9 +174,18 @@ export function DashboardPage() {
     try {
       const res = await api.retryRenderJob(job.id)
       replaceJob(res.job)
-      showToast(`${job.branch_display_name} tekrar render kuyruğuna alındı.`)
+      await notify({
+        title: 'Render kuyruğuna alındı',
+        description: `${job.branch_display_name} tekrar render kuyruğuna alındı.`,
+        tone: 'success',
+      })
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Yeniden render başlatılamadı.', 'rose')
+      await notify({
+        title: 'Yeniden render başlatılamadı',
+        description:
+          err instanceof ApiError ? err.message : 'Yeniden render başlatılamadı.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobId(null)
     }
@@ -178,9 +195,17 @@ export function DashboardPage() {
     setBusyJobId(job.id)
     try {
       await api.openJobFolder(job.id)
-      showToast('Çıktı klasörü açıldı.')
+      await notify({
+        title: 'Çıktı klasörü açıldı',
+        description: 'Çıktı klasörü dosya yöneticisinde açıldı.',
+        tone: 'info',
+      })
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Klasör açılamadı.', 'rose')
+      await notify({
+        title: 'Klasör açılamadı',
+        description: err instanceof ApiError ? err.message : 'Klasör açılamadı.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobId(null)
     }
@@ -190,7 +215,11 @@ export function DashboardPage() {
     const hashtagLine = job.hashtags.length > 0 ? `\n\n${job.hashtags.join(' ')}` : ''
     const fullCaption = `${job.caption || ''}${hashtagLine}`.trim()
     if (!fullCaption) {
-      showToast('Kopyalanacak açıklama metni bulunamadı.', 'rose')
+      await notify({
+        title: 'Açıklama bulunamadı',
+        description: 'Kopyalanacak açıklama metni bulunamadı.',
+        tone: 'warning',
+      })
       return
     }
     const ok = await copyTextToClipboard(fullCaption)
@@ -200,7 +229,11 @@ export function DashboardPage() {
         setCopiedJobId((curr) => (curr === job.id ? null : curr))
       }, 1800)
     } else {
-      showToast('Pano erişimi başarısız oldu.', 'rose')
+      await notify({
+        title: 'Pano erişimi başarısız',
+        description: 'Açıklama metni panoya kopyalanamadı.',
+        tone: 'error',
+      })
     }
   }
 
@@ -225,12 +258,18 @@ export function DashboardPage() {
         includeRendered: includeRenderedInZip,
       })
       const { filename } = await api.downloadZipArchive(url, 'dagitim-paketi.zip')
-      showToast(`Dağıtım paketi indirildi: ${filename}`)
+      await notify({
+        title: 'Dağıtım paketi indirildi',
+        description: `ZIP paketi hazır: ${filename}`,
+        tone: 'success',
+      })
     } catch (err) {
-      showToast(
-        err instanceof ApiError ? err.message : 'ZIP paketi indirilemedi.',
-        'rose',
-      )
+      await notify({
+        title: 'ZIP paketi indirilemedi',
+        description:
+          err instanceof ApiError ? err.message : 'ZIP paketi indirilemedi.',
+        tone: 'error',
+      })
     } finally {
       setExportingZip(false)
     }
@@ -240,34 +279,59 @@ export function DashboardPage() {
     setSelectedJobIds((prev) =>
       prev.includes(jobId) ? prev.filter((id) => id !== jobId) : [...prev, jobId],
     )
-    setConfirmBulkDelete(null)
   }
 
-  const handleConfirmDeleteJob = async (job: DashboardJob, force: boolean) => {
+  const runDeleteJob = async (job: DashboardJob, force: boolean): Promise<void> => {
     setBusyJobId(job.id)
     try {
       await api.deleteJob(job.id, force)
-      setConfirmDeleteJob(null)
       setSelectedJobIds((prev) => prev.filter((id) => id !== job.id))
-      showToast(`${job.branch_display_name} işi kalıcı olarak silindi.`)
       await Promise.all([fetchDashboard(), fetchBatches()])
+      await notify({
+        title: 'İş silindi',
+        description: `${job.branch_display_name} işi kalıcı olarak silindi.`,
+        tone: 'success',
+      })
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force) {
-        setConfirmDeleteJob({
-          jobId: job.id,
-          requiresForce: true,
-          message: err.message,
+      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force && !force) {
+        setBusyJobId(null)
+        const forceAccepted = await confirm({
+          title: 'Aktif render sürüyor',
+          description:
+            err.message ||
+            'Bu işte aktif render sürüyor. Yine de zorla silmek ister misiniz?',
+          confirmLabel: 'Zorla Sil',
+          cancelLabel: 'Vazgeç',
+          tone: 'danger',
         })
-      } else {
-        showToast(err instanceof ApiError ? err.message : 'İş silinemedi.', 'rose')
-        setConfirmDeleteJob(null)
+        if (forceAccepted) {
+          await runDeleteJob(job, true)
+        }
+        return
       }
+      await notify({
+        title: 'İş silinemedi',
+        description: err instanceof ApiError ? err.message : 'İş silinemedi.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobId(null)
     }
   }
 
-  const handleConfirmBulkDelete = async (targetIds: number[], force: boolean) => {
+  const handleDeleteJob = async (job: DashboardJob) => {
+    const accepted = await confirm({
+      title: 'İş kalıcı olarak silinsin mi?',
+      description: `${job.branch_display_name} işi ve üretilen dosyası kalıcı olarak silinecek.`,
+      confirmLabel: 'Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    await runDeleteJob(job, false)
+  }
+
+  const runBulkDeleteJobs = async (targetIds: number[], force: boolean): Promise<void> => {
     if (targetIds.length === 0) return
     setBulkDeleting(true)
     try {
@@ -279,51 +343,123 @@ export function DashboardPage() {
           (res.skipped_reasons[String(id)] ?? '').toLowerCase().includes('render'),
         )
         if (queuedSkipped.length > 0) {
-          setConfirmBulkDelete({
-            force: true,
-            targetIds: queuedSkipped,
-            message: `${res.deleted_ids.length} iş silindi. ${queuedSkipped.length} işte aktif render sürüyor; zorla silmek ister misiniz?`,
+          setBulkDeleting(false)
+          const forceAccepted = await confirm({
+            title: 'Aktif render sürüyor',
+            description: `${res.deleted_ids.length} iş silindi. ${queuedSkipped.length} işte aktif render sürüyor; zorla silmek ister misiniz?`,
+            confirmLabel: 'Zorla Sil',
+            cancelLabel: 'Vazgeç',
+            tone: 'danger',
           })
+          if (forceAccepted) {
+            await runBulkDeleteJobs(queuedSkipped, true)
+          } else if (res.deleted_ids.length > 0) {
+            await notify({
+              title: 'Kısmi silme tamamlandı',
+              description: `${res.deleted_ids.length} iş silindi, ${res.skipped_ids.length} atlandı.`,
+              tone: 'info',
+            })
+          }
           return
         }
       }
-      setConfirmBulkDelete(null)
-      showToast(
-        `${res.deleted_ids.length} iş silindi${
+      await notify({
+        title: 'Toplu silme tamamlandı',
+        description: `${res.deleted_ids.length} iş silindi${
           res.skipped_ids.length > 0 ? `, ${res.skipped_ids.length} atlandı` : ''
         }.`,
-      )
+        tone: 'success',
+      })
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : 'Toplu silme başarısız.', 'rose')
+      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force && !force) {
+        setBulkDeleting(false)
+        const forceAccepted = await confirm({
+          title: 'Aktif render sürüyor',
+          description:
+            err.message ||
+            'Seçilen işlerde aktif render sürüyor. Zorla silmek ister misiniz?',
+          confirmLabel: 'Zorla Sil',
+          cancelLabel: 'Vazgeç',
+          tone: 'danger',
+        })
+        if (forceAccepted) {
+          await runBulkDeleteJobs(targetIds, true)
+        }
+        return
+      }
+      await notify({
+        title: 'Toplu silme başarısız',
+        description:
+          err instanceof ApiError ? err.message : 'Toplu silme başarısız.',
+        tone: 'error',
+      })
     } finally {
       setBulkDeleting(false)
     }
   }
 
-  const handleConfirmDeleteBatch = async (batch: BatchSummaryItem, force: boolean) => {
+  const handleBulkDeleteJobs = async () => {
+    if (selectedJobIds.length === 0) return
+    const targetIds = [...selectedJobIds]
+    const accepted = await confirm({
+      title: 'Seçilen işler silinsin mi?',
+      description: `Seçilen ${targetIds.length} iş ve çıktı dosyaları kalıcı olarak silinecek.`,
+      confirmLabel: 'Onayla ve Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    await runBulkDeleteJobs(targetIds, false)
+  }
+
+  const runDeleteBatch = async (batch: BatchSummaryItem, force: boolean): Promise<void> => {
     setDeletingBatchId(batch.id)
     try {
       const res = await api.deleteBatch(batch.id, force)
-      setConfirmDeleteBatch(null)
       setBatches((prev) => prev.filter((item) => item.id !== batch.id))
       await fetchDashboard()
-      showToast(
-        `Parti #${batch.id} (${res.deleted_jobs_count} iş) kalıcı olarak silindi.`,
-      )
+      await notify({
+        title: 'Parti silindi',
+        description: `Parti #${batch.id} (${res.deleted_jobs_count} iş) kalıcı olarak silindi.`,
+        tone: 'success',
+      })
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force) {
-        setConfirmDeleteBatch({
-          batchId: batch.id,
-          requiresForce: true,
-          message: err.message,
+      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force && !force) {
+        setDeletingBatchId(null)
+        const forceAccepted = await confirm({
+          title: 'Aktif render sürüyor',
+          description:
+            err.message ||
+            `Parti #${batch.id} içinde aktif render sürüyor. Zorla silmek ister misiniz?`,
+          confirmLabel: 'Zorla Sil',
+          cancelLabel: 'Vazgeç',
+          tone: 'danger',
         })
-      } else {
-        showToast(err instanceof ApiError ? err.message : 'Parti silinemedi.', 'rose')
-        setConfirmDeleteBatch(null)
+        if (forceAccepted) {
+          await runDeleteBatch(batch, true)
+        }
+        return
       }
+      await notify({
+        title: 'Parti silinemedi',
+        description: err instanceof ApiError ? err.message : 'Parti silinemedi.',
+        tone: 'error',
+      })
     } finally {
       setDeletingBatchId(null)
     }
+  }
+
+  const handleDeleteBatch = async (batch: BatchSummaryItem) => {
+    const accepted = await confirm({
+      title: `Parti #${batch.id} silinsin mi?`,
+      description: `Parti #${batch.id}, bağlı ${batch.total_jobs} iş ve sahipsiz kampanya dosyaları kalıcı olarak silinecek.`,
+      confirmLabel: 'Partiyi Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    await runDeleteBatch(batch, false)
   }
 
   const jobs = data?.jobs ?? []
@@ -479,29 +615,6 @@ export function DashboardPage() {
         </div>
       </div>
 
-      {/* Inline feedback banner */}
-      {toast && (
-        <div
-          role="status"
-          className={
-            toast.tone === 'rose'
-              ? 'rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2 text-xs text-status-rose'
-              : 'rounded-md border border-border bg-surface px-3.5 py-2 text-xs text-foreground'
-          }
-        >
-          {toast.text}
-        </div>
-      )}
-
-      {error && (
-        <div className="flex items-center justify-between rounded-md border border-status-rose/30 bg-status-rose-bg px-4 py-3 text-xs text-status-rose">
-          <span>{error}</span>
-          <Button variant="outline" size="sm" onClick={() => void fetchDashboard()}>
-            Tekrar Dene
-          </Button>
-        </div>
-      )}
-
       {/* Bulk Selection Action Bar */}
       {jobs.length > 0 && (
         <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-surface px-3.5 py-2 sm:flex-row sm:items-center sm:justify-between">
@@ -511,7 +624,6 @@ export function DashboardPage() {
                 type="checkbox"
                 checked={allVisibleSelected}
                 onChange={() => {
-                  setConfirmBulkDelete(null)
                   setSelectedJobIds(allVisibleSelected ? [] : jobs.map((j) => j.id))
                 }}
                 className="h-3.5 w-3.5 rounded border-border accent-zinc-900 dark:accent-zinc-100"
@@ -525,11 +637,12 @@ export function DashboardPage() {
             )}
           </div>
 
-          {selectedJobIds.length > 0 && !confirmBulkDelete && (
+          {selectedJobIds.length > 0 && (
             <div className="flex items-center gap-2">
               <Button
                 variant="ghost"
                 size="sm"
+                disabled={bulkDeleting}
                 onClick={() => setSelectedJobIds([])}
                 className="h-7 text-xs"
               >
@@ -538,50 +651,8 @@ export function DashboardPage() {
               <Button
                 variant="destructive"
                 size="sm"
-                onClick={() =>
-                  setConfirmBulkDelete({
-                    force: false,
-                    targetIds: selectedJobIds,
-                    message: null,
-                  })
-                }
-                className="h-7 text-xs"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Seçilenleri Sil ({selectedJobIds.length})
-              </Button>
-            </div>
-          )}
-
-          {confirmBulkDelete && (
-            <div
-              role="dialog"
-              aria-label="Toplu iş silme onayı"
-              className="flex flex-wrap items-center gap-2"
-            >
-              <span className="text-xs text-status-rose">
-                {confirmBulkDelete.message ||
-                  `Seçilen ${confirmBulkDelete.targetIds.length} iş ve çıktı dosyaları kalıcı olarak silinecek.`}
-              </span>
-              <Button
-                variant="ghost"
-                size="sm"
                 disabled={bulkDeleting}
-                onClick={() => setConfirmBulkDelete(null)}
-                className="h-7 text-xs"
-              >
-                Vazgeç
-              </Button>
-              <Button
-                variant="destructive"
-                size="sm"
-                disabled={bulkDeleting}
-                onClick={() =>
-                  void handleConfirmBulkDelete(
-                    confirmBulkDelete.targetIds,
-                    confirmBulkDelete.force,
-                  )
-                }
+                onClick={() => void handleBulkDeleteJobs()}
                 className="h-7 text-xs"
               >
                 {bulkDeleting ? (
@@ -589,7 +660,7 @@ export function DashboardPage() {
                 ) : (
                   <Trash2 className="h-3.5 w-3.5" />
                 )}
-                {confirmBulkDelete.force ? 'Zorla Sil' : 'Onayla ve Sil'}
+                Seçilenleri Sil ({selectedJobIds.length})
               </Button>
             </div>
           )}
@@ -616,14 +687,26 @@ export function DashboardPage() {
       ) : jobs.length === 0 ? (
         <EmptyState
           icon={<SlidersHorizontal className="h-4 w-4" />}
-          title={hasActiveFilters ? 'Filtrelere uygun içerik bulunamadı' : 'Henüz üretilmiş afiş yok'}
+          title={
+            loadError && !data
+              ? 'Pano verileri yüklenemedi'
+              : hasActiveFilters
+                ? 'Filtrelere uygun içerik bulunamadı'
+                : 'Henüz üretilmiş afiş yok'
+          }
           description={
-            hasActiveFilters
-              ? 'Tarih, şube veya durum filtrelerini genişleterek diğer içerikleri görebilirsiniz.'
-              : 'İlk şube kampanyanızı oluşturarak 4:5 hazır afişler üretmeye başlayın.'
+            loadError && !data
+              ? loadError
+              : hasActiveFilters
+                ? 'Tarih, şube veya durum filtrelerini genişleterek diğer içerikleri görebilirsiniz.'
+                : 'İlk şube kampanyanızı oluşturarak 4:5 hazır afişler üretmeye başlayın.'
           }
           action={
-            hasActiveFilters ? (
+            loadError && !data ? (
+              <Button variant="outline" size="md" onClick={() => void fetchDashboard()}>
+                Tekrar Dene
+              </Button>
+            ) : hasActiveFilters ? (
               <Button variant="outline" size="md" onClick={resetFilters}>
                 Filtreleri Temizle
               </Button>
@@ -645,7 +728,6 @@ export function DashboardPage() {
             const isBusy = busyJobId === job.id
             const isCopied = copiedJobId === job.id
             const isSelected = selectedJobIds.includes(job.id)
-            const isConfirmingDelete = confirmDeleteJob?.jobId === job.id
             const mediaSrc = job.media_url
               ? `${job.media_url}?v=${encodeURIComponent(job.updated_at || String(job.id))}`
               : null
@@ -851,62 +933,19 @@ export function DashboardPage() {
                           variant="ghost"
                           size="icon"
                           disabled={isBusy}
-                          onClick={() =>
-                            setConfirmDeleteJob(
-                              isConfirmingDelete
-                                ? null
-                                : { jobId: job.id, requiresForce: false, message: null },
-                            )
-                          }
+                          onClick={() => void handleDeleteJob(job)}
                           title="İşi Sil"
                           aria-label={`${job.branch_display_name} işini sil`}
                           className="h-7 w-7 text-muted-foreground hover:bg-status-rose-bg hover:text-status-rose"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          {isBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
                         </Button>
                       </div>
                     </div>
-
-                    {isConfirmingDelete && confirmDeleteJob && (
-                      <div
-                        role="dialog"
-                        aria-label="İş silme onayı"
-                        className="mt-2 space-y-2 rounded-md border border-status-rose/30 bg-status-rose-bg px-2.5 py-2"
-                      >
-                        <p className="text-[11px] leading-snug text-status-rose">
-                          {confirmDeleteJob.message ||
-                            'Bu iş ve üretilen dosyası kalıcı olarak silinecek.'}
-                        </p>
-                        <div className="flex items-center justify-end gap-1.5">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={isBusy}
-                            onClick={() => setConfirmDeleteJob(null)}
-                            className="h-6 px-2 text-[11px]"
-                          >
-                            Vazgeç
-                          </Button>
-                          <Button
-                            variant="destructive"
-                            size="sm"
-                            disabled={isBusy}
-                            onClick={() =>
-                              void handleConfirmDeleteJob(job, confirmDeleteJob.requiresForce)
-                            }
-                            className="h-6 px-2 text-[11px]"
-                          >
-                            {isBusy ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : confirmDeleteJob.requiresForce ? (
-                              'Zorla Sil'
-                            ) : (
-                              'Sil'
-                            )}
-                          </Button>
-                        </div>
-                      </div>
-                    )}
                   </div>
                 </div>
               </article>
@@ -929,7 +968,6 @@ export function DashboardPage() {
 
           <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface">
             {batches.map((batch) => {
-              const isConfirming = confirmDeleteBatch?.batchId === batch.id
               const isDeleting = deletingBatchId === batch.id
               return (
                 <div key={batch.id} className="px-4 py-3">
@@ -968,61 +1006,18 @@ export function DashboardPage() {
                         variant="outline"
                         size="sm"
                         disabled={isDeleting}
-                        onClick={() =>
-                          setConfirmDeleteBatch(
-                            isConfirming
-                              ? null
-                              : { batchId: batch.id, requiresForce: false, message: null },
-                          )
-                        }
+                        onClick={() => void handleDeleteBatch(batch)}
                         className="text-muted-foreground hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {isDeleting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
                         Partiyi Sil
                       </Button>
                     </div>
                   </div>
-
-                  {isConfirming && confirmDeleteBatch && (
-                    <div
-                      role="dialog"
-                      aria-label={`Parti #${batch.id} silme onayı`}
-                      className="mt-2.5 flex flex-col gap-2 rounded-md border border-status-rose/30 bg-status-rose-bg px-3 py-2 sm:flex-row sm:items-center sm:justify-between"
-                    >
-                      <p className="text-xs text-status-rose">
-                        {confirmDeleteBatch.message ||
-                          `Parti #${batch.id}, bağlı ${batch.total_jobs} iş ve sahipsiz kampanya dosyaları kalıcı olarak silinecek.`}
-                      </p>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={isDeleting}
-                          onClick={() => setConfirmDeleteBatch(null)}
-                        >
-                          Vazgeç
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          size="sm"
-                          disabled={isDeleting}
-                          onClick={() =>
-                            void handleConfirmDeleteBatch(
-                              batch,
-                              confirmDeleteBatch.requiresForce,
-                            )
-                          }
-                        >
-                          {isDeleting ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-3.5 w-3.5" />
-                          )}
-                          {confirmDeleteBatch.requiresForce ? 'Zorla Sil' : 'Evet, Partiyi Sil'}
-                        </Button>
-                      </div>
-                    </div>
-                  )}
                 </div>
               )
             })}

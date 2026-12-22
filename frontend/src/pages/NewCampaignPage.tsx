@@ -25,6 +25,7 @@ import {
   formatTemplateCardTitle,
   humanizeWarning,
 } from '@/lib/utils'
+import { useStudioDialog } from '@/components/StudioDialogProvider'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Input } from '@/components/ui/input'
@@ -65,6 +66,7 @@ function buildDefaultSharedValues(template: StudioTemplate): Record<string, stri
 }
 
 export function NewCampaignPage() {
+  const { confirm, notify } = useStudioDialog()
   const navigate = useNavigate()
 
   const [templates, setTemplates] = useState<StudioTemplate[]>([])
@@ -74,8 +76,6 @@ export function NewCampaignPage() {
   const [selectedStyleRefIds, setSelectedStyleRefIds] = useState<string[]>([])
   const [styleRefCategory, setStyleRefCategory] = useState<string>('all')
   const [styleRefBusy, setStyleRefBusy] = useState(false)
-  const [styleRefError, setStyleRefError] = useState<string | null>(null)
-  const [confirmDeleteStyleRefId, setConfirmDeleteStyleRefId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
 
@@ -87,7 +87,6 @@ export function NewCampaignPage() {
   const [selectedBranchIds, setSelectedBranchIds] = useState<number[]>([])
 
   const [submitting, setSubmitting] = useState(false)
-  const [submitError, setSubmitError] = useState<string | null>(null)
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
 
   useEffect(() => {
@@ -153,7 +152,6 @@ export function NewCampaignPage() {
     setSingleFiles({})
     setMultiFiles({})
     setFieldErrors({})
-    setSubmitError(null)
   }
 
   const toggleBranch = (id: number) => {
@@ -163,23 +161,22 @@ export function NewCampaignPage() {
   }
 
   const toggleStyleRef = (refId: string) => {
-    setStyleRefError(null)
-    setSelectedStyleRefIds((prev) => {
-      if (prev.includes(refId)) {
-        return prev.filter((id) => id !== refId)
-      }
-      if (prev.length >= 3) {
-        setStyleRefError('En fazla 3 stil referansı seçebilirsiniz.')
-        return prev
-      }
-      return [...prev, refId]
-    })
+    if (!selectedStyleRefIds.includes(refId) && selectedStyleRefIds.length >= 3) {
+      void notify({
+        title: 'Seçim limiti',
+        description: 'En fazla 3 stil referansı seçebilirsiniz.',
+        tone: 'warning',
+      })
+      return
+    }
+    setSelectedStyleRefIds((prev) =>
+      prev.includes(refId) ? prev.filter((id) => id !== refId) : [...prev, refId],
+    )
   }
 
   const handleUploadStyleRef = async (file: File | null) => {
     if (!file) return
     setStyleRefBusy(true)
-    setStyleRefError(null)
     try {
       const res = await api.uploadStyleReference(file)
       setStyleRefs(res.references)
@@ -188,7 +185,12 @@ export function NewCampaignPage() {
         return [...prev, res.reference.id]
       })
     } catch (err) {
-      setStyleRefError(err instanceof ApiError ? err.message : 'Referans görseli yüklenemedi.')
+      await notify({
+        title: 'Referans yüklenemedi',
+        description:
+          err instanceof ApiError ? err.message : 'Referans görseli yüklenemedi.',
+        tone: 'error',
+      })
     } finally {
       setStyleRefBusy(false)
     }
@@ -196,7 +198,6 @@ export function NewCampaignPage() {
 
   const handleSyncArchive = async () => {
     setStyleRefBusy(true)
-    setStyleRefError(null)
     try {
       const res = await api.syncStyleReferencesArchive()
       setStyleRefs(res.references)
@@ -204,22 +205,44 @@ export function NewCampaignPage() {
         prev.filter((id) => res.references.some((r) => r.id === id)),
       )
     } catch (err) {
-      setStyleRefError(err instanceof ApiError ? err.message : 'Ajans arşivi senkronlanamadı.')
+      await notify({
+        title: 'Arşiv senkronlanamadı',
+        description:
+          err instanceof ApiError ? err.message : 'Ajans arşivi senkronlanamadı.',
+        tone: 'error',
+      })
     } finally {
       setStyleRefBusy(false)
     }
   }
 
-  const handleDeleteStyleRef = async (refId: string) => {
+  const handleDeleteStyleRef = async (ref: StyleReferenceItem) => {
+    const accepted = await confirm({
+      title: 'Stil referansı silinsin mi?',
+      description: `"${ref.label}" referans görseli kalıcı olarak silinecek.`,
+      confirmLabel: 'Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+
     setStyleRefBusy(true)
-    setStyleRefError(null)
     try {
-      const res = await api.deleteStyleReference(refId)
+      const res = await api.deleteStyleReference(ref.id)
       setStyleRefs(res.references)
-      setSelectedStyleRefIds((prev) => prev.filter((id) => id !== refId))
-      setConfirmDeleteStyleRefId((curr) => (curr === refId ? null : curr))
+      setSelectedStyleRefIds((prev) => prev.filter((id) => id !== ref.id))
+      await notify({
+        title: 'Referans silindi',
+        description: `"${ref.label}" stil referansı silindi.`,
+        tone: 'success',
+      })
     } catch (err) {
-      setStyleRefError(err instanceof ApiError ? err.message : 'Referans görseli silinemedi.')
+      await notify({
+        title: 'Referans silinemedi',
+        description:
+          err instanceof ApiError ? err.message : 'Referans görseli silinemedi.',
+        tone: 'error',
+      })
     } finally {
       setStyleRefBusy(false)
     }
@@ -229,11 +252,14 @@ export function NewCampaignPage() {
     e.preventDefault()
     if (!selectedTemplate) return
 
-    setSubmitError(null)
     setFieldErrors({})
 
     if (selectedBranchIds.length === 0) {
-      setSubmitError('En az bir hedef şube seçmelisiniz.')
+      await notify({
+        title: 'Hedef şube seçilmedi',
+        description: 'En az bir hedef şube seçmelisiniz.',
+        tone: 'warning',
+      })
       return
     }
 
@@ -276,12 +302,20 @@ export function NewCampaignPage() {
       navigate(`/studio/batches/${res.batch_id}`)
     } catch (err) {
       if (err instanceof ApiError) {
-        setSubmitError(humanizeWarning(err.message))
         if (err.fieldErrors) {
           setFieldErrors(err.fieldErrors)
         }
+        await notify({
+          title: 'Kampanya oluşturulamadı',
+          description: humanizeWarning(err.message),
+          tone: 'error',
+        })
       } else {
-        setSubmitError('Varyasyonlar üretilirken beklenmeyen bir hata oluştu.')
+        await notify({
+          title: 'Kampanya oluşturulamadı',
+          description: 'Varyasyonlar üretilirken beklenmeyen bir hata oluştu.',
+          tone: 'error',
+        })
       }
     } finally {
       setSubmitting(false)
@@ -862,10 +896,6 @@ export function NewCampaignPage() {
                       </div>
                     )}
 
-                    {styleRefError && (
-                      <p className="text-[11px] text-status-rose">{styleRefError}</p>
-                    )}
-
                     {styleRefs.length === 0 ? (
                       <p className="rounded-md border border-dashed border-border bg-surface/40 px-3 py-2 text-[11px] text-muted-foreground">
                         Henüz stil referansı yok.{' '}
@@ -882,7 +912,6 @@ export function NewCampaignPage() {
                           .slice(0, 24)
                           .map((ref) => {
                             const selected = selectedStyleRefIds.includes(ref.id)
-                            const isConfirming = confirmDeleteStyleRefId === ref.id
                             return (
                               <div
                                 key={ref.id}
@@ -908,42 +937,16 @@ export function NewCampaignPage() {
                                     {ref.label}
                                   </span>
                                 </button>
-                                {isConfirming ? (
-                                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-zinc-950/85 p-1 text-center">
-                                    <span className="text-[10px] font-medium text-white">
-                                      Silinsin mi?
-                                    </span>
-                                    <div className="flex items-center gap-1">
-                                      <button
-                                        type="button"
-                                        disabled={styleRefBusy}
-                                        onClick={() => void handleDeleteStyleRef(ref.id)}
-                                        className="cursor-pointer rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-rose-500 disabled:opacity-50"
-                                      >
-                                        Sil
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={styleRefBusy}
-                                        onClick={() => setConfirmDeleteStyleRefId(null)}
-                                        className="cursor-pointer rounded border border-white/25 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-white hover:bg-zinc-800 disabled:opacity-50"
-                                      >
-                                        İptal
-                                      </button>
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    aria-label={`${ref.label} sil`}
-                                    title={`${ref.label} sil`}
-                                    onClick={() => setConfirmDeleteStyleRefId(ref.id)}
-                                    disabled={styleRefBusy}
-                                    className="absolute right-1 top-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-md border border-white/15 bg-black/70 text-white opacity-75 transition-opacity hover:bg-rose-600 hover:opacity-100 disabled:opacity-40"
-                                  >
-                                    <Trash2 className="h-3 w-3" />
-                                  </button>
-                                )}
+                                <button
+                                  type="button"
+                                  aria-label={`${ref.label} sil`}
+                                  title={`${ref.label} sil`}
+                                  onClick={() => void handleDeleteStyleRef(ref)}
+                                  disabled={styleRefBusy}
+                                  className="absolute right-1 top-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-md border border-white/15 bg-black/70 text-white opacity-75 transition-opacity hover:bg-rose-600 hover:opacity-100 disabled:opacity-40"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
                               </div>
                             )
                           })}
@@ -1053,12 +1056,6 @@ export function NewCampaignPage() {
               </p>
             )}
           </section>
-
-          {submitError && (
-            <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2.5 text-xs text-status-rose">
-              {submitError}
-            </div>
-          )}
 
           {/* Single Primary Filled Button */}
           <div className="flex items-center justify-end gap-3 pt-1">

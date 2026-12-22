@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { Building2, Loader2, Pencil, Plus, Trash2, Upload } from 'lucide-react'
 import { api, ApiError, type BranchItem } from '@/lib/api'
 import { cn, humanizeWarning } from '@/lib/utils'
+import { useStudioDialog } from '@/components/StudioDialogProvider'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -138,17 +139,13 @@ function appendLogoVersion(url: string | null, branch: BranchItem, rev: number):
 }
 
 export function BranchesPage() {
+  const { confirm, notify } = useStudioDialog()
+
   const [branches, setBranches] = useState<BranchItem[]>([])
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [togglingId, setTogglingId] = useState<number | null>(null)
   const [logoRevision, setLogoRevision] = useState(0)
-  const [confirmDelete, setConfirmDelete] = useState<{
-    branchId: number
-    linkedJobsCount: number | null
-    errorText?: string | null
-  } | null>(null)
   const [deletingBranchId, setDeletingBranchId] = useState<number | null>(null)
 
   const [sheetOpen, setSheetOpen] = useState(false)
@@ -164,16 +161,22 @@ export function BranchesPage() {
 
   const loadBranches = useCallback(async () => {
     setLoading(true)
-    setError(null)
+    setLoadError(null)
     try {
       const res = await api.listBranches()
       setBranches(res.branches)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Şube listesi yüklenemedi.')
+      const msg = err instanceof ApiError ? err.message : 'Şube listesi yüklenemedi.'
+      setLoadError(msg)
+      void notify({
+        title: 'Şube listesi yüklenemedi',
+        description: msg,
+        tone: 'error',
+      })
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [notify])
 
   useEffect(() => {
     void loadBranches()
@@ -244,55 +247,80 @@ export function BranchesPage() {
 
   const handleToggleActive = async (branch: BranchItem) => {
     setTogglingId(branch.id)
-    setError(null)
     try {
       const res = await api.toggleBranchActive(branch.id)
       setBranches((prev) =>
         prev.map((item) => (item.id === branch.id ? res.branch : item)),
       )
     } catch (err) {
-      setError(
-        err instanceof ApiError ? err.message : 'Şube durumu güncellenemedi.',
-      )
+      await notify({
+        title: 'Şube durumu güncellenemedi',
+        description:
+          err instanceof ApiError ? err.message : 'Şube durumu güncellenemedi.',
+        tone: 'error',
+      })
     } finally {
       setTogglingId(null)
     }
   }
 
-  const handleConfirmDeleteBranch = async (branch: BranchItem, cascade: boolean) => {
+  const runDeleteBranch = async (branch: BranchItem, cascade: boolean): Promise<void> => {
     setDeletingBranchId(branch.id)
-    setError(null)
-    setNotice(null)
     try {
       const res = await api.deleteBranch(branch.id, cascade)
       setBranches((prev) => prev.filter((item) => item.id !== branch.id))
-      setConfirmDelete(null)
       const jobsSuffix =
         res.deleted_jobs_count > 0 ? ` (${res.deleted_jobs_count} bağlı iş temizlendi.)` : ''
-      setNotice(`"${branch.display_name}" şubesi silindi.${jobsSuffix}`)
+      await notify({
+        title: 'Şube silindi',
+        description: `"${branch.display_name}" şubesi silindi.${jobsSuffix}`,
+        tone: 'success',
+      })
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         const linkedCount = Number(err.data?.linked_jobs_count ?? 0)
+        setDeletingBranchId(null)
         if (linkedCount > 0 && !cascade) {
-          setConfirmDelete({
-            branchId: branch.id,
-            linkedJobsCount: linkedCount,
-            errorText: null,
+          const cascadeAccepted = await confirm({
+            title: 'Bağlı işler bulunuyor',
+            description: `Bu şubeye bağlı ${linkedCount} iş bulunuyor. Şubeyi ve bağlı tüm işleri birlikte silmek istiyor musunuz?`,
+            confirmLabel: `Şubeyi ve ${linkedCount} İşi Sil`,
+            cancelLabel: 'Vazgeç',
+            tone: 'danger',
           })
+          if (cascadeAccepted) {
+            await runDeleteBranch(branch, true)
+          }
           return
         }
-        setConfirmDelete({
-          branchId: branch.id,
-          linkedJobsCount: null,
-          errorText: err.message,
+        await notify({
+          title: 'Şube silinemedi',
+          description: err.message,
+          tone: 'error',
         })
       } else {
-        setError(err instanceof ApiError ? err.message : 'Şube silinemedi.')
-        setConfirmDelete(null)
+        await notify({
+          title: 'Şube silinemedi',
+          description: err instanceof ApiError ? err.message : 'Şube silinemedi.',
+          tone: 'error',
+        })
       }
     } finally {
       setDeletingBranchId(null)
     }
+  }
+
+  const handleDeleteBranch = async (branch: BranchItem) => {
+    const accepted = await confirm({
+      title: `"${branch.display_name}" silinsin mi?`,
+      description:
+        'Bu şube ve başka şubede kullanılmayan logoları kalıcı olarak silinecek.',
+      confirmLabel: 'Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    await runDeleteBranch(branch, false)
   }
 
   const handleSubmit = async (event: FormEvent) => {
@@ -327,22 +355,31 @@ export function BranchesPage() {
 
     setSubmitting(true)
     try {
+      let successTitle = ''
+      let successDescription = ''
       if (editingBranch) {
         const res = await api.updateBranch(editingBranch.id, formData)
         setBranches((prev) =>
           prev.map((b) => (b.id === res.branch.id ? res.branch : b)),
         )
-        setNotice(`"${res.branch.display_name}" şube profili güncellendi.`)
+        successTitle = 'Şube güncellendi'
+        successDescription = `"${res.branch.display_name}" şube profili güncellendi.`
       } else {
         const res = await api.createBranch(formData)
         setBranches((prev) => [...prev, res.branch])
-        setNotice(`"${res.branch.display_name}" şubesi oluşturuldu.`)
+        successTitle = 'Şube oluşturuldu'
+        successDescription = `"${res.branch.display_name}" şubesi oluşturuldu.`
       }
       setLogoRevision((r) => r + 1)
       setSheetOpen(false)
       setEditingBranch(null)
       setLightLogoFile(null)
       setDarkLogoFile(null)
+      await notify({
+        title: successTitle,
+        description: successDescription,
+        tone: 'success',
+      })
     } catch (err) {
       if (err instanceof ApiError) {
         const parsed = mapBranchErrorToFields(err.message, err.fieldErrors)
@@ -393,21 +430,6 @@ export function BranchesPage() {
         </Button>
       </div>
 
-      {notice && (
-        <div
-          role="status"
-          className="rounded-md border border-status-emerald/30 bg-status-emerald-bg px-3.5 py-2 text-xs text-status-emerald"
-        >
-          {notice}
-        </div>
-      )}
-
-      {error && (
-        <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2 text-xs text-status-rose">
-          {error}
-        </div>
-      )}
-
       {loading ? (
         <div className="space-y-2.5">
           {Array.from({ length: 4 }).map((_, idx) => (
@@ -417,20 +439,29 @@ export function BranchesPage() {
       ) : branches.length === 0 ? (
         <EmptyState
           icon={<Building2 className="h-4 w-4" />}
-          title="Kayıtlı şube bulunamadı"
-          description="İlk şube profilinizi ekleyerek afiş üretiminde marka kimliğini kullanmaya başlayın."
+          title={loadError ? 'Şube listesi yüklenemedi' : 'Kayıtlı şube bulunamadı'}
+          description={
+            loadError
+              ? loadError
+              : 'İlk şube profilinizi ekleyerek afiş üretiminde marka kimliğini kullanmaya başlayın.'
+          }
           action={
-            <Button variant="outline" size="md" onClick={openCreateSheet}>
-              <Plus className="h-4 w-4" />
-              Yeni Şube Ekle
-            </Button>
+            loadError ? (
+              <Button variant="outline" size="md" onClick={() => void loadBranches()}>
+                Tekrar Dene
+              </Button>
+            ) : (
+              <Button variant="outline" size="md" onClick={openCreateSheet}>
+                <Plus className="h-4 w-4" />
+                Yeni Şube Ekle
+              </Button>
+            )
           }
         />
       ) : (
         <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface">
           {branches.map((branch) => {
             const isToggling = togglingId === branch.id
-            const isConfirmingDelete = confirmDelete?.branchId === branch.id
             const isDeleting = deletingBranchId === branch.id
             const cleanedWarnings = branch.warnings.map(humanizeWarning)
             const lightLogoSrc = appendLogoVersion(branch.logo_url, branch, logoRevision)
@@ -555,65 +586,18 @@ export function BranchesPage() {
                       variant="outline"
                       size="sm"
                       disabled={isDeleting}
-                      onClick={() =>
-                        setConfirmDelete(
-                          isConfirmingDelete
-                            ? null
-                            : { branchId: branch.id, linkedJobsCount: null, errorText: null },
-                        )
-                      }
+                      onClick={() => void handleDeleteBranch(branch)}
                       className="text-muted-foreground hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      {isDeleting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
                       Şubeyi Sil
                     </Button>
                   </div>
                 </div>
-
-                {isConfirmingDelete && confirmDelete && (
-                  <div
-                    role="dialog"
-                    aria-label={`${branch.display_name} silme onayı`}
-                    className="mt-3 flex flex-col gap-2.5 rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
-                  >
-                    <p className="text-xs leading-relaxed text-status-rose">
-                      {confirmDelete.linkedJobsCount !== null
-                        ? `Bu şubeye bağlı ${confirmDelete.linkedJobsCount} iş bulunuyor. Şubeyi ve bağlı tüm işleri birlikte silmek istiyor musunuz?`
-                        : confirmDelete.errorText ||
-                          `"${branch.display_name}" şubesi ve başka şubede kullanılmayan logoları kalıcı olarak silinecek.`}
-                    </p>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={isDeleting}
-                        onClick={() => setConfirmDelete(null)}
-                      >
-                        Vazgeç
-                      </Button>
-                      <Button
-                        variant="destructive"
-                        size="sm"
-                        disabled={isDeleting}
-                        onClick={() =>
-                          void handleConfirmDeleteBranch(
-                            branch,
-                            confirmDelete.linkedJobsCount !== null,
-                          )
-                        }
-                      >
-                        {isDeleting ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-3.5 w-3.5" />
-                        )}
-                        {confirmDelete.linkedJobsCount !== null
-                          ? `Şubeyi ve ${confirmDelete.linkedJobsCount} İşi Sil`
-                          : 'Evet, Sil'}
-                      </Button>
-                    </div>
-                  </div>
-                )}
               </div>
             )
           })}

@@ -28,6 +28,7 @@ import {
   formatTemplateCardTitle,
   humanizeWarning,
 } from '@/lib/utils'
+import { useStudioDialog } from '@/components/StudioDialogProvider'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -126,44 +127,27 @@ function formatDeletedAt(iso: string | null | undefined): string | null {
 }
 
 export function TemplatesPage() {
+  const { confirm, notify } = useStudioDialog()
+
   const [templates, setTemplates] = useState<StudioTemplate[]>([])
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [filter, setFilter] = useState<TemplateFilter>('all')
 
   const [selectedCode, setSelectedCode] = useState<string | null>(null)
   const [approvingCode, setApprovingCode] = useState<string | null>(null)
   const [generatingSampleCode, setGeneratingSampleCode] = useState<string | null>(null)
-  const [sampleError, setSampleError] = useState<string | null>(null)
-  const [sampleNotice, setSampleNotice] = useState<string | null>(null)
   const [previewCacheToken, setPreviewCacheToken] = useState<number>(0)
 
   const [backgrounds, setBackgrounds] = useState<BackgroundPoolItem[]>([])
   const [poolLoading, setPoolLoading] = useState(false)
-  const [poolError, setPoolError] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
-  const [uploadError, setUploadError] = useState<string | null>(null)
-  const [uploadNotice, setUploadNotice] = useState<string | null>(null)
   const [dragActive, setDragActive] = useState(false)
-  const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null)
   const [deletingName, setDeletingName] = useState<string | null>(null)
 
   const [selectedPendingCodes, setSelectedPendingCodes] = useState<string[]>([])
-  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false)
   const [bulkDeleting, setBulkDeleting] = useState(false)
-  const [bulkConflict, setBulkConflict] = useState<{
-    codes: string[]
-    totalBatches: number
-    totalJobs: number
-  } | null>(null)
 
-  const [cardConfirmCode, setCardConfirmCode] = useState<string | null>(null)
-  const [cardConflict, setCardConflict] = useState<{
-    code: string
-    batches: number
-    jobs: number
-  } | null>(null)
   const [cardDeletingCode, setCardDeletingCode] = useState<string | null>(null)
   const [restoringCode, setRestoringCode] = useState<string | null>(null)
 
@@ -182,29 +166,33 @@ export function TemplatesPage() {
   const [aiGenerating, setAiGenerating] = useState(false)
   const [aiEditing, setAiEditing] = useState(false)
   const [aiSaving, setAiSaving] = useState(false)
-  const [aiError, setAiError] = useState<string | null>(null)
-  const [aiNotice, setAiNotice] = useState<string | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const loadTemplates = useCallback(async (silent = false) => {
     if (!silent) {
       setLoading(true)
-      setError(null)
+      setLoadError(null)
     }
     try {
       const res = await api.listTemplates(true)
       setTemplates(res.templates)
     } catch (err) {
       if (!silent) {
-        setError(err instanceof ApiError ? err.message : 'Şablonlar yüklenemedi.')
+        const msg = err instanceof ApiError ? err.message : 'Şablonlar yüklenemedi.'
+        setLoadError(msg)
+        void notify({
+          title: 'Şablonlar yüklenemedi',
+          description: msg,
+          tone: 'error',
+        })
       }
     } finally {
       if (!silent) {
         setLoading(false)
       }
     }
-  }, [])
+  }, [notify])
 
   useEffect(() => {
     void loadTemplates()
@@ -243,18 +231,20 @@ export function TemplatesPage() {
 
   const loadBackgrounds = useCallback(async (conceptCode: string) => {
     setPoolLoading(true)
-    setPoolError(null)
     try {
       const res = await api.listTemplateBackgrounds(conceptCode)
       setBackgrounds(res.backgrounds)
     } catch (err) {
-      setPoolError(
-        err instanceof ApiError ? err.message : 'Arka plan havuzu yüklenemedi.',
-      )
+      void notify({
+        title: 'Arka plan havuzu yüklenemedi',
+        description:
+          err instanceof ApiError ? err.message : 'Arka plan havuzu yüklenemedi.',
+        tone: 'error',
+      })
     } finally {
       setPoolLoading(false)
     }
-  }, [])
+  }, [notify])
 
   const resetAiState = () => {
     setAiDraftSlots([])
@@ -262,8 +252,6 @@ export function TemplatesPage() {
     setAiActiveVersionIdx(0)
     setAiRevisionText('')
     setAiSaveLabel('')
-    setAiError(null)
-    setAiNotice(null)
     setAiGenerating(false)
     setAiEditing(false)
     setAiSaving(false)
@@ -272,12 +260,6 @@ export function TemplatesPage() {
   const openTemplateSheet = (tpl: StudioTemplate) => {
     setSelectedCode(tpl.code)
     setBackgrounds([])
-    setPoolError(null)
-    setUploadError(null)
-    setUploadNotice(null)
-    setSampleError(null)
-    setSampleNotice(null)
-    setConfirmDeleteName(null)
     setDragActive(false)
     setPoolTab('pool')
     setAiLayout(tpl.code === 'exam_schedule_post' ? 'center_stage' : 'top_hero')
@@ -287,11 +269,6 @@ export function TemplatesPage() {
 
   const closeTemplateSheet = () => {
     setSelectedCode(null)
-    setConfirmDeleteName(null)
-    setUploadError(null)
-    setUploadNotice(null)
-    setSampleError(null)
-    setSampleNotice(null)
     setDragActive(false)
     setPoolTab('pool')
     resetAiState()
@@ -299,8 +276,6 @@ export function TemplatesPage() {
 
   const handleGenerateSamplePreview = async (tpl: StudioTemplate) => {
     setGeneratingSampleCode(tpl.code)
-    setSampleError(null)
-    setSampleNotice(null)
     try {
       const res = await api.generateTemplateSamplePreview(tpl.code)
       const nowToken = Date.now()
@@ -308,17 +283,22 @@ export function TemplatesPage() {
       setTemplates((prev) =>
         prev.map((item) => (item.code === tpl.code ? res.template : item)),
       )
-      setSampleNotice(
-        res.sample_video_url
+      await notify({
+        title: 'Örnek prova hazır',
+        description: res.sample_video_url
           ? '9:16 örnek Reels provası ve poster karesi üretildi.'
           : '4:5 örnek prova görseli üretildi.',
-      )
+        tone: 'success',
+      })
     } catch (err) {
-      setSampleError(
-        err instanceof ApiError
-          ? err.message
-          : 'Örnek prova üretilirken hata oluştu.',
-      )
+      await notify({
+        title: 'Örnek prova üretilemedi',
+        description:
+          err instanceof ApiError
+            ? err.message
+            : 'Örnek prova üretilirken hata oluştu.',
+        tone: 'error',
+      })
     } finally {
       setGeneratingSampleCode(null)
     }
@@ -326,22 +306,26 @@ export function TemplatesPage() {
 
   const handleApprove = async (tpl: StudioTemplate) => {
     setApprovingCode(tpl.code)
-    setNotice(null)
-    setError(null)
-    setUploadError(null)
     try {
       const res = await api.approveTemplate(tpl.code)
       setTemplates((prev) =>
         prev.map((item) => (item.code === tpl.code ? res.template : item)),
       )
-      setNotice(`"${res.template.name}" onaylandı ve kampanya seçiminde aktif hale getirildi.`)
+      await notify({
+        title: 'Şablon onaylandı',
+        description: `"${res.template.name}" onaylandı ve kampanya seçiminde aktif hale getirildi.`,
+        tone: 'success',
+      })
     } catch (err) {
       const msg =
         err instanceof ApiError
           ? humanizeWarning(err.message)
           : 'Şablon onaylanırken hata oluştu.'
-      setError(msg)
-      setPoolError(msg)
+      await notify({
+        title: 'Şablon onaylanamadı',
+        description: msg,
+        tone: 'error',
+      })
     } finally {
       setApprovingCode(null)
     }
@@ -354,16 +338,16 @@ export function TemplatesPage() {
 
     const invalid = fileArray.filter((f) => !isSupportedBackgroundFile(f))
     if (invalid.length > 0) {
-      setUploadError(
-        `Desteklenmeyen dosya formatı (${invalid.map((f) => f.name).join(', ')}). Yalnızca .jpg, .jpeg, .png, .webp yüklenebilir.`,
-      )
+      await notify({
+        title: 'Desteklenmeyen dosya formatı',
+        description: `Yalnızca .jpg, .jpeg, .png, .webp yüklenebilir.`,
+        details: invalid.map((f) => f.name),
+        tone: 'warning',
+      })
       return
     }
 
     setUploading(true)
-    setUploadError(null)
-    setUploadNotice(null)
-    setConfirmDeleteName(null)
     try {
       const res = await api.uploadTemplateBackgrounds(selectedTemplate.code, fileArray)
       setBackgrounds(res.backgrounds)
@@ -378,14 +362,21 @@ export function TemplatesPage() {
             : item,
         ),
       )
-      setUploadNotice(`${res.uploaded.length} görsel havuza eklendi.`)
       void loadTemplates(true)
+      await notify({
+        title: 'Görseller havuza eklendi',
+        description: `${res.uploaded.length} görsel havuza eklendi.`,
+        tone: 'success',
+      })
     } catch (err) {
-      setUploadError(
-        err instanceof ApiError
-          ? err.message
-          : 'Görseller yüklenirken hata oluştu.',
-      )
+      await notify({
+        title: 'Görseller yüklenemedi',
+        description:
+          err instanceof ApiError
+            ? err.message
+            : 'Görseller yüklenirken hata oluştu.',
+        tone: 'error',
+      })
     } finally {
       setUploading(false)
       if (fileInputRef.current) {
@@ -406,13 +397,19 @@ export function TemplatesPage() {
 
   const handleDeleteBackground = async (filename: string) => {
     if (!selectedTemplate) return
+    const accepted = await confirm({
+      title: 'Havuz görseli silinsin mi?',
+      description: `"${filename}" görseli arka plan havuzundan kalıcı olarak kaldırılacak.`,
+      confirmLabel: 'Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+
     setDeletingName(filename)
-    setPoolError(null)
-    setUploadNotice(null)
     try {
       const res = await api.deleteTemplateBackground(selectedTemplate.code, filename)
       setBackgrounds(res.backgrounds)
-      setConfirmDeleteName(null)
       setTemplates((prev) =>
         prev.map((item) =>
           item.code === selectedTemplate.code
@@ -425,10 +422,18 @@ export function TemplatesPage() {
         ),
       )
       void loadTemplates(true)
+      await notify({
+        title: 'Görsel silindi',
+        description: `"${filename}" arka plan havuzundan kaldırıldı.`,
+        tone: 'success',
+      })
     } catch (err) {
-      setPoolError(
-        err instanceof ApiError ? err.message : 'Görsel silinirken hata oluştu.',
-      )
+      await notify({
+        title: 'Görsel silinemedi',
+        description:
+          err instanceof ApiError ? err.message : 'Görsel silinirken hata oluştu.',
+        tone: 'error',
+      })
     } finally {
       setDeletingName(null)
     }
@@ -442,8 +447,6 @@ export function TemplatesPage() {
   const handleAIGenerate = async () => {
     if (!selectedTemplate || !aiConfigured || aiBusy) return
     setAiGenerating(true)
-    setAiError(null)
-    setAiNotice(null)
     try {
       const res = await api.generateAIBackgrounds({
         concept_code: selectedTemplate.code,
@@ -458,11 +461,14 @@ export function TemplatesPage() {
       setAiActiveVersionIdx(0)
       setAiRevisionText('')
     } catch (err) {
-      setAiError(
-        err instanceof ApiError
-          ? err.message
-          : 'AI arka plan taslağı üretilirken hata oluştu.',
-      )
+      await notify({
+        title: 'AI taslağı üretilemedi',
+        description:
+          err instanceof ApiError
+            ? err.message
+            : 'AI arka plan taslağı üretilirken hata oluştu.',
+        tone: 'error',
+      })
     } finally {
       setAiGenerating(false)
     }
@@ -472,12 +478,14 @@ export function TemplatesPage() {
     if (!selectedTemplate || !activeDraft || !aiConfigured || aiBusy) return
     const instruction = aiRevisionText.trim()
     if (!instruction) {
-      setAiError('Lütfen bir revize talimatı yazın.')
+      await notify({
+        title: 'Revize talimatı gerekli',
+        description: 'Lütfen bir revize talimatı yazın.',
+        tone: 'warning',
+      })
       return
     }
     setAiEditing(true)
-    setAiError(null)
-    setAiNotice(null)
     try {
       const res = await api.editAIBackground({
         draft_id: activeDraft.draft_id,
@@ -495,11 +503,14 @@ export function TemplatesPage() {
       setAiActiveVersionIdx(nextVersionIdx)
       setAiRevisionText('')
     } catch (err) {
-      setAiError(
-        err instanceof ApiError
-          ? err.message
-          : 'Taslak revize edilirken hata oluştu.',
-      )
+      await notify({
+        title: 'Taslak revize edilemedi',
+        description:
+          err instanceof ApiError
+            ? err.message
+            : 'Taslak revize edilirken hata oluştu.',
+        tone: 'error',
+      })
     } finally {
       setAiEditing(false)
     }
@@ -508,8 +519,6 @@ export function TemplatesPage() {
   const handleAISaveToPool = async () => {
     if (!selectedTemplate || !activeDraft || aiBusy) return
     setAiSaving(true)
-    setAiError(null)
-    setAiNotice(null)
     try {
       const res = await api.saveAIDraftToPool({
         draft_id: activeDraft.draft_id,
@@ -519,15 +528,22 @@ export function TemplatesPage() {
         label: aiSaveLabel.trim() || null,
       })
       setAiSaveLabel('')
-      setAiNotice(`"${res.filename}" arka plan havuzuna kaydedildi.`)
       await loadBackgrounds(selectedTemplate.code)
       void loadTemplates(true)
+      await notify({
+        title: 'Taslak havuza kaydedildi',
+        description: `"${res.filename}" arka plan havuzuna kaydedildi.`,
+        tone: 'success',
+      })
     } catch (err) {
-      setAiError(
-        err instanceof ApiError
-          ? err.message
-          : 'Taslak havuza kaydedilirken hata oluştu.',
-      )
+      await notify({
+        title: 'Taslak kaydedilemedi',
+        description:
+          err instanceof ApiError
+            ? err.message
+            : 'Taslak havuza kaydedilirken hata oluştu.',
+        tone: 'error',
+      })
     } finally {
       setAiSaving(false)
     }
@@ -555,20 +571,19 @@ export function TemplatesPage() {
   }, [pendingTemplates, selectedPendingCodes])
 
   const handleTogglePendingSelect = (code: string) => {
-    setBulkConflict(null)
     setSelectedPendingCodes((prev) =>
       prev.includes(code) ? prev.filter((item) => item !== code) : [...prev, code],
     )
   }
 
-  const handleDeleteCardTemplate = async (tpl: StudioTemplate, cascade = false) => {
+  const runDeleteCardTemplate = async (
+    tpl: StudioTemplate,
+    cascade: boolean,
+    force: boolean,
+  ): Promise<void> => {
     setCardDeletingCode(tpl.code)
-    setError(null)
-    setNotice(null)
     try {
-      const res = await api.deleteTemplate(tpl.code, cascade, false)
-      setCardConfirmCode(null)
-      setCardConflict(null)
+      const res = await api.deleteTemplate(tpl.code, cascade, force)
       setSelectedPendingCodes((prev) => prev.filter((c) => c !== tpl.code))
       if (selectedCode === tpl.code) {
         closeTemplateSheet()
@@ -578,44 +593,92 @@ export function TemplatesPage() {
         res.deleted_batches_count > 0 || res.deleted_jobs_count > 0
           ? ` (${res.deleted_batches_count} parti, ${res.deleted_jobs_count} iş temizlendi)`
           : ''
-      setNotice(
-        `"${tpl.name}" listeden kaldırıldı${linkedNote}. Diskteki manifest dosyaları korundu.`,
-      )
+      await notify({
+        title: 'Şablon listeden kaldırıldı',
+        description: `"${tpl.name}" listeden kaldırıldı${linkedNote}. Diskteki manifest dosyaları korundu.`,
+        tone: 'success',
+      })
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         const batches = Number(err.data?.linked_batches_count ?? 0)
         const jobs = Number(err.data?.linked_jobs_count ?? 0)
-        setCardConfirmCode(tpl.code)
-        setCardConflict({ code: tpl.code, batches, jobs })
-      } else {
-        setError(
-          err instanceof ApiError ? err.message : 'Şablon silinirken hata oluştu.',
-        )
+        const requiresForce = Boolean(err.data?.requires_force)
+        setCardDeletingCode(null)
+
+        if (requiresForce && !force) {
+          const forceAccepted = await confirm({
+            title: 'Aktif işlem sürüyor',
+            description:
+              err.message ||
+              'Bu şablona bağlı aktif bir işlem sürüyor. Zorla kaldırmak istiyor musunuz?',
+            details:
+              batches > 0 || jobs > 0
+                ? [`Bağlı kampanya: ${batches}`, `Bağlı iş: ${jobs}`]
+                : undefined,
+            confirmLabel: 'Zorla Sil',
+            cancelLabel: 'Vazgeç',
+            tone: 'danger',
+          })
+          if (forceAccepted) {
+            await runDeleteCardTemplate(tpl, cascade || batches > 0 || jobs > 0, true)
+          }
+          return
+        }
+
+        if (!cascade && (batches > 0 || jobs > 0)) {
+          const cascadeAccepted = await confirm({
+            title: 'Bağlı kayıtlar bulunuyor',
+            description: `Bu şablona bağlı ${batches} kampanya ve ${jobs} iş bulunuyor. Bağlı kayıt ve çıktılarla birlikte silinsin mi?`,
+            confirmLabel: 'Birlikte Sil',
+            cancelLabel: 'Vazgeç',
+            tone: 'danger',
+          })
+          if (cascadeAccepted) {
+            await runDeleteCardTemplate(tpl, true, force)
+          }
+          return
+        }
+
+        await notify({
+          title: 'Şablon silinemedi',
+          description: err.message,
+          tone: 'error',
+        })
+        return
       }
+
+      await notify({
+        title: 'Şablon silinemedi',
+        description:
+          err instanceof ApiError ? err.message : 'Şablon silinirken hata oluştu.',
+        tone: 'error',
+      })
     } finally {
       setCardDeletingCode(null)
     }
   }
 
-  const handleBulkDeletePending = async (cascade = false) => {
-    const targetCodes =
-      cascade && bulkConflict
-        ? bulkConflict.codes
-        : effectiveSelectedPendingCodes.length > 0
-          ? effectiveSelectedPendingCodes
-          : pendingTemplates.map((t) => t.code)
+  const handleDeleteCardTemplate = async (tpl: StudioTemplate) => {
+    const accepted = await confirm({
+      title: 'Şablon kaldırılsın mı?',
+      description: `"${tpl.name}" şablonu listeden kaldırılacak. Diskteki manifest dosyaları korunur.`,
+      confirmLabel: 'Kaldır',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    await runDeleteCardTemplate(tpl, false, false)
+  }
 
-    if (targetCodes.length === 0) {
-      setBulkConfirmOpen(false)
-      setBulkConflict(null)
-      return
-    }
-
+  const runBulkDeletePending = async (
+    targetCodes: string[],
+    cascade: boolean,
+    force: boolean,
+  ): Promise<void> => {
+    if (targetCodes.length === 0) return
     setBulkDeleting(true)
-    setError(null)
-    setNotice(null)
     try {
-      const res = await api.bulkDeleteTemplates(targetCodes, cascade, false)
+      const res = await api.bulkDeleteTemplates(targetCodes, cascade, force)
       if (selectedCode && res.deleted_codes.includes(selectedCode)) {
         closeTemplateSheet()
       }
@@ -628,53 +691,111 @@ export function TemplatesPage() {
         (res.linked_summary.total_batches > 0 || res.linked_summary.total_jobs > 0)
 
       if (hasLinkedConflict) {
-        setBulkConfirmOpen(true)
-        setBulkConflict({
-          codes: linkedCodes,
-          totalBatches: res.linked_summary.total_batches,
-          totalJobs: res.linked_summary.total_jobs,
-        })
         setSelectedPendingCodes(linkedCodes)
-        if (res.deleted_codes.length > 0) {
-          setNotice(
-            `${res.deleted_codes.length} şablon kaldırıldı; ${linkedCodes.length} şablonda bağlı kayıt bulunduğu için onayınız bekleniyor.`,
-          )
+        setBulkDeleting(false)
+        const cascadeAccepted = await confirm({
+          title: 'Bağlı kayıtlar bulunuyor',
+          description: `${linkedCodes.length} şablona bağlı ${res.linked_summary.total_batches} kampanya ve ${res.linked_summary.total_jobs} iş bulunuyor. Bağlı kayıt ve çıktılarla birlikte silinsin mi?`,
+          details:
+            res.deleted_codes.length > 0
+              ? [`${res.deleted_codes.length} şablon listeden kaldırıldı.`]
+              : undefined,
+          confirmLabel: 'Birlikte Sil',
+          cancelLabel: 'Vazgeç',
+          tone: 'danger',
+        })
+        if (cascadeAccepted) {
+          await runBulkDeletePending(linkedCodes, true, force)
+        } else if (res.deleted_codes.length > 0) {
+          await notify({
+            title: 'Kısmi temizlik tamamlandı',
+            description: `${res.deleted_codes.length} şablon kaldırıldı; ${linkedCodes.length} şablonda bağlı kayıt olduğu için bırakıldı.`,
+            tone: 'info',
+          })
         }
-      } else {
-        setBulkConfirmOpen(false)
-        setBulkConflict(null)
-        setSelectedPendingCodes([])
-        const linkedNote =
-          res.deleted_batches_count > 0 || res.deleted_jobs_count > 0
-            ? ` (${res.deleted_batches_count} parti, ${res.deleted_jobs_count} iş temizlendi)`
-            : ''
-        setNotice(
-          `${res.deleted_codes.length} şablon listeden kaldırıldı${linkedNote}. Diskteki manifest dosyaları korundu.`,
-        )
+        return
       }
+
+      setSelectedPendingCodes([])
+      const linkedNote =
+        res.deleted_batches_count > 0 || res.deleted_jobs_count > 0
+          ? ` (${res.deleted_batches_count} parti, ${res.deleted_jobs_count} iş temizlendi)`
+          : ''
+      await notify({
+        title: 'Şablonlar kaldırıldı',
+        description: `${res.deleted_codes.length} şablon listeden kaldırıldı${linkedNote}. Diskteki manifest dosyaları korundu.`,
+        tone: 'success',
+      })
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.message
-          : 'Onay bekleyen şablonlar silinirken hata oluştu.',
-      )
+      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force && !force) {
+        setBulkDeleting(false)
+        const forceAccepted = await confirm({
+          title: 'Aktif işlem sürüyor',
+          description:
+            err.message ||
+            'Seçili şablonlarda aktif işlem bulunuyor. Zorla kaldırmak istiyor musunuz?',
+          confirmLabel: 'Zorla Sil',
+          cancelLabel: 'Vazgeç',
+          tone: 'danger',
+        })
+        if (forceAccepted) {
+          await runBulkDeletePending(targetCodes, cascade, true)
+        }
+        return
+      }
+      await notify({
+        title: 'Şablonlar silinemedi',
+        description:
+          err instanceof ApiError
+            ? err.message
+            : 'Onay bekleyen şablonlar silinirken hata oluştu.',
+        tone: 'error',
+      })
     } finally {
       setBulkDeleting(false)
     }
   }
 
+  const handleBulkDeletePending = async () => {
+    const isSelectionMode = effectiveSelectedPendingCodes.length > 0
+    const targetCodes = isSelectionMode
+      ? effectiveSelectedPendingCodes
+      : pendingTemplates.map((t) => t.code)
+
+    if (targetCodes.length === 0) return
+
+    const accepted = await confirm({
+      title: isSelectionMode
+        ? 'Seçili şablonlar kaldırılsın mı?'
+        : 'Onay bekleyenler temizlensin mi?',
+      description: isSelectionMode
+        ? `Seçili ${targetCodes.length} onay bekleyen şablon listeden kaldırılacak. Diskteki manifest dosyaları korunur.`
+        : `Onay bekleyen ${targetCodes.length} şablon listeden kaldırılacak. Diskteki manifest dosyaları korunur.`,
+      confirmLabel: isSelectionMode ? `Seçilenleri Sil (${targetCodes.length})` : 'Tümünü Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    await runBulkDeletePending(targetCodes, false, false)
+  }
+
   const handleRestoreTemplate = async (tpl: StudioTemplate) => {
     setRestoringCode(tpl.code)
-    setError(null)
-    setNotice(null)
     try {
       await api.restoreTemplate(tpl.code)
       await loadTemplates(true)
-      setNotice(`"${tpl.name}" geri yüklendi.`)
+      await notify({
+        title: 'Şablon geri yüklendi',
+        description: `"${tpl.name}" geri yüklendi.`,
+        tone: 'success',
+      })
     } catch (err) {
-      setError(
-        err instanceof ApiError ? err.message : 'Şablon geri yüklenirken hata oluştu.',
-      )
+      await notify({
+        title: 'Şablon geri yüklenemedi',
+        description:
+          err instanceof ApiError ? err.message : 'Şablon geri yüklenirken hata oluştu.',
+        tone: 'error',
+      })
     } finally {
       setRestoringCode(null)
     }
@@ -686,125 +807,44 @@ export function TemplatesPage() {
     const pendingCount = pendingTemplates.length
 
     return (
-      <div className="space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-medium tracking-tight text-foreground">
-              Onay Bekleyenler
-            </h2>
-            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-elevated px-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-              {pendingCount}
-            </span>
-          </div>
-
-          {pendingCount > 0 && (
-            <div className="flex items-center gap-2">
-              {isSelectionMode && (
-                <button
-                  type="button"
-                  disabled={bulkDeleting}
-                  onClick={() => {
-                    setSelectedPendingCodes([])
-                    setBulkConflict(null)
-                  }}
-                  className="cursor-pointer text-[11px] text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
-                >
-                  Seçimi Temizle
-                </button>
-              )}
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={bulkDeleting}
-                onClick={() => {
-                  setBulkConflict(null)
-                  setBulkConfirmOpen((prev) => !prev)
-                }}
-                className="h-7 px-2.5 text-[11px] text-muted-foreground hover:border-status-rose/40 hover:text-status-rose"
-              >
-                <Trash2 className="h-3 w-3" />
-                {isSelectionMode
-                  ? `Seçilenleri Sil (${selectedCount})`
-                  : 'Onay Bekleyenleri Temizle'}
-              </Button>
-            </div>
-          )}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
+        <div className="flex items-center gap-2">
+          <h2 className="text-sm font-medium tracking-tight text-foreground">
+            Onay Bekleyenler
+          </h2>
+          <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-elevated px-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+            {pendingCount}
+          </span>
         </div>
 
-        {bulkConfirmOpen && pendingCount > 0 && (
-          <div
-            role="region"
-            aria-label="Toplu şablon silme onayı"
-            className={cn(
-              'flex flex-col gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between',
-              bulkConflict
-                ? 'border-status-amber/40 bg-status-amber-bg'
-                : 'border-border-strong bg-elevated/80',
-            )}
-          >
-            <p className="text-foreground">
-              {bulkConflict ? (
-                <>
-                  <span className="font-medium tabular-nums">
-                    {bulkConflict.codes.length} şablonda
-                  </span>{' '}
-                  toplam{' '}
-                  <span className="font-medium tabular-nums">
-                    {bulkConflict.totalBatches} parti / {bulkConflict.totalJobs} bağlı iş
-                  </span>{' '}
-                  bulundu. Bağlı kayıt ve çıktılarla birlikte silinsin mi?
-                </>
-              ) : isSelectionMode ? (
-                <>
-                  Seçili{' '}
-                  <span className="font-medium tabular-nums">{selectedCount}</span> onay
-                  bekleyen şablon listeden kaldırılacak. Devam edilsin mi?
-                </>
-              ) : (
-                <>
-                  Onay bekleyen{' '}
-                  <span className="font-medium tabular-nums">{pendingCount}</span> şablon
-                  listeden kaldırılacak. Devam edilsin mi?
-                </>
-              )}
-            </p>
-            <div className="flex shrink-0 items-center gap-2">
-              {bulkConflict ? (
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  disabled={bulkDeleting}
-                  onClick={() => void handleBulkDeletePending(true)}
-                  className="h-7 px-3 text-[11px]"
-                >
-                  {bulkDeleting && <Loader2 className="h-3 w-3 animate-spin" />}
-                  Birlikte Sil
-                </Button>
-              ) : (
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  disabled={bulkDeleting}
-                  onClick={() => void handleBulkDeletePending(false)}
-                  className="h-7 px-3 text-[11px]"
-                >
-                  {bulkDeleting && <Loader2 className="h-3 w-3 animate-spin" />}
-                  {isSelectionMode ? `Seçilenleri Sil (${selectedCount})` : 'Tümünü Sil'}
-                </Button>
-              )}
-              <Button
-                variant="outline"
-                size="sm"
+        {pendingCount > 0 && (
+          <div className="flex items-center gap-2">
+            {isSelectionMode && (
+              <button
+                type="button"
                 disabled={bulkDeleting}
-                onClick={() => {
-                  setBulkConfirmOpen(false)
-                  setBulkConflict(null)
-                }}
-                className="h-7 px-2.5 text-[11px]"
+                onClick={() => setSelectedPendingCodes([])}
+                className="cursor-pointer text-[11px] text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
               >
-                İptal
-              </Button>
-            </div>
+                Seçimi Temizle
+              </button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={bulkDeleting}
+              onClick={() => void handleBulkDeletePending()}
+              className="h-7 px-2.5 text-[11px] text-muted-foreground hover:border-status-rose/40 hover:text-status-rose"
+            >
+              {bulkDeleting ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Trash2 className="h-3 w-3" />
+              )}
+              {isSelectionMode
+                ? `Seçilenleri Sil (${selectedCount})`
+                : 'Onay Bekleyenleri Temizle'}
+            </Button>
           </div>
         )}
       </div>
@@ -824,9 +864,6 @@ export function TemplatesPage() {
         const isSelectedForBulk =
           Boolean(options?.selectablePending) &&
           effectiveSelectedPendingCodes.includes(tpl.code)
-        const isCardConfirming = cardConfirmCode === tpl.code
-        const activeCardConflict =
-          cardConflict && cardConflict.code === tpl.code ? cardConflict : null
         const isCardDeleting = cardDeletingCode === tpl.code
 
         return (
@@ -906,91 +943,29 @@ export function TemplatesPage() {
               )}
 
               <div className="mt-auto pt-2.5">
-                {isCardConfirming ? (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className={cn(
-                      'flex flex-col gap-1.5 rounded-md border px-2 py-1.5',
-                      activeCardConflict
-                        ? 'border-status-amber/40 bg-status-amber-bg'
-                        : 'border-border-strong bg-elevated',
-                    )}
+                <div className="flex items-center justify-between gap-2 border-t border-border pt-2 text-[11px] tabular-nums text-muted-foreground">
+                  <span className="truncate">
+                    <span className="font-mono tabular-nums">{ratio}</span> {mediaLabel} ·{' '}
+                    {tpl.pool_count} görsel
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isCardDeleting}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      void handleDeleteCardTemplate(tpl)
+                    }}
+                    aria-label={`${tpl.name} şablonunu sil`}
+                    className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-border bg-elevated/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose disabled:opacity-50"
                   >
-                    <p className="text-[11px] font-medium leading-snug text-foreground tabular-nums">
-                      {activeCardConflict
-                        ? `${activeCardConflict.batches} parti / ${activeCardConflict.jobs} bağlı iş var.`
-                        : 'Silinsin mi?'}
-                    </p>
-                    <div className="flex items-center gap-1.5">
-                      {activeCardConflict ? (
-                        <Button
-                          variant="destructive"
-                          size="sm"
-                          disabled={isCardDeleting}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void handleDeleteCardTemplate(tpl, true)
-                          }}
-                          className="h-6 px-2 text-[11px]"
-                        >
-                          {isCardDeleting && (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          )}
-                          Birlikte Sil
-                        </Button>
-                      ) : (
-                        <Button
-                          variant="destructive"
-                          size="sm"
-                          disabled={isCardDeleting}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            void handleDeleteCardTemplate(tpl, false)
-                          }}
-                          className="h-6 px-2 text-[11px]"
-                        >
-                          {isCardDeleting && (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          )}
-                          Sil
-                        </Button>
-                      )}
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={isCardDeleting}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setCardConfirmCode(null)
-                          setCardConflict(null)
-                        }}
-                        className="h-6 px-2 text-[11px]"
-                      >
-                        İptal
-                      </Button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex items-center justify-between gap-2 border-t border-border pt-2 text-[11px] tabular-nums text-muted-foreground">
-                    <span className="truncate">
-                      <span className="font-mono tabular-nums">{ratio}</span> {mediaLabel} ·{' '}
-                      {tpl.pool_count} görsel
-                    </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setCardConfirmCode(tpl.code)
-                        setCardConflict(null)
-                      }}
-                      aria-label={`${tpl.name} şablonunu sil`}
-                      className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-border bg-elevated/60 px-2 text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose"
-                    >
+                    {isCardDeleting ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
                       <Trash2 className="h-3 w-3" />
-                      Sil
-                    </button>
-                  </div>
-                )}
+                    )}
+                    Sil
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1056,21 +1031,6 @@ export function TemplatesPage() {
         )}
       </div>
 
-      {notice && (
-        <div
-          role="status"
-          className="rounded-md border border-status-emerald/30 bg-status-emerald-bg px-3.5 py-2 text-xs text-status-emerald"
-        >
-          {notice}
-        </div>
-      )}
-
-      {error && (
-        <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2 text-xs text-status-rose">
-          {error}
-        </div>
-      )}
-
       {loading ? (
         <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-4">
           {Array.from({ length: 4 }).map((_, idx) => (
@@ -1086,11 +1046,24 @@ export function TemplatesPage() {
       ) : liveTemplates.length === 0 ? (
         <EmptyState
           icon={<Layers className="h-4 w-4" />}
-          title="Aktif veya onay bekleyen şablon bulunamadı"
+          title={
+            loadError && deletedTemplates.length === 0
+              ? 'Şablonlar yüklenemedi'
+              : 'Aktif veya onay bekleyen şablon bulunamadı'
+          }
           description={
-            deletedTemplates.length > 0
-              ? 'Tüm şablonlar kaldırılmış görünüyor. Aşağıdaki "Silinen Şablonlar" bölümünden geri yükleyebilirsiniz.'
-              : 'Şablon dizininde tanımlı tasarım şablonları burada listelenir.'
+            loadError && deletedTemplates.length === 0
+              ? loadError
+              : deletedTemplates.length > 0
+                ? 'Tüm şablonlar kaldırılmış görünüyor. Aşağıdaki "Silinen Şablonlar" bölümünden geri yükleyebilirsiniz.'
+                : 'Şablon dizininde tanımlı tasarım şablonları burada listelenir.'
+          }
+          action={
+            loadError && deletedTemplates.length === 0 ? (
+              <Button variant="outline" size="md" onClick={() => void loadTemplates()}>
+                Tekrar Dene
+              </Button>
+            ) : undefined
           }
         />
       ) : filter === 'all' ? (
@@ -1265,24 +1238,6 @@ export function TemplatesPage() {
                   Örnek Prova Üret
                 </Button>
               </div>
-
-              {sampleNotice && (
-                <div
-                  role="status"
-                  className="rounded-md border border-status-emerald/30 bg-status-emerald-bg px-3 py-2 text-xs text-status-emerald"
-                >
-                  {sampleNotice}
-                </div>
-              )}
-
-              {sampleError && (
-                <div
-                  role="alert"
-                  className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3 py-2 text-xs text-status-rose"
-                >
-                  {sampleError}
-                </div>
-              )}
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-[200px_minmax(0,1fr)]">
                 {/* Real Sample Preview Box (4:5 or 9:16) */}
@@ -1542,27 +1497,6 @@ export function TemplatesPage() {
                 önekler otomatik iskelet ve tema seçer.
               </p>
 
-              {uploadNotice && (
-                <div
-                  role="status"
-                  className="rounded-md border border-status-emerald/30 bg-status-emerald-bg px-3 py-2 text-xs text-status-emerald"
-                >
-                  {uploadNotice}
-                </div>
-              )}
-
-              {uploadError && (
-                <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3 py-2 text-xs text-status-rose">
-                  {uploadError}
-                </div>
-              )}
-
-              {poolError && (
-                <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3 py-2 text-xs text-status-rose">
-                  {poolError}
-                </div>
-              )}
-
               {/* Pool Thumbnail Grid */}
               {poolLoading ? (
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
@@ -1592,7 +1526,6 @@ export function TemplatesPage() {
               ) : (
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
                   {backgrounds.map((bg) => {
-                    const isConfirming = confirmDeleteName === bg.filename
                     const isDeleting = deletingName === bg.filename
 
                     return (
@@ -1615,48 +1548,20 @@ export function TemplatesPage() {
                             className="h-full w-full object-cover"
                           />
 
-                          {/* Hover / Confirm Delete Controls */}
-                          {isConfirming ? (
-                            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/75 p-2 text-center">
-                              <p className="text-[11px] font-medium text-white">
-                                Havuzdan silinsin mi?
-                              </p>
-                              <div className="flex items-center gap-1.5">
-                                <Button
-                                  variant="destructive"
-                                  size="sm"
-                                  disabled={isDeleting}
-                                  onClick={() => void handleDeleteBackground(bg.filename)}
-                                  className="h-7 px-2.5 text-[11px]"
-                                >
-                                  {isDeleting ? (
-                                    <Loader2 className="h-3 w-3 animate-spin" />
-                                  ) : (
-                                    'Onayla'
-                                  )}
-                                </Button>
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={isDeleting}
-                                  onClick={() => setConfirmDeleteName(null)}
-                                  className="h-7 border-white/25 bg-zinc-900/90 px-2.5 text-[11px] text-white hover:bg-zinc-800"
-                                >
-                                  İptal
-                                </Button>
-                              </div>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteName(bg.filename)}
-                              title={`${bg.filename} görselini sil`}
-                              aria-label={`${bg.filename} görselini sil`}
-                              className="absolute right-2 top-2 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-white/15 bg-black/70 text-white opacity-75 transition-opacity duration-150 hover:bg-rose-600 focus-visible:opacity-100 group-hover:opacity-100"
-                            >
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => void handleDeleteBackground(bg.filename)}
+                            title={`${bg.filename} görselini sil`}
+                            aria-label={`${bg.filename} görselini sil`}
+                            className="absolute right-2 top-2 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-white/15 bg-black/70 text-white opacity-75 transition-opacity duration-150 hover:bg-rose-600 focus-visible:opacity-100 disabled:opacity-50 group-hover:opacity-100"
+                          >
+                            {isDeleting ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
                               <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
+                            )}
+                          </button>
                         </div>
 
                         <div className="space-y-1 p-2.5">
@@ -1846,25 +1751,6 @@ export function TemplatesPage() {
                       {getTemplateAspectRatioLabel(selectedTemplate)} Taslak Üret
                     </Button>
                   </div>
-
-                  {/* Full-text Error & Status Messages */}
-                  {aiError && (
-                    <div
-                      role="alert"
-                      className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3 py-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words text-status-rose"
-                    >
-                      {aiError}
-                    </div>
-                  )}
-
-                  {aiNotice && (
-                    <div
-                      role="status"
-                      className="rounded-md border border-status-emerald/30 bg-status-emerald-bg px-3 py-2 text-xs text-status-emerald"
-                    >
-                      {aiNotice}
-                    </div>
-                  )}
 
                   {/* Calm 4:5 or 9:16 Skeleton while Generating */}
                   {aiGenerating && (

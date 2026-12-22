@@ -33,6 +33,7 @@ import {
   humanizeWarning,
   isJobInProgressStatus,
 } from '@/lib/utils'
+import { useStudioDialog } from '@/components/StudioDialogProvider'
 import { Badge } from '@/components/ui/badge'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -260,6 +261,7 @@ function QaPanel({
 }
 
 export function BatchDetailPage() {
+  const { confirm, notify } = useStudioDialog()
   const { batchId } = useParams<{ batchId: string }>()
   const navigate = useNavigate()
   const numericBatchId = Number(batchId)
@@ -273,28 +275,8 @@ export function BatchDetailPage() {
     'enqueue' | 'approve' | 'export' | 'publish-all' | 'delete-batch' | 'bulk-delete' | null
   >(null)
   const [includeRenderedInZip, setIncludeRenderedInZip] = useState(false)
-  const [confirmBulkPublish, setConfirmBulkPublish] = useState(false)
-  const [confirmDeleteBatch, setConfirmDeleteBatch] = useState<{
-    requiresForce: boolean
-    message: string | null
-  } | null>(null)
   const [selectedJobIds, setSelectedJobIds] = useState<number[]>([])
-  const [confirmBulkDelete, setConfirmBulkDelete] = useState<{
-    force: boolean
-    targetIds: number[]
-    message: string | null
-  } | null>(null)
-  const [confirmDeleteJob, setConfirmDeleteJob] = useState<{
-    jobId: number
-    requiresForce: boolean
-    message: string | null
-  } | null>(null)
-  const [batchNotice, setBatchNotice] = useState<{
-    text: string
-    tone: 'emerald' | 'rose'
-  } | null>(null)
   const [busyJobAction, setBusyJobAction] = useState<Record<number, string>>({})
-  const [jobNotices, setJobNotices] = useState<Record<number, { text: string; tone: 'emerald' | 'rose' }>>({})
   const [mediaCacheKeys, setMediaCacheKeys] = useState<Record<number, number>>({})
   const [poolBackgrounds, setPoolBackgrounds] = useState<BackgroundPoolItem[]>([])
   const [reelSettingsDrafts, setReelSettingsDrafts] = useState<
@@ -442,23 +424,6 @@ export function BatchDetailPage() {
     return () => window.clearInterval(interval)
   }, [hasActiveRender, fetchBatch])
 
-  const setJobNotice = (
-    jobId: number,
-    text: string,
-    tone: 'emerald' | 'rose' = 'emerald',
-    durationMs = 3200,
-  ) => {
-    setJobNotices((prev) => ({ ...prev, [jobId]: { text, tone } }))
-    window.setTimeout(() => {
-      setJobNotices((prev) => {
-        if (prev[jobId]?.text !== text) return prev
-        const copy = { ...prev }
-        delete copy[jobId]
-        return copy
-      })
-    }, durationMs)
-  }
-
   const updateDraftField = (jobId: number, fieldName: string, value: string) => {
     setDrafts((prev) => {
       const current = prev[jobId]
@@ -506,7 +471,12 @@ export function BatchDetailPage() {
       syncDraftsFromDetail(res)
       syncJobMediaCacheKeys(res.jobs)
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Render kuyruğuna alınamadı.')
+      await notify({
+        title: 'Render kuyruğuna alınamadı',
+        description:
+          err instanceof ApiError ? err.message : 'Render kuyruğuna alınamadı.',
+        tone: 'error',
+      })
     } finally {
       setBusyBatchAction(null)
     }
@@ -530,14 +500,20 @@ export function BatchDetailPage() {
         const names = res.jobs
           .filter((j) => skipped.includes(j.id))
           .map((j) => j.branch_name)
-          .join(', ')
-        setBatchNotice({
-          text: `${skipped.length} iş "QA Sorunlu" olduğu için toplu onaydan atlandı (${names}). Kartından veya Editörden bilinçli olarak onaylayabilirsiniz.`,
-          tone: 'rose',
+        await notify({
+          title: 'Bazı işler toplu onaydan atlandı',
+          description: `${skipped.length} iş "QA Sorunlu" olduğu için toplu onaydan atlandı. Kartından veya Editörden bilinçli olarak onaylayabilirsiniz.`,
+          details: names,
+          tone: 'warning',
         })
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Toplu onay işlemi başarısız.')
+      await notify({
+        title: 'Toplu onay başarısız',
+        description:
+          err instanceof ApiError ? err.message : 'Toplu onay işlemi başarısız.',
+        tone: 'error',
+      })
     } finally {
       setBusyBatchAction(null)
     }
@@ -546,81 +522,124 @@ export function BatchDetailPage() {
   const handleDownloadBatchZip = async () => {
     if (!detail) return
     setBusyBatchAction('export')
-    setBatchNotice(null)
     try {
       const url = api.buildBatchExportUrl(detail.batch.id, includeRenderedInZip)
       const fallbackName = `parti-${detail.batch.id}-${detail.batch.concept_code}.zip`
       const { filename } = await api.downloadZipArchive(url, fallbackName)
-      setBatchNotice({ text: `Dağıtım paketi indirildi: ${filename}`, tone: 'emerald' })
+      await notify({
+        title: 'Dağıtım paketi indirildi',
+        description: `ZIP paketi hazır: ${filename}`,
+        tone: 'success',
+      })
     } catch (err) {
-      setBatchNotice({
-        text: err instanceof ApiError ? err.message : 'ZIP paketi indirilemedi.',
-        tone: 'rose',
+      await notify({
+        title: 'ZIP paketi indirilemedi',
+        description:
+          err instanceof ApiError ? err.message : 'ZIP paketi indirilemedi.',
+        tone: 'error',
       })
     } finally {
       setBusyBatchAction(null)
     }
   }
 
-  const handleConfirmDeleteBatch = async (force: boolean) => {
+  const runDeleteBatch = async (force: boolean): Promise<void> => {
     if (!detail) return
     setBusyBatchAction('delete-batch')
-    setBatchNotice(null)
     try {
       await api.deleteBatch(detail.batch.id, force)
+      const deletedId = detail.batch.id
       navigate('/studio')
+      void notify({
+        title: 'Parti silindi',
+        description: `Parti #${deletedId} ve bağlı işler kalıcı olarak silindi.`,
+        tone: 'success',
+      })
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force) {
-        setConfirmDeleteBatch({
-          requiresForce: true,
-          message: err.message,
+      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force && !force) {
+        setBusyBatchAction(null)
+        const forceAccepted = await confirm({
+          title: 'Aktif render sürüyor',
+          description:
+            err.message ||
+            `Parti #${detail.batch.id} içinde aktif render sürüyor. Zorla silmek ister misiniz?`,
+          confirmLabel: 'Zorla Sil',
+          cancelLabel: 'Vazgeç',
+          tone: 'danger',
         })
-      } else {
-        setBatchNotice({
-          text: err instanceof ApiError ? err.message : 'Parti silinemedi.',
-          tone: 'rose',
-        })
-        setConfirmDeleteBatch(null)
+        if (forceAccepted) {
+          await runDeleteBatch(true)
+        }
+        return
       }
+      await notify({
+        title: 'Parti silinemedi',
+        description: err instanceof ApiError ? err.message : 'Parti silinemedi.',
+        tone: 'error',
+      })
     } finally {
       setBusyBatchAction(null)
     }
+  }
+
+  const handleDeleteBatch = async () => {
+    if (!detail) return
+    const accepted = await confirm({
+      title: `Parti #${detail.batch.id} silinsin mi?`,
+      description: `Parti #${detail.batch.id}, bağlı ${detail.jobs.length} iş ve üretilen tüm çıktı dosyaları kalıcı olarak silinecek.`,
+      details: ['Paylaşımlı arka plan havuzu ve şube logoları korunur.'],
+      confirmLabel: 'Partiyi Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    await runDeleteBatch(false)
   }
 
   const toggleJobSelection = (jobId: number) => {
     setSelectedJobIds((prev) =>
       prev.includes(jobId) ? prev.filter((id) => id !== jobId) : [...prev, jobId],
     )
-    setConfirmBulkDelete(null)
   }
 
-  const handleConfirmDeleteJob = async (job: BatchJob, force: boolean) => {
+  const runDeleteJob = async (job: BatchJob, force: boolean): Promise<void> => {
     if (!detail) return
     setBusyJobAction((prev) => ({ ...prev, [job.id]: 'delete' }))
     try {
       await api.deleteJob(job.id, force)
-      setConfirmDeleteJob(null)
       setSelectedJobIds((prev) => prev.filter((id) => id !== job.id))
       await fetchBatch(true)
-      setBatchNotice({
-        text: `"${job.branch_name}" işi ve çıktı dosyaları kalıcı olarak silindi.`,
-        tone: 'emerald',
+      await notify({
+        title: 'İş silindi',
+        description: `"${job.branch_name}" işi ve çıktı dosyaları kalıcı olarak silindi.`,
+        tone: 'success',
       })
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force) {
-        setConfirmDeleteJob({
-          jobId: job.id,
-          requiresForce: true,
-          message: err.message,
+      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force && !force) {
+        setBusyJobAction((prev) => {
+          const copy = { ...prev }
+          delete copy[job.id]
+          return copy
         })
-      } else {
-        setJobNotice(
-          job.id,
-          err instanceof ApiError ? err.message : 'İş silinemedi.',
-          'rose',
-        )
-        setConfirmDeleteJob(null)
+        const forceAccepted = await confirm({
+          title: 'Aktif render sürüyor',
+          description:
+            err.message ||
+            `"${job.branch_name}" işinde aktif render sürüyor. Zorla silmek ister misiniz?`,
+          confirmLabel: 'Zorla Sil',
+          cancelLabel: 'Vazgeç',
+          tone: 'danger',
+        })
+        if (forceAccepted) {
+          await runDeleteJob(job, true)
+        }
+        return
       }
+      await notify({
+        title: 'İş silinemedi',
+        description: err instanceof ApiError ? err.message : 'İş silinemedi.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobAction((prev) => {
         const copy = { ...prev }
@@ -630,10 +649,21 @@ export function BatchDetailPage() {
     }
   }
 
-  const handleConfirmBulkDeleteJobs = async (targetIds: number[], force: boolean) => {
+  const handleDeleteJob = async (job: BatchJob) => {
+    const accepted = await confirm({
+      title: 'İş kalıcı olarak silinsin mi?',
+      description: `"${job.branch_name}" işi ve üretilen dosyası kalıcı olarak silinecek.`,
+      confirmLabel: 'Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    await runDeleteJob(job, false)
+  }
+
+  const runBulkDeleteJobs = async (targetIds: number[], force: boolean): Promise<void> => {
     if (!detail || targetIds.length === 0) return
     setBusyBatchAction('bulk-delete')
-    setBatchNotice(null)
     try {
       const res = await api.bulkDeleteJobs(targetIds, force)
       setSelectedJobIds((prev) => prev.filter((id) => !res.deleted_ids.includes(id)))
@@ -643,35 +673,97 @@ export function BatchDetailPage() {
           (res.skipped_reasons[String(id)] ?? '').toLowerCase().includes('render'),
         )
         if (queuedSkipped.length > 0) {
-          setConfirmBulkDelete({
-            force: true,
-            targetIds: queuedSkipped,
-            message: `${res.deleted_ids.length} iş silindi. ${queuedSkipped.length} işte aktif render sürüyor; zorla silmek ister misiniz?`,
+          setBusyBatchAction(null)
+          const forceAccepted = await confirm({
+            title: 'Aktif render sürüyor',
+            description: `${res.deleted_ids.length} iş silindi. ${queuedSkipped.length} işte aktif render sürüyor; zorla silmek ister misiniz?`,
+            confirmLabel: 'Zorla Sil',
+            cancelLabel: 'Vazgeç',
+            tone: 'danger',
           })
+          if (forceAccepted) {
+            await runBulkDeleteJobs(queuedSkipped, true)
+          } else if (res.deleted_ids.length > 0) {
+            await notify({
+              title: 'Kısmi silme tamamlandı',
+              description: `${res.deleted_ids.length} iş silindi, ${res.skipped_ids.length} atlandı.`,
+              tone: 'info',
+            })
+          }
           return
         }
       }
-      setConfirmBulkDelete(null)
-      setBatchNotice({
-        text: `${res.deleted_ids.length} iş silindi${
+      await notify({
+        title: 'Toplu silme tamamlandı',
+        description: `${res.deleted_ids.length} iş silindi${
           res.skipped_ids.length > 0 ? `, ${res.skipped_ids.length} atlandı` : ''
         }.`,
-        tone: 'emerald',
+        tone: 'success',
       })
     } catch (err) {
-      setBatchNotice({
-        text: err instanceof ApiError ? err.message : 'Toplu silme başarısız.',
-        tone: 'rose',
+      if (err instanceof ApiError && err.status === 409 && err.data?.requires_force && !force) {
+        setBusyBatchAction(null)
+        const forceAccepted = await confirm({
+          title: 'Aktif render sürüyor',
+          description:
+            err.message ||
+            'Seçilen işlerde aktif render sürüyor. Zorla silmek ister misiniz?',
+          confirmLabel: 'Zorla Sil',
+          cancelLabel: 'Vazgeç',
+          tone: 'danger',
+        })
+        if (forceAccepted) {
+          await runBulkDeleteJobs(targetIds, true)
+        }
+        return
+      }
+      await notify({
+        title: 'Toplu silme başarısız',
+        description:
+          err instanceof ApiError ? err.message : 'Toplu silme başarısız.',
+        tone: 'error',
       })
     } finally {
       setBusyBatchAction(null)
     }
   }
 
-  const handleConfirmMarkPublishedAll = async () => {
+  const handleBulkDeleteJobs = async () => {
+    if (!detail || selectedJobIds.length === 0) return
+    const targetIds = [...selectedJobIds]
+    const accepted = await confirm({
+      title: 'Seçilen işler silinsin mi?',
+      description: `Seçilen ${targetIds.length} iş ve üretilen dosyaları kalıcı olarak silinecek.`,
+      confirmLabel: 'Onayla ve Sil',
+      cancelLabel: 'Vazgeç',
+      tone: 'danger',
+    })
+    if (!accepted) return
+    await runBulkDeleteJobs(targetIds, false)
+  }
+
+  const handleMarkPublishedAll = async () => {
     if (!detail) return
+    const approvedCount = detail.jobs.filter((j) => j.status === 'ONAYLANDI').length
+    if (approvedCount === 0) return
+    const skippedCount = detail.jobs.length - approvedCount
+
+    const accepted = await confirm({
+      title: 'Onaylılar paylaşıldı işaretlensin mi?',
+      description: `${approvedCount} onaylı iş "Paylaşıldı" durumuna geçirilecek.`,
+      details: [
+        'Yalnızca ONAYLANDI durumundaki işler PAYLASILDI durumuna geçirilir.',
+        skippedCount > 0
+          ? `Diğer ${skippedCount} iş değiştirilmeden atlanır.`
+          : 'Partideki tüm işler güncellenecek.',
+      ],
+      confirmLabel: 'Onayla ve İşaretle',
+      cancelLabel: 'Vazgeç',
+      tone: 'warning',
+    })
+    if (!accepted) return
+
     setBusyBatchAction('publish-all')
-    setBatchNotice(null)
     try {
       const res = await api.markBatchPublishedAll(detail.batch.id)
       setDetail({
@@ -682,17 +774,19 @@ export function BatchDetailPage() {
       })
       syncDraftsFromDetail(res)
       syncJobMediaCacheKeys(res.jobs)
-      setConfirmBulkPublish(false)
       const skippedText =
         res.skipped_count > 0 ? ` (${res.skipped_count} iş mevcut durumu nedeniyle atlandı.)` : ''
-      setBatchNotice({
-        text: `${res.updated_count} onaylı iş paylaşıldı olarak işaretlendi.${skippedText}`,
-        tone: 'emerald',
+      await notify({
+        title: 'İşler paylaşıldı işaretlendi',
+        description: `${res.updated_count} onaylı iş paylaşıldı olarak işaretlendi.${skippedText}`,
+        tone: 'success',
       })
     } catch (err) {
-      setBatchNotice({
-        text: err instanceof ApiError ? err.message : 'Toplu paylaşıldı işaretleme başarısız.',
-        tone: 'rose',
+      await notify({
+        title: 'Toplu işaretleme başarısız',
+        description:
+          err instanceof ApiError ? err.message : 'Toplu paylaşıldı işaretleme başarısız.',
+        tone: 'error',
       })
     } finally {
       setBusyBatchAction(null)
@@ -724,13 +818,17 @@ export function BatchDetailPage() {
         [job.id]: buildDraftFromJob(res.job, detail.template.text_field_specs),
       }))
       syncJobMediaCacheKeys([res.job])
-      setJobNotice(job.id, 'Metinler kaydedildi.', 'emerald')
+      await notify({
+        title: 'Metinler kaydedildi',
+        description: `${job.branch_name} metin değişiklikleri kaydedildi.`,
+        tone: 'success',
+      })
     } catch (err) {
-      setJobNotice(
-        job.id,
-        err instanceof ApiError ? err.message : 'Kaydedilemedi.',
-        'rose',
-      )
+      await notify({
+        title: 'Kaydedilemedi',
+        description: err instanceof ApiError ? err.message : 'Kaydedilemedi.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobAction((prev) => {
         const copy = { ...prev }
@@ -777,13 +875,18 @@ export function BatchDetailPage() {
           : prev,
       )
       syncJobMediaCacheKeys([retryRes.job])
-      setJobNotice(job.id, 'Metinler kaydedildi ve yeniden render kuyruğuna alındı.', 'emerald')
+      await notify({
+        title: 'Render kuyruğuna alındı',
+        description: `${job.branch_name} metinleri kaydedildi ve yeniden render kuyruğuna alındı.`,
+        tone: 'success',
+      })
     } catch (err) {
-      setJobNotice(
-        job.id,
-        err instanceof ApiError ? err.message : 'Kaydetme veya render başlatma başarısız.',
-        'rose',
-      )
+      await notify({
+        title: 'İşlem başarısız',
+        description:
+          err instanceof ApiError ? err.message : 'Kaydetme veya render başlatma başarısız.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobAction((prev) => {
         const copy = { ...prev }
@@ -802,13 +905,18 @@ export function BatchDetailPage() {
           ? { ...prev, jobs: prev.jobs.map((j) => (j.id === job.id ? res.job : j)) }
           : prev,
       )
-      setJobNotice(job.id, 'AI görsel denetimi tamamlandı.', 'emerald')
+      await notify({
+        title: 'AI denetimi tamamlandı',
+        description: `${job.branch_name} için AI görsel denetimi tamamlandı.`,
+        tone: 'success',
+      })
     } catch (err) {
-      setJobNotice(
-        job.id,
-        err instanceof ApiError ? err.message : 'AI görsel denetimi başarısız oldu.',
-        'rose',
-      )
+      await notify({
+        title: 'AI denetimi başarısız',
+        description:
+          err instanceof ApiError ? err.message : 'AI görsel denetimi başarısız oldu.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobAction((prev) => {
         const copy = { ...prev }
@@ -837,18 +945,23 @@ export function BatchDetailPage() {
         [job.id]: buildDraftFromJob(res.job, detail.template.text_field_specs),
       }))
       syncJobMediaCacheKeys([res.job])
-      const summaryText =
-        res.fixed_actions_tr.length > 0
-          ? `Otomatik düzeltme uygulandı ve yeniden render başlatıldı: ${res.fixed_actions_tr.join(' · ')}`
-          : 'İş otomatik kontrol sonrası yeniden render kuyruğuna alındı.'
-      setJobNotice(job.id, summaryText, 'emerald', 6000)
       void fetchBatch(true)
+      await notify({
+        title: 'Otomatik düzeltme uygulandı',
+        description:
+          res.fixed_actions_tr.length > 0
+            ? `${job.branch_name} için otomatik düzeltme uygulandı ve yeniden render başlatıldı.`
+            : `${job.branch_name} otomatik kontrol sonrası yeniden render kuyruğuna alındı.`,
+        details: res.fixed_actions_tr.length > 0 ? res.fixed_actions_tr : undefined,
+        tone: 'success',
+      })
     } catch (err) {
-      setJobNotice(
-        job.id,
-        err instanceof ApiError ? err.message : 'Otomatik düzeltme başarısız oldu.',
-        'rose',
-      )
+      await notify({
+        title: 'Otomatik düzeltme başarısız',
+        description:
+          err instanceof ApiError ? err.message : 'Otomatik düzeltme başarısız oldu.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobAction((prev) => {
         const copy = { ...prev }
@@ -878,16 +991,25 @@ export function BatchDetailPage() {
       }))
       syncJobMediaCacheKeys([res.job])
       if (res.error) {
-        setJobNotice(job.id, res.error, 'rose')
+        await notify({
+          title: 'Varyasyon yenilenemedi',
+          description: res.error,
+          tone: 'error',
+        })
       } else {
-        setJobNotice(job.id, res.notice || 'Varyasyon yenilendi.', 'emerald')
+        await notify({
+          title: 'Varyasyon yenilendi',
+          description: res.notice || `${job.branch_name} varyasyonu yenilendi.`,
+          tone: 'success',
+        })
       }
     } catch (err) {
-      setJobNotice(
-        job.id,
-        err instanceof ApiError ? err.message : 'Varyasyon yenilenemedi.',
-        'rose',
-      )
+      await notify({
+        title: 'Varyasyon yenilenemedi',
+        description:
+          err instanceof ApiError ? err.message : 'Varyasyon yenilenemedi.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobAction((prev) => {
         const copy = { ...prev }
@@ -928,19 +1050,20 @@ export function BatchDetailPage() {
           : prev,
       )
       syncJobMediaCacheKeys([res.job])
-      setJobNotice(
-        job.id,
-        enqueue
+      await notify({
+        title: 'Reels ayarları güncellendi',
+        description: enqueue
           ? 'Reels ayarları kaydedildi ve yeniden render kuyruğuna alındı.'
           : 'Reels ayarları kaydedildi.',
-        'emerald',
-      )
+        tone: 'success',
+      })
     } catch (err) {
-      setJobNotice(
-        job.id,
-        err instanceof ApiError ? err.message : 'Reels ayarları güncellenemedi.',
-        'rose',
-      )
+      await notify({
+        title: 'Reels ayarları güncellenemedi',
+        description:
+          err instanceof ApiError ? err.message : 'Reels ayarları güncellenemedi.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobAction((prev) => {
         const copy = { ...prev }
@@ -966,7 +1089,11 @@ export function BatchDetailPage() {
             : prev,
         )
         syncJobMediaCacheKeys([res.job])
-        setJobNotice(job.id, 'Tekrar render kuyruğuna alındı.', 'emerald')
+        await notify({
+          title: 'Render kuyruğuna alındı',
+          description: `${job.branch_name} tekrar render kuyruğuna alındı.`,
+          tone: 'success',
+        })
       } else {
         const res = await api.enqueueBatch(detail.batch.id, [job.id])
         setDetail({
@@ -976,14 +1103,19 @@ export function BatchDetailPage() {
           jobs: res.jobs,
         })
         syncJobMediaCacheKeys(res.jobs)
-        setJobNotice(job.id, 'Render kuyruğuna eklendi.', 'emerald')
+        await notify({
+          title: 'Render kuyruğuna eklendi',
+          description: `${job.branch_name} render kuyruğuna eklendi.`,
+          tone: 'success',
+        })
       }
     } catch (err) {
-      setJobNotice(
-        job.id,
-        err instanceof ApiError ? err.message : 'Render başlatılamadı.',
-        'rose',
-      )
+      await notify({
+        title: 'Render başlatılamadı',
+        description:
+          err instanceof ApiError ? err.message : 'Render başlatılamadı.',
+        tone: 'error',
+      })
     } finally {
       setBusyJobAction((prev) => {
         const copy = { ...prev }
@@ -1102,15 +1234,14 @@ export function BatchDetailPage() {
                 variant="outline"
                 size="md"
                 disabled={busyBatchAction !== null}
-                onClick={() => {
-                  setConfirmBulkPublish(false)
-                  setConfirmDeleteBatch((prev) =>
-                    prev ? null : { requiresForce: false, message: null },
-                  )
-                }}
+                onClick={() => void handleDeleteBatch()}
                 className="text-muted-foreground hover:border-status-rose/40 hover:bg-status-rose-bg hover:text-status-rose"
               >
-                <Trash2 className="h-4 w-4" />
+                {busyBatchAction === 'delete-batch' ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Trash2 className="h-4 w-4" />
+                )}
                 Partiyi Sil
               </Button>
 
@@ -1119,7 +1250,7 @@ export function BatchDetailPage() {
                   variant="outline"
                   size="md"
                   disabled={busyBatchAction !== null}
-                  onClick={() => setConfirmBulkPublish((prev) => !prev)}
+                  onClick={() => void handleMarkPublishedAll()}
                 >
                   {busyBatchAction === 'publish-all' ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -1189,91 +1320,6 @@ export function BatchDetailPage() {
           </div>
         </div>
 
-        {confirmDeleteBatch && (
-          <div
-            role="dialog"
-            aria-label="Parti silme onayı"
-            className="flex flex-col gap-3 rounded-lg border border-status-rose/30 bg-status-rose-bg px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div className="space-y-0.5">
-              <p className="text-xs font-medium text-status-rose">
-                {confirmDeleteBatch.message ||
-                  `Parti #${batch.id}, bağlı ${jobs.length} iş ve üretilen tüm çıktı dosyaları kalıcı olarak silinecek.`}
-              </p>
-              <p className="text-[11px] text-muted-foreground">
-                Paylaşımlı arka plan havuzu ve şube logoları korunur.
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busyBatchAction !== null}
-                onClick={() => setConfirmDeleteBatch(null)}
-              >
-                Vazgeç
-              </Button>
-              <Button
-                variant="destructive"
-                size="sm"
-                disabled={busyBatchAction !== null}
-                onClick={() =>
-                  void handleConfirmDeleteBatch(confirmDeleteBatch.requiresForce)
-                }
-              >
-                {busyBatchAction === 'delete-batch' ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Trash2 className="h-3.5 w-3.5" />
-                )}
-                {confirmDeleteBatch.requiresForce ? 'Zorla Sil' : 'Evet, Partiyi Sil'}
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {confirmBulkPublish && canBulkPublish && (
-          <div
-            role="dialog"
-            aria-label="Toplu paylaşıldı işaretleme onayı"
-            className="flex flex-col gap-3 rounded-lg border border-border-strong bg-surface px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div className="space-y-0.5">
-              <p className="text-xs font-medium text-foreground">
-                {approvedOnlyCount} onaylı işi paylaşıldı olarak işaretlemek istiyor musunuz?
-              </p>
-              <p className="text-[11px] text-muted-foreground">
-                Yalnızca <span className="font-mono">ONAYLANDI</span> durumundaki işler{' '}
-                <span className="font-mono">PAYLASILDI</span> durumuna geçirilir; diğer{' '}
-                {jobs.length - approvedOnlyCount} iş değiştirilmeden atlanır.
-              </p>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busyBatchAction !== null}
-                onClick={() => setConfirmBulkPublish(false)}
-              >
-                Vazgeç
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={busyBatchAction !== null}
-                onClick={() => void handleConfirmMarkPublishedAll()}
-              >
-                {busyBatchAction === 'publish-all' ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <PackageCheck className="h-3.5 w-3.5" />
-                )}
-                Onayla ve İşaretle
-              </Button>
-            </div>
-          </div>
-        )}
-
         {/* Thin Progress Bar (scaleX) */}
         <div className="max-w-md space-y-1.5">
           <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
@@ -1295,25 +1341,6 @@ export function BatchDetailPage() {
         </div>
       </div>
 
-      {batchNotice && (
-        <div
-          role="status"
-          className={
-            batchNotice.tone === 'rose'
-              ? 'rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2.5 text-xs text-status-rose'
-              : 'rounded-md border border-status-emerald/30 bg-status-emerald-bg px-3.5 py-2.5 text-xs text-status-emerald'
-          }
-        >
-          {batchNotice.text}
-        </div>
-      )}
-
-      {error && (
-        <div className="rounded-md border border-status-rose/30 bg-status-rose-bg px-3.5 py-2.5 text-xs text-status-rose">
-          {error}
-        </div>
-      )}
-
       {/* Multi-select Jobs Delete Bar */}
       {jobs.length > 0 && (
         <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-surface px-3.5 py-2 sm:flex-row sm:items-center sm:justify-between">
@@ -1323,7 +1350,6 @@ export function BatchDetailPage() {
                 type="checkbox"
                 checked={allJobsSelected}
                 onChange={() => {
-                  setConfirmBulkDelete(null)
                   setSelectedJobIds(allJobsSelected ? [] : jobs.map((j) => j.id))
                 }}
                 className="h-3.5 w-3.5 rounded border-border accent-zinc-900 dark:accent-zinc-100"
@@ -1337,11 +1363,12 @@ export function BatchDetailPage() {
             )}
           </div>
 
-          {selectedJobIds.length > 0 && !confirmBulkDelete && (
+          {selectedJobIds.length > 0 && (
             <div className="flex items-center gap-2">
               <Button
                 variant="ghost"
                 size="sm"
+                disabled={busyBatchAction !== null}
                 onClick={() => setSelectedJobIds([])}
                 className="h-7 text-xs"
               >
@@ -1351,50 +1378,7 @@ export function BatchDetailPage() {
                 variant="destructive"
                 size="sm"
                 disabled={busyBatchAction !== null}
-                onClick={() =>
-                  setConfirmBulkDelete({
-                    force: false,
-                    targetIds: selectedJobIds,
-                    message: null,
-                  })
-                }
-                className="h-7 text-xs"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Seçilen İşleri Sil ({selectedJobIds.length})
-              </Button>
-            </div>
-          )}
-
-          {confirmBulkDelete && (
-            <div
-              role="dialog"
-              aria-label="Seçilen işleri silme onayı"
-              className="flex flex-wrap items-center gap-2"
-            >
-              <span className="text-xs text-status-rose">
-                {confirmBulkDelete.message ||
-                  `Seçilen ${confirmBulkDelete.targetIds.length} iş ve üretilen dosyaları kalıcı olarak silinecek.`}
-              </span>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busyBatchAction !== null}
-                onClick={() => setConfirmBulkDelete(null)}
-                className="h-7 text-xs"
-              >
-                Vazgeç
-              </Button>
-              <Button
-                variant="destructive"
-                size="sm"
-                disabled={busyBatchAction !== null}
-                onClick={() =>
-                  void handleConfirmBulkDeleteJobs(
-                    confirmBulkDelete.targetIds,
-                    confirmBulkDelete.force,
-                  )
-                }
+                onClick={() => void handleBulkDeleteJobs()}
                 className="h-7 text-xs"
               >
                 {busyBatchAction === 'bulk-delete' ? (
@@ -1402,7 +1386,7 @@ export function BatchDetailPage() {
                 ) : (
                   <Trash2 className="h-3.5 w-3.5" />
                 )}
-                {confirmBulkDelete.force ? 'Zorla Sil' : 'Onayla ve Sil'}
+                Seçilen İşleri Sil ({selectedJobIds.length})
               </Button>
             </div>
           )}
@@ -1422,9 +1406,14 @@ export function BatchDetailPage() {
               <Button
                 variant="destructive"
                 size="md"
-                onClick={() => setConfirmDeleteBatch({ requiresForce: false, message: null })}
+                disabled={busyBatchAction !== null}
+                onClick={() => void handleDeleteBatch()}
               >
-                <Trash2 className="h-4 w-4" />
+                {busyBatchAction === 'delete-batch' ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Trash2 className="h-4 w-4" />
+                )}
                 Partiyi Sil
               </Button>
             </div>
@@ -1438,8 +1427,6 @@ export function BatchDetailPage() {
           const busyAction = busyJobAction[job.id]
           const isQueued = isJobInProgressStatus(job.status)
           const isSelected = selectedJobIds.includes(job.id)
-          const isConfirmingDelete = confirmDeleteJob?.jobId === job.id
-          const notice = jobNotices[job.id]
           const versionToken = [job.updated_at || String(job.id), mediaCacheKeys[job.id]]
             .filter(Boolean)
             .join('-')
@@ -1577,18 +1564,6 @@ export function BatchDetailPage() {
                       onVision={() => void handleVisionQa(job)}
                       onAutoFix={() => void handleAutoFixQa(job)}
                     />
-                  )}
-
-                  {notice && (
-                    <div
-                      className={
-                        notice.tone === 'rose'
-                          ? 'rounded border border-status-rose/25 bg-status-rose-bg px-3 py-2 text-[11px] text-status-rose'
-                          : 'rounded border border-status-emerald/25 bg-status-emerald-bg px-3 py-2 text-[11px] text-status-emerald'
-                      }
-                    >
-                      {notice.text}
-                    </div>
                   )}
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1957,60 +1932,18 @@ export function BatchDetailPage() {
                         variant="ghost"
                         size="sm"
                         disabled={Boolean(busyAction)}
-                        onClick={() =>
-                          setConfirmDeleteJob(
-                            isConfirmingDelete
-                              ? null
-                              : { jobId: job.id, requiresForce: false, message: null },
-                          )
-                        }
+                        onClick={() => void handleDeleteJob(job)}
                         className="h-7 px-2 text-[11px] text-muted-foreground hover:bg-status-rose-bg hover:text-status-rose"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {busyAction === 'delete' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
                         İşi Sil
                       </Button>
                     </div>
                   </div>
-
-                  {isConfirmingDelete && confirmDeleteJob && (
-                    <div
-                      role="dialog"
-                      aria-label={`${job.branch_name} iş silme onayı`}
-                      className="flex flex-col gap-2 rounded-md border border-status-rose/30 bg-status-rose-bg px-3 py-2 sm:flex-row sm:items-center sm:justify-between"
-                    >
-                      <p className="text-xs text-status-rose">
-                        {confirmDeleteJob.message ||
-                          'Bu iş ve üretilen dosyası kalıcı olarak silinecek.'}
-                      </p>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busyAction === 'delete'}
-                          onClick={() => setConfirmDeleteJob(null)}
-                          className="h-7 text-xs"
-                        >
-                          Vazgeç
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          size="sm"
-                          disabled={busyAction === 'delete'}
-                          onClick={() =>
-                            void handleConfirmDeleteJob(job, confirmDeleteJob.requiresForce)
-                          }
-                          className="h-7 text-xs"
-                        >
-                          {busyAction === 'delete' ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-3.5 w-3.5" />
-                          )}
-                          {confirmDeleteJob.requiresForce ? 'Zorla Sil' : 'Evet, İşi Sil'}
-                        </Button>
-                      </div>
-                    </div>
-                  )}
                 </div>
               </div>
             </section>
