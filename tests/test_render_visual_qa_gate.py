@@ -229,10 +229,56 @@ def test_vision_schema_has_no_additional_properties() -> None:
     assert set(schema["properties"]) == {"score_10", "status", "red_flags", "suggestions_tr"}
 
 
-def test_reels_media_is_skipped_without_error(tmp_path: Path) -> None:
-    report = visual_qa_service.check_job_media(tmp_path / "x.mp4", "REELS", None)
-    assert report["status"] == "SKIPPED"
-    assert report["source"] == "pixel"
+def test_reels_media_runs_qa_never_skipped(tmp_path: Path) -> None:
+    from PIL import Image, ImageDraw
+
+    # Eksik MP4 artık SKIPPED dönmez; FAIL (CORRUPT_IMAGE) döner
+    missing_report = visual_qa_service.check_job_media(tmp_path / "x.mp4", "REELS", None)
+    assert missing_report["status"] == "FAIL"
+    assert missing_report["source"] == "pixel"
+    assert any(i.get("code") == "CORRUPT_IMAGE" for i in missing_report["issues"])
+
+    # Bozuk/okunamayan MP4 de SKIPPED dönmez; FAIL + REELS_FRAME_EXTRACTION_FAILED döner
+    corrupt_mp4 = tmp_path / "corrupt.mp4"
+    corrupt_mp4.write_bytes(b"not-a-valid-mp4-stream")
+    corrupt_report = visual_qa_service.check_job_media(corrupt_mp4, "REELS", None)
+    assert corrupt_report["status"] == "FAIL"
+    assert any(
+        i.get("code") == "REELS_FRAME_EXTRACTION_FAILED" for i in corrupt_report["issues"]
+    )
+
+    # Geçerli 9:16 orta/outro kareleri verildiğinde Reels QA PASS döner
+    good_frame = Image.new("RGB", (1080, 1920), (12, 34, 96))
+    draw = ImageDraw.Draw(good_frame)
+    draw.rectangle([120, 420, 880, 1320], fill=(255, 222, 0))
+    draw.rectangle([200, 560, 820, 1180], fill=(0, 28, 168))
+    draw.rectangle([240, 700, 760, 1020], fill=(255, 255, 255))
+    mid_path = tmp_path / "reels_mid.png"
+    outro_path = tmp_path / "reels_outro.png"
+    good_frame.save(mid_path)
+    good_frame.save(outro_path)
+
+    ok_report = visual_qa_service.check_job_media(
+        tmp_path / "ok.mp4",
+        "REELS",
+        None,
+        reels_frames=[mid_path, outro_path],
+    )
+    assert ok_report["status"] == "PASS"
+    assert len(ok_report["metrics"]["frames_checked"]) == 2
+
+    # Boş/tekdüze 9:16 kare FAIL (REELS_EMPTY_SAFE_ZONE) yakalanır
+    empty_frame = Image.new("RGB", (1080, 1920), (20, 20, 20))
+    empty_path = tmp_path / "reels_empty.png"
+    empty_frame.save(empty_path)
+    bad_report = visual_qa_service.check_job_media(
+        tmp_path / "empty.mp4",
+        "REELS",
+        None,
+        reels_frames=[empty_path],
+    )
+    assert bad_report["status"] == "FAIL"
+    assert any(i.get("code") == "REELS_EMPTY_SAFE_ZONE" for i in bad_report["issues"])
 
 
 def test_migration_adds_qa_columns_without_touching_existing_rows(tmp_path: Path) -> None:
@@ -429,3 +475,96 @@ def test_outdated_year_returns_turkish_label_without_duplication() -> None:
     custom = by_code["CUSTOM_UNKNOWN_CODE"]
     assert custom["message_tr"] == ""
     assert custom["message"] == "CUSTOM_UNKNOWN_CODE"
+
+
+def test_a05_vision_score_threshold_gibberish_palette_and_empty_ai_poster(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
+    from app.config import Settings
+
+    # 1) Model serbest metinde "PASS" dönse bile < 8.0 asla PASS olamaz
+    sub8 = visual_qa_service._vision_report(
+        {
+            "score_10": 7.4,
+            "status": "PASS",
+            "red_flags": [],
+            "suggestions_tr": [],
+        }
+    )
+    assert sub8["status"] == "WARN"
+
+    # 2) Kritik bayrak (IN_SCENE_GIBBERISH_TEXT / FORBIDDEN_PALETTE_LEAK) yüksek skorda bile FAIL döner
+    gibberish = visual_qa_service._vision_report(
+        {
+            "score_10": 9.2,
+            "status": "PASS",
+            "red_flags": ["IN_SCENE_GIBBERISH_TEXT"],
+            "suggestions_tr": [],
+        }
+    )
+    assert gibberish["status"] == "FAIL"
+    assert any(i["code"] == "IN_SCENE_GIBBERISH_TEXT" for i in gibberish["issues"])
+
+    palette_leak = visual_qa_service._vision_report(
+        {
+            "score_10": 8.8,
+            "status": "PASS",
+            "red_flags": ["FORBIDDEN_PALETTE_LEAK"],
+            "suggestions_tr": [],
+        }
+    )
+    assert palette_leak["status"] == "FAIL"
+    assert any(i["code"] == "FORBIDDEN_PALETTE_LEAK" for i in palette_leak["issues"])
+
+    # 3) Düz/boş tek renkli AgencyPosterPost (ai_full_art) require_background=False olsa bile EMPTY_AI_POSTER FAIL yakalanır
+    flat_img = tmp_path / "flat_agency.png"
+    Image.new("RGB", (1080, 1350), (0, 28, 168)).save(flat_img)
+    flat_report = visual_qa_service.check_poster_image(
+        flat_img,
+        None,
+        agency_mode="ai_full_art",
+        engine_mode="ai_full_art",
+        require_background=False,
+    )
+    assert flat_report["status"] == "FAIL"
+    assert any(i["code"] == "EMPTY_AI_POSTER" for i in flat_report["issues"])
+
+    # 4) ai_full_art Vision QA promptu gibberish ve yasaklı palet bayraklarını açıkça içerir
+    captured_prompts: list[str] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+            if isinstance(contents, list):
+                for item in contents:
+                    if isinstance(item, str):
+                        captured_prompts.append(item)
+            return type(
+                "_Resp",
+                (),
+                {
+                    "text": json.dumps(
+                        {
+                            "score_10": 7.5,
+                            "status": "PASS",
+                            "red_flags": [],
+                            "suggestions_tr": [],
+                        }
+                    )
+                },
+            )()
+
+    fake_client = type("_FakeClient", (), {"models": _FakeModels()})()
+    live_settings = Settings(_env_file=None, llm_provider="gemini", gemini_api_key="dummy")
+    vision_res = visual_qa_service.run_vision_check(
+        flat_img,
+        None,
+        agency_mode="ai_full_art",
+        expected_headline="SINAV STRATEJİNİ KUR",
+        settings=live_settings,
+        client=fake_client,
+    )
+    assert vision_res["status"] == "WARN"  # 7.5 < 8.0 olduğu için PASS olamaz
+    assert captured_prompts
+    assert "IN_SCENE_GIBBERISH_TEXT" in captured_prompts[0]
+    assert "FORBIDDEN_PALETTE_LEAK" in captured_prompts[0]

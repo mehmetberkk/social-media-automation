@@ -130,8 +130,17 @@ def test_check_reels_frame_report_schema_and_job_media_skips_mp4(tmp_path: Path)
         "right": 140,
     }
 
-    mp4_report = check_job_media(tmp_path / "reel.mp4", "REELS", "top_hero")
-    assert mp4_report["status"] == "SKIPPED"
+    # A-05: Reels MP4 artık SKIPPED geçmez; eksik dosya FAIL döner, geçerli karelerle PASS döner
+    missing_mp4_report = check_job_media(tmp_path / "reel.mp4", "REELS", "top_hero")
+    assert missing_mp4_report["status"] == "FAIL"
+
+    ok_mp4_report = check_job_media(
+        tmp_path / "reel.mp4",
+        "REELS",
+        "top_hero",
+        reels_frames=[good],
+    )
+    assert ok_mp4_report["status"] == "PASS"
 
 
 @pytest.mark.parametrize(

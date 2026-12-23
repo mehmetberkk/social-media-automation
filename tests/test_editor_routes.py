@@ -563,3 +563,38 @@ def test_editor_draft_saves_design_variant_split_left(studio) -> None:
     saved = json.loads(_row(db_path, job_id)["layout_overrides_json"])
     assert saved["designVariant"] == "split_left"
 
+
+def test_a11_editor_draft_and_context_preserve_engine_mode_and_headline_highlight(
+    studio,
+) -> None:
+    """A-11: Editör taslak kaydı ve bağlamı engineMode + headlineHighlight alanlarını korumalı."""
+    client, db_path = studio
+    job_id, _ = _seed_job(db_path, status=JobStatus.RENDER_EDILDI)
+
+    save_resp = client.post(
+        f"/api/jobs/{job_id}/editor-draft",
+        json=_draft_body(
+            layout_overrides={
+                "version": 1,
+                "engineMode": "structured_card",
+                "agencyMode": "vision_layout",
+                "headlineHighlight": "red_strip",
+                "footerStyle": "centered_emblem",
+            }
+        ),
+    )
+    assert save_resp.status_code == 200, save_resp.text
+    saved_lo = save_resp.json()["layout_overrides"]
+    assert saved_lo["engineMode"] == "structured_card"
+    assert saved_lo["headlineHighlight"] == "red_strip"
+
+    db_saved = json.loads(_row(db_path, job_id)["layout_overrides_json"])
+    assert db_saved["engineMode"] == "structured_card"
+    assert db_saved["headlineHighlight"] == "red_strip"
+
+    ctx_resp = client.get(f"/api/jobs/{job_id}/editor-context")
+    assert ctx_resp.status_code == 200, ctx_resp.text
+    ctx_lo = ctx_resp.json()["job"]["layout_overrides"]
+    assert ctx_lo["engineMode"] == "structured_card"
+    assert ctx_lo["headlineHighlight"] == "red_strip"
+

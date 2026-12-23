@@ -40,8 +40,8 @@ const EMPTY_FORM: BranchFormState = {
   address: '',
   application_url: '',
   brand_tagline: '',
-  primary_color: '#1E3A8A',
-  secondary_color: '#F59E0B',
+  primary_color: '#001CA8',
+  secondary_color: '#FFDE00',
   local_hashtags: '',
   tone_notes: '',
   is_active: true,
@@ -123,8 +123,8 @@ function branchToFormState(branch: BranchItem): BranchFormState {
     address: branch.address ?? '',
     application_url: branch.application_url ?? '',
     brand_tagline: branch.brand_tagline ?? '',
-    primary_color: branch.primary_color || '#1E3A8A',
-    secondary_color: branch.secondary_color || '#F59E0B',
+    primary_color: branch.primary_color || '#001CA8',
+    secondary_color: branch.secondary_color || '#FFDE00',
     local_hashtags: (branch.default_hashtags ?? []).join(', '),
     tone_notes: branch.tone_notes ?? '',
     is_active: branch.is_active,
@@ -357,8 +357,8 @@ export function BranchesPage() {
     formData.append('address', form.address.trim())
     formData.append('application_url', form.application_url.trim())
     formData.append('brand_tagline', form.brand_tagline.trim())
-    formData.append('primary_color', form.primary_color.trim() || '#1E3A8A')
-    formData.append('secondary_color', form.secondary_color.trim() || '#F59E0B')
+    formData.append('primary_color', form.primary_color.trim() || '#001CA8')
+    formData.append('secondary_color', form.secondary_color.trim() || '#FFDE00')
     formData.append('local_hashtags', form.local_hashtags.trim())
     formData.append('tone_notes', form.tone_notes.trim())
     formData.append('is_active_present', '1')
@@ -1006,7 +1006,7 @@ export function BranchesPage() {
                     value={
                       /^#[0-9A-Fa-f]{6}$/.test(form.primary_color)
                         ? form.primary_color
-                        : '#1E3A8A'
+                        : '#001CA8'
                     }
                     onChange={(e) => updateField('primary_color', e.target.value.toUpperCase())}
                     className="h-9 w-11 shrink-0 cursor-pointer rounded-md border border-border bg-elevated p-1"
@@ -1014,7 +1014,7 @@ export function BranchesPage() {
                   <Input
                     id="branch-primary-color"
                     value={form.primary_color}
-                    placeholder="#1E3A8A"
+                    placeholder="#001CA8"
                     className="font-mono text-xs"
                     aria-invalid={Boolean(fieldErrors.primary_color)}
                     onChange={(e) => updateField('primary_color', e.target.value)}
@@ -1041,7 +1041,7 @@ export function BranchesPage() {
                     value={
                       /^#[0-9A-Fa-f]{6}$/.test(form.secondary_color)
                         ? form.secondary_color
-                        : '#F59E0B'
+                        : '#FFDE00'
                     }
                     onChange={(e) =>
                       updateField('secondary_color', e.target.value.toUpperCase())
@@ -1051,7 +1051,7 @@ export function BranchesPage() {
                   <Input
                     id="branch-secondary-color"
                     value={form.secondary_color}
-                    placeholder="#F59E0B"
+                    placeholder="#FFDE00"
                     className="font-mono text-xs"
                     aria-invalid={Boolean(fieldErrors.secondary_color)}
                     onChange={(e) => updateField('secondary_color', e.target.value)}

@@ -1421,3 +1421,124 @@ def test_gemini_provider_sanitizes_response_schema_against_additional_properties
     assert not _contains_schema_key(
         sdk_dumped, {"additionalProperties", "additional_properties"}
     )
+
+
+def test_a08_agency_and_custom_guides_messaging_angle_and_ngram_near_duplicate_retry(
+    db_conn,
+    tmp_path: Path,
+) -> None:
+    """A-08: Ajans/custom few-shot kılavuzu, şube açısı ve >%75 n-gram kopya yeniden denemesi."""
+    from app.services.template_registry import get_template_manifest, sync_templates
+    from app.services.variation_agent import (
+        _build_structured_variation_prompts,
+        compute_text_similarity,
+    )
+
+    sync_templates(db_conn)
+    seeded_branches = _create_sample_branches(db_conn, tmp_path, count=2)
+    agency_manifest = get_template_manifest(db_conn, "agency_poster_post")
+    sys_prompt_b1, user_prompt_b1 = _build_structured_variation_prompts(
+        branch=seeded_branches[0],
+        manifest=agency_manifest,
+        shared_params={"creative_brief": "Sınav motivasyonu"},
+        avoid_texts=(),
+        attempt=1,
+        retry_reason=None,
+    )
+    sys_prompt_b2, user_prompt_b2 = _build_structured_variation_prompts(
+        branch=seeded_branches[1],
+        manifest=agency_manifest,
+        shared_params={"creative_brief": "Sınav motivasyonu"},
+        avoid_texts=(),
+        attempt=1,
+        retry_reason=None,
+    )
+    assert "NETİ UNUT, EKSİĞİ KAPAT" in sys_prompt_b1
+    assert "BU ŞUBE İÇİN ÖNERİLEN MESAJ AÇISI" in sys_prompt_b1
+    b1_ctx = json.loads(user_prompt_b1)["branch_context"]
+    b2_ctx = json.loads(user_prompt_b2)["branch_context"]
+    assert b1_ctx["messaging_angle"] != b2_ctx["messaging_angle"]
+
+    # custom_* şablonları için de custom_template rehberi devreye girmeli
+    custom_manifest = agency_manifest.model_copy(update={"code": "custom_deneme_kampi"})
+    custom_sys, _ = _build_structured_variation_prompts(
+        branch=seeded_branches[0],
+        manifest=custom_manifest,
+        shared_params={"campaign_topic": "Hızlandırma Kampı"},
+        avoid_texts=(),
+        attempt=1,
+        retry_reason=None,
+    )
+    assert "STRATEJİNİ KUR, HEDEFİNE ULAŞ" in custom_sys
+
+    # > %75 benzerlik tespiti (sadece ilçe adı değişen aynı cümle iskeleti)
+    sim_high = compute_text_similarity(
+        "Mamak şubemizde birebir rehberlik ve deneme analiziyle hedefe ulaş",
+        "Çankaya şubemizde birebir rehberlik ve deneme analiziyle hedefe ulaş",
+    )
+    assert sim_high > 0.75
+    sim_low = compute_text_similarity(
+        "NETİ UNUT, EKSİĞİ KAPAT",
+        "ZAMANINI DEĞİL, ODAĞINI YÖNET",
+    )
+    assert sim_low < 0.25
+
+    # İkinci şube ilk denemede >%75 benzer başlık döndürdüğünde VariationService yeniden denemeli
+    class _NearDuplicateStubProvider(VariationProvider):
+        def generate(
+            self,
+            *,
+            branch: BranchAccount,
+            manifest: ConceptManifest,
+            shared_params: Mapping[str, Any],
+            avoid_texts: Sequence[str] = (),
+            attempt: int = 1,
+        ) -> VariationOutput:
+            if branch.id == seeded_branches[0].id:
+                return VariationOutput(
+                    text_fields={
+                        "headline": "Mamak ile birebir rehberlik ve analiz",
+                        "subheadline": "Planlı çalışma ile netlerini yükselt.",
+                        "caption_hook": "Mamak şubemizde yeni dönem kayıtları başladı.",
+                    },
+                    caption_body="Mamak şubemizde birebir rehberlik ve düzenli deneme analizleriyle yanınızdayız. Detaylı bilgi için hemen bize ulaşın.",
+                    hashtags=["#mamak"],
+                )
+            if attempt == 1:
+                return VariationOutput(
+                    text_fields={
+                        "headline": "Çankaya ile birebir rehberlik ve analiz",
+                        "subheadline": "Planlı çalışma ile hedeflerine odaklan.",
+                        "caption_hook": "Çankaya şubemizde yeni dönem kayıtları başladı.",
+                    },
+                    caption_body="Çankaya şubemizde birebir rehberlik ve düzenli deneme analizleriyle yanınızdayız. Detaylı bilgi için hemen bize ulaşın.",
+                    hashtags=["#cankaya"],
+                )
+            return VariationOutput(
+                text_fields={
+                    "headline": "Çankaya: Stratejini Kur, Hızını Artır",
+                    "subheadline": "Zaman yönetimi ve soru çözüm seanslarıyla fark yarat.",
+                    "caption_hook": "Çankaya şubemizde hızlandırma programı başlıyor.",
+                },
+                caption_body="Sınav temposunu yakalamak için Çankaya şubemizde özgün soru çözüm grupları açıldı. Kontenjan dolmadan yerinizi ayırtın.",
+                hashtags=["#cankaya"],
+            )
+
+    batch_id = insert_batch(
+        db_conn,
+        concept_code="brand_overlay_post",
+    )
+    db_conn.execute(
+        "UPDATE campaign_batches SET shared_params = ? WHERE id = ?",
+        (json.dumps({"campaign_topic": "Yeni Dönem"}, ensure_ascii=False), batch_id),
+    )
+    db_conn.commit()
+    for br in seeded_branches:
+        insert_job(db_conn, batch_id=batch_id, branch_id=br.id)
+    res = VariationService(_NearDuplicateStubProvider(), max_duplicate_retries=2).generate_for_batch(
+        db_conn, batch_id
+    )
+    assert res.ready_count == 2
+    assert res.results[1].duplicate_detected is True
+    assert res.results[1].attempts == 2
+    assert res.results[1].job.text_fields["headline"] == "Çankaya: Stratejini Kur, Hızını Artır"

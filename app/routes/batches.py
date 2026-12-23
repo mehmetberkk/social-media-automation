@@ -15,7 +15,13 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.db.database import record_status_transition
-from app.db.models import CampaignBatch, ContentJob, InvalidTransitionError, JobStatus
+from app.db.models import (
+    BranchMode,
+    CampaignBatch,
+    ContentJob,
+    InvalidTransitionError,
+    JobStatus,
+)
 from app.routes._uploads import (
     CAMPAIGN_ASSET_EXTENSIONS,
     VIDEO_OVERLAY_EXTENSIONS,
@@ -44,7 +50,13 @@ from app.services.branch_service import (
     validate_branch_for_generation,
     validate_branches_for_batch,
 )
-from app.services.render_worker import RenderError
+from app.services.render_worker import (
+    RenderError,
+    _merge_recipe_defaults_into_shared_params,
+    ensure_agency_job_background,
+    is_agency_poster_template,
+    resolve_agency_modes,
+)
 from app.services.template_registry import (
     FORBIDDEN_TEXT_FIELD_NAMES,
     PILOT_TEMPLATE_CODES,
@@ -138,6 +150,7 @@ def validate_editor_text_edit(
     caption: str | None,
     existing_text_fields: dict[str, Any] | None = None,
     existing_caption: str = "",
+    skip_duplicate_check: bool | None = None,
 ) -> tuple[dict[str, str], str, str | None]:
     """Editör metin doğrulaması: max_chars, zorunlu alan, yaratıcı alanlarda Türkçe benzersizlik.
 
@@ -183,16 +196,30 @@ def validate_editor_text_edit(
             f"(girilen: {len(caption_text)}).",
         )
 
-    dup_error = check_cross_branch_duplicate_error(
-        conn,
-        batch_id=batch_id,
-        job_id=job_id,
-        manifest=manifest,
-        cleaned_fields=cleaned,
-        caption_text=caption_text,
-    )
-    if dup_error is not None:
-        return {}, caption_text, dup_error
+    if skip_duplicate_check is None:
+        batch_mode_row = conn.execute(
+            "SELECT branch_mode FROM campaign_batches WHERE id = ?",
+            (batch_id,),
+        ).fetchone()
+        effective_skip_dup = bool(
+            batch_mode_row is not None
+            and "branch_mode" in batch_mode_row.keys()
+            and str(batch_mode_row["branch_mode"] or "").strip() == "logo_only"
+        )
+    else:
+        effective_skip_dup = bool(skip_duplicate_check)
+
+    if not effective_skip_dup:
+        dup_error = check_cross_branch_duplicate_error(
+            conn,
+            batch_id=batch_id,
+            job_id=job_id,
+            manifest=manifest,
+            cleaned_fields=cleaned,
+            caption_text=caption_text,
+        )
+        if dup_error is not None:
+            return {}, caption_text, dup_error
     return cleaned, caption_text, None
 
 
@@ -822,21 +849,26 @@ def create_batch_and_generate(
     target_date: date,
     shared_params: dict[str, Any],
     selected_ids: list[int],
+    branch_mode: BranchMode = "branch_varied",
 ) -> int:
     """Kampanya partisini, iş satırlarını, havuz atamalarını ve metin varyasyonlarını üretir."""
+    effective_branch_mode: BranchMode = (
+        "logo_only" if str(branch_mode or "").strip() == "logo_only" else "branch_varied"
+    )
     now_iso = datetime.now(timezone.utc).isoformat()
     with conn:
         cursor = conn.execute(
             """
             INSERT INTO campaign_batches (
-                concept_code, concept_version, target_date, shared_params, created_at
-            ) VALUES (?, ?, ?, ?, ?)
+                concept_code, concept_version, target_date, shared_params, branch_mode, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 manifest.code,
                 manifest.version,
                 target_date.isoformat(),
                 json.dumps(shared_params, ensure_ascii=False),
+                effective_branch_mode,
                 now_iso,
             ),
         )
@@ -853,10 +885,12 @@ def create_batch_and_generate(
             else []
         )
 
+        first_assigned_bg: str | None = None
         for idx, branch_id in enumerate(selected_ids):
-            chosen_path = (
-                pool_files[idx % len(pool_files)] if pool_files else None
-            )
+            if effective_branch_mode == "logo_only":
+                chosen_path = pool_files[0] if pool_files else None
+            else:
+                chosen_path = pool_files[idx % len(pool_files)] if pool_files else None
             preset = (
                 parse_background_preset(chosen_path.name)
                 if chosen_path is not None
@@ -908,14 +942,23 @@ def create_batch_and_generate(
                     selection_source="manual_pool",
                     backgrounds_dir=ctx.backgrounds_dir,
                 )
+                if first_assigned_bg is None:
+                    first_assigned_bg = str(chosen_path)
+            elif effective_branch_mode == "logo_only" and first_assigned_bg is not None:
+                conn.execute(
+                    "UPDATE content_jobs SET background_image_path = ? WHERE id = ?",
+                    (first_assigned_bg, job_id),
+                )
             else:
-                assign_background_for_job(
+                assigned = assign_background_for_job(
                     conn,
                     job_id=job_id,
                     concept_code=manifest.code,
                     shared_params=shared_params,
                     backgrounds_dir=ctx.backgrounds_dir,
                 )
+                if first_assigned_bg is None and assigned:
+                    first_assigned_bg = str(assigned)
 
     try:
         ctx.variation_service.generate_for_batch(conn, batch_id)
@@ -936,6 +979,74 @@ def create_batch_and_generate(
                 """,
                 (err_msg, err_msg, err_ts, batch_id, JobStatus.TASLAK.value),
             )
+
+    # AgencyPosterPost (ai_full_art / vision_layout) şablonlarında arka plan/afiş görselini güvenceye al
+    batch_row = conn.execute(
+        "SELECT * FROM campaign_batches WHERE id = ?",
+        (batch_id,),
+    ).fetchone()
+    if batch_row is not None:
+        batch_obj = CampaignBatch.from_row(batch_row)
+        template_obj = get_template(conn, manifest.code)
+        if is_agency_poster_template(manifest.code, manifest, template_obj):
+            effective_shared = _merge_recipe_defaults_into_shared_params(
+                batch_obj.shared_params,
+                getattr(template_obj, "recipe", None),
+                render_engine=getattr(template_obj, "render_engine", None),
+                media_type=getattr(template_obj, "media_type", None),
+            )
+            engine_mode, _ = resolve_agency_modes(
+                effective_shared,
+                recipe=getattr(template_obj, "recipe", None),
+            )
+            if engine_mode in ("ai_full_art", "vision_layout"):
+                job_rows = conn.execute(
+                    "SELECT * FROM content_jobs WHERE batch_id = ? ORDER BY id ASC",
+                    (batch_id,),
+                ).fetchall()
+                from app import config as app_config
+
+                if ctx.settings.ai_drafts_dir != app_config.AI_DRAFTS_DIR:
+                    ai_drafts_dir = ctx.settings.ai_drafts_dir
+                elif ctx.base_dir != app_config.BASE_DIR:
+                    ai_drafts_dir = ctx.base_dir / "data" / "tmp" / "ai_drafts"
+                else:
+                    ai_drafts_dir = None
+                for jrow in job_rows:
+                    job_obj = ContentJob.from_row(jrow)
+                    branch_obj = get_branch(conn, job_obj.branch_id)
+                    try:
+                        ensure_agency_job_background(
+                            conn,
+                            job=job_obj,
+                            batch=batch_obj,
+                            branch=branch_obj,
+                            template=template_obj,
+                            manifest=manifest,
+                            settings=ctx.settings,
+                            base_dir=ctx.base_dir,
+                            campaign_assets_dir=ctx.campaign_assets_dir,
+                            backgrounds_dir=ctx.backgrounds_dir,
+                            style_references_dir=ctx.style_references_dir,
+                            templates_dir=ctx.templates_dir,
+                            ai_drafts_dir=ai_drafts_dir,
+                        )
+                    except Exception as bg_exc:
+                        bg_err = (
+                            f"Arka plan / afiş görseli üretilemedi veya doğrulanamadı: {bg_exc}"
+                        )
+                        bg_ts = datetime.now(timezone.utc).isoformat()
+                        with conn:
+                            conn.execute(
+                                """
+                                UPDATE content_jobs
+                                SET error_message = ?,
+                                    error_log = ?,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (bg_err, bg_err, bg_ts, job_obj.id),
+                            )
     return batch_id
 
 
@@ -1026,6 +1137,9 @@ async def create_batch_submit(
             status_code=400,
         )
 
+    raw_branch_mode = str(form.get("branch_mode") or "").strip().lower()
+    branch_mode: BranchMode = "logo_only" if raw_branch_mode == "logo_only" else "branch_varied"
+
     with open_db(ctx) as conn:
         batch_id = create_batch_and_generate(
             conn,
@@ -1034,6 +1148,7 @@ async def create_batch_submit(
             target_date=target_date,
             shared_params=shared_params,
             selected_ids=selected_ids,
+            branch_mode=branch_mode,
         )
     return RedirectResponse(url=f"/batches/{batch_id}", status_code=303)
 
@@ -1185,6 +1300,7 @@ def apply_batch_job_save(
         batch.shared_params,
         validated_output,
         caption_text,
+        hashtags_override=working_job.hashtags if batch.branch_mode == "logo_only" else None,
     )
 
     updated_job = working_job.model_copy(
@@ -1205,13 +1321,106 @@ def apply_batch_job_save(
     return updated_job
 
 
+def propagate_logo_only_text_to_batch(
+    conn: sqlite3.Connection,
+    *,
+    batch: CampaignBatch,
+    manifest: ConceptManifest,
+    source_job: ContentJob,
+    cleaned_fields: dict[str, str],
+    caption_text: str,
+) -> list[int]:
+    """logo_only partisinde güncellenen ana metni kardeş şube işlerine yayar."""
+    if batch.branch_mode != "logo_only" or batch.id is None:
+        return []
+    sibling_rows = conn.execute(
+        "SELECT * FROM content_jobs WHERE batch_id = ? AND id != ? ORDER BY id ASC",
+        (batch.id, source_job.id),
+    ).fetchall()
+    propagated_ids: list[int] = []
+    timestamp = datetime.now(timezone.utc)
+    for row in sibling_rows:
+        sib = ContentJob.from_row(row)
+        if sib.status in (JobStatus.RENDER_KUYRUKTA, JobStatus.PAYLASILDI):
+            continue
+        sib_branch = get_branch(conn, sib.branch_id)
+        recorded_transitions: list[tuple[JobStatus, JobStatus, str]] = []
+        if sib.status in (JobStatus.TASLAK, JobStatus.REVIZE_GEREKLI, JobStatus.HATA):
+            working = sib.transition_to(
+                JobStatus.METIN_HAZIR,
+                note="Ana metin güncellemesi tüm şubelere uygulandı.",
+                now=timestamp,
+            )
+            recorded_transitions.append(
+                (sib.status, JobStatus.METIN_HAZIR, "Ana metin güncellemesi tüm şubelere uygulandı.")
+            )
+        elif sib.status in (JobStatus.RENDER_EDILDI, JobStatus.ONAYLANDI):
+            working = sib.transition_to(
+                JobStatus.REVIZE_GEREKLI,
+                by_operator=True,
+                note="Ana metin tüm şubeler için güncellendi.",
+                now=timestamp,
+            ).transition_to(
+                JobStatus.METIN_HAZIR,
+                note="Ana metin güncellemesi tüm şubelere uygulandı.",
+                now=timestamp,
+            )
+            recorded_transitions.append(
+                (sib.status, JobStatus.REVIZE_GEREKLI, "Ana metin tüm şubeler için güncellendi.")
+            )
+            recorded_transitions.append(
+                (
+                    JobStatus.REVIZE_GEREKLI,
+                    JobStatus.METIN_HAZIR,
+                    "Ana metin güncellemesi tüm şubelere uygulandı.",
+                )
+            )
+        else:
+            working = sib.model_copy(update={"updated_at": timestamp})
+
+        validated_output = VariationOutput(
+            text_fields=cleaned_fields,
+            caption_body=caption_text,
+            hashtags=list(source_job.hashtags or []),
+        )
+        generated_props = build_generated_props(
+            sib_branch,
+            manifest,
+            batch.shared_params,
+            validated_output,
+            caption_text,
+            hashtags_override=list(source_job.hashtags or []),
+        )
+        updated_sib = working.model_copy(
+            update={
+                "text_fields": dict(cleaned_fields),
+                "caption": caption_text,
+                "hashtags": list(source_job.hashtags or []),
+                "generated_props": generated_props,
+                "error_message": None,
+                "error_log": None,
+            }
+        )
+        _persist_edited_job(
+            conn,
+            updated_sib,
+            transitions=recorded_transitions,
+            actor="operator",
+        )
+        if sib.id is not None:
+            propagated_ids.append(int(sib.id))
+    return propagated_ids
+
+
 def perform_regenerate_job(
     conn: sqlite3.Connection,
     ctx: AppContext,
     batch_id: int,
     job_id: int,
+    *,
+    apply_to_batch: bool = True,
 ) -> tuple[CampaignBatch, ConceptManifest, BranchAccount, ContentJob, str | None, str | None]:
-    """Tek bir iş için metin varyasyonunu yeniden üretir."""
+    """Tek bir iş için metin varyasyonunu yeniden üretir (logo_only modunda opsiyonel tüm partiye yayar)."""
     batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
     row = conn.execute(
         "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
@@ -1223,11 +1432,25 @@ def perform_regenerate_job(
     card_error: str | None = None
     saved_notice: str | None = None
     try:
-        result = ctx.variation_service.generate_for_job(conn, job_id)
+        import inspect as _inspect
+
+        gen_fn = ctx.variation_service.generate_for_job
+        sig = _inspect.signature(gen_fn)
+        has_var_kw = any(
+            p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if "apply_to_batch" in sig.parameters or has_var_kw:
+            result = gen_fn(conn, job_id, apply_to_batch=apply_to_batch)
+        else:
+            result = gen_fn(conn, job_id)
         job_out = result.job
         branch = get_branch(conn, result.branch_id)
         card_error = result.error if not result.succeeded else None
-        saved_notice = "Yeni varyasyon üretildi ✓" if result.succeeded else None
+        saved_notice = (
+            "Ana metin yeniden üretildi ve tüm şubelere uygulandı ✓"
+            if result.succeeded and batch.branch_mode == "logo_only" and apply_to_batch
+            else ("Yeni varyasyon üretildi ✓" if result.succeeded else None)
+        )
     except InvalidTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
@@ -1308,13 +1531,114 @@ def perform_approve_all_batch_jobs_detailed(
     return approved_count, skipped_qa_failed
 
 
+def _prepare_job_for_retry_enqueue(
+    conn: sqlite3.Connection,
+    job: ContentJob,
+    *,
+    regenerate_background: bool,
+    skip_batch_bg_sync: bool = False,
+    allow_rerender: bool,
+) -> ContentJob:
+    allowed_states = (
+        JobStatus.HATA,
+        JobStatus.METIN_HAZIR,
+        JobStatus.RENDER_EDILDI,
+        JobStatus.ONAYLANDI,
+        JobStatus.REVIZE_GEREKLI,
+    )
+    if not allow_rerender and not regenerate_background:
+        if job.status != JobStatus.HATA:
+            raise HTTPException(
+                status_code=409,
+                detail="Yalnızca HATA durumundaki işler tekrar denenebilir.",
+            )
+    else:
+        if job.status not in allowed_states:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Mevcut durum ({job.status.value}) yeniden render almaya uygun değil."
+                ),
+            )
+        if job.status in (JobStatus.RENDER_EDILDI, JobStatus.ONAYLANDI, JobStatus.REVIZE_GEREKLI):
+            timestamp = datetime.now(timezone.utc)
+            transitions: list[tuple[JobStatus, JobStatus, str]] = []
+            note_text = (
+                "Operatör yeni metinle AI görselini yenileyip render istedi."
+                if regenerate_background
+                else "Operatör işi yeniden render kuyruğuna aldı."
+            )
+            try:
+                if job.status in (JobStatus.RENDER_EDILDI, JobStatus.ONAYLANDI):
+                    working = job.transition_to(
+                        JobStatus.REVIZE_GEREKLI,
+                        by_operator=True,
+                        note=note_text,
+                        now=timestamp,
+                    ).transition_to(
+                        JobStatus.METIN_HAZIR,
+                        note=note_text,
+                        now=timestamp,
+                    )
+                    transitions.append((job.status, JobStatus.REVIZE_GEREKLI, note_text))
+                    transitions.append((JobStatus.REVIZE_GEREKLI, JobStatus.METIN_HAZIR, note_text))
+                else:
+                    working = job.transition_to(
+                        JobStatus.METIN_HAZIR,
+                        note=note_text,
+                        now=timestamp,
+                    )
+                    transitions.append((job.status, JobStatus.METIN_HAZIR, note_text))
+            except InvalidTransitionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            _persist_edited_job(conn, working, transitions=transitions, actor="operator")
+            job = working
+
+    if regenerate_background:
+        updated_props = dict(job.generated_props or {})
+        updated_props.pop("background_image", None)
+        updated_props.pop("background_image_path", None)
+        if isinstance(updated_props.get("shared_params"), dict):
+            cleaned_sp = dict(updated_props["shared_params"])
+            for bg_key in ("base_image_path", "background_image", "background_asset_path"):
+                val = str(cleaned_sp.get(bg_key) or "")
+                if "agency_generated" in val.replace("\\", "/"):
+                    cleaned_sp.pop(bg_key, None)
+            updated_props["shared_params"] = cleaned_sp
+        updated_props["_force_regenerate_background"] = True
+        if skip_batch_bg_sync:
+            updated_props["_skip_batch_bg_sync"] = True
+        else:
+            updated_props.pop("_skip_batch_bg_sync", None)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with conn:
+            conn.execute(
+                """
+                UPDATE content_jobs
+                SET background_image_path = NULL,
+                    visual_qa_status = NULL,
+                    visual_qa_report_json = NULL,
+                    visual_qa_retry_count = 0,
+                    generated_props_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps(updated_props, ensure_ascii=False), now_iso, job.id),
+            )
+    return job
+
+
 def perform_retry_batch_job(
     conn: sqlite3.Connection,
     ctx: AppContext,
     batch_id: int,
     job_id: int,
+    *,
+    regenerate_background: bool = False,
+    allow_rerender: bool = False,
+    apply_to_batch: bool = False,
 ) -> tuple[CampaignBatch, ConceptManifest, BranchAccount, ContentJob]:
-    """HATA durumundaki tek işi render kuyruğuna yeniden alır."""
+    """Tek işi render kuyruğuna yeniden alır; opsiyonel olarak eski AI görselini temizleyip yeniler."""
     batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
     row = conn.execute(
         "SELECT * FROM content_jobs WHERE id = ? AND batch_id = ?",
@@ -1324,14 +1648,49 @@ def perform_retry_batch_job(
         raise HTTPException(status_code=404, detail=f"İş bulunamadı (job_id={job_id}).")
 
     job = ContentJob.from_row(row)
-    if job.status != JobStatus.HATA:
-        raise HTTPException(
-            status_code=409,
-            detail="Yalnızca HATA durumundaki işler tekrar denenebilir.",
+    is_logo_only = batch.branch_mode == "logo_only"
+    should_spread = bool(
+        is_logo_only and apply_to_batch and (regenerate_background or allow_rerender)
+    )
+    skip_bg_sync = bool(regenerate_background and is_logo_only and not apply_to_batch)
+
+    _prepare_job_for_retry_enqueue(
+        conn,
+        job,
+        regenerate_background=regenerate_background,
+        skip_batch_bg_sync=skip_bg_sync,
+        allow_rerender=allow_rerender,
+    )
+
+    jobs_to_enqueue: list[int] = [job_id]
+    if should_spread:
+        sib_rows = conn.execute(
+            "SELECT * FROM content_jobs WHERE batch_id = ? AND id != ? ORDER BY id ASC",
+            (batch_id, job_id),
+        ).fetchall()
+        allowed_states = (
+            JobStatus.HATA,
+            JobStatus.METIN_HAZIR,
+            JobStatus.RENDER_EDILDI,
+            JobStatus.ONAYLANDI,
+            JobStatus.REVIZE_GEREKLI,
         )
+        for srow in sib_rows:
+            sib = ContentJob.from_row(srow)
+            if sib.status not in allowed_states or sib.id is None:
+                continue
+            _prepare_job_for_retry_enqueue(
+                conn,
+                sib,
+                regenerate_background=regenerate_background,
+                skip_batch_bg_sync=False,
+                allow_rerender=True,
+            )
+            jobs_to_enqueue.append(int(sib.id))
 
     try:
-        ctx.render_worker.enqueue_job(conn, job_id, by_operator=True)
+        for jid in jobs_to_enqueue:
+            ctx.render_worker.enqueue_job(conn, jid, by_operator=True)
     except InvalidTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RenderError as exc:
@@ -1436,7 +1795,7 @@ async def save_job_text_fields(
                 f"(girilen: {len(caption_text)})."
             )
 
-        if validation_error is None:
+        if validation_error is None and batch.branch_mode != "logo_only":
             validation_error = check_cross_branch_duplicate_error(
                 conn,
                 batch_id=batch_id,

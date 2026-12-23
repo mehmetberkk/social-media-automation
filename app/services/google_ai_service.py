@@ -268,9 +268,10 @@ def _normalize_hex_color(raw: Any, fallback: str) -> str:
 def resolve_brand_palette_colors(
     brand_colors: list[str] | tuple[str, ...] | str | None = None,
     *,
+    lock_brand_palette: bool = True,
     templates_dir: Path | None = None,
 ) -> dict[str, str]:
-    """`brand_dna.json` veya şube renklerinden gerçek Final VIP kurumsal renk paletini döndürür."""
+    """`brand_dna.json` (kilit açıkken salt kurumsal DNA) veya şube renklerinden palet döndürür."""
     from app.services.art_direction_service import load_brand_dna
 
     dna = load_brand_dna(templates_dir=templates_dir)
@@ -285,19 +286,20 @@ def resolve_brand_palette_colors(
     clean_white = _normalize_hex_color(pal_cfg.get("clean_white"), CORPORATE_BRAND_WHITE)
     clean_offwhite = _normalize_hex_color(pal_cfg.get("notebook_white"), CORPORATE_BRAND_OFFWHITE)
 
-    tokens: list[str] = []
-    if isinstance(brand_colors, (list, tuple)):
-        tokens = [str(c).strip() for c in brand_colors if str(c).strip()]
-    elif isinstance(brand_colors, str) and brand_colors.strip():
-        tokens = [part.strip() for part in re.split(r"[,;\s]+", brand_colors) if part.strip()]
+    if not lock_brand_palette:
+        tokens: list[str] = []
+        if isinstance(brand_colors, (list, tuple)):
+            tokens = [str(c).strip() for c in brand_colors if str(c).strip()]
+        elif isinstance(brand_colors, str) and brand_colors.strip():
+            tokens = [part.strip() for part in re.split(r"[,;\s]+", brand_colors) if part.strip()]
 
-    hex_tokens = [t.upper() for t in tokens if re.fullmatch(r"#[0-9A-Fa-f]{6}", t)]
-    if len(hex_tokens) >= 1:
-        primary = hex_tokens[0]
-    if len(hex_tokens) >= 2:
-        secondary = hex_tokens[1]
-    if len(hex_tokens) >= 3:
-        accent_red = hex_tokens[2]
+        hex_tokens = [t.upper() for t in tokens if re.fullmatch(r"#[0-9A-Fa-f]{6}", t)]
+        if len(hex_tokens) >= 1:
+            primary = hex_tokens[0]
+        if len(hex_tokens) >= 2:
+            secondary = hex_tokens[1]
+        if len(hex_tokens) >= 3:
+            accent_red = hex_tokens[2]
 
     return {
         "royal_blue": royal_blue,
@@ -320,7 +322,11 @@ def build_brand_palette_lock_clause(
     from app.services.art_direction_service import load_brand_dna
 
     dna = load_brand_dna(templates_dir=templates_dir)
-    pal = resolve_brand_palette_colors(brand_colors, templates_dir=templates_dir)
+    pal = resolve_brand_palette_colors(
+        brand_colors,
+        lock_brand_palette=True,
+        templates_dir=templates_dir,
+    )
     gfx = dna.get("typography_and_graphic_language") if isinstance(dna.get("typography_and_graphic_language"), dict) else {}
     forbidden_list = dna.get("forbidden_palettes_en")
     forbidden_clause = (
@@ -460,6 +466,7 @@ def build_agency_poster_prompt(
             "FORBIDDEN AESTHETICS: NO cheap PowerPoint slide look, NO stock template banners, NO clip-art, "
             "NO confetti borders, NO yellow-outlined text boxes, NO hard footer rectangles. "
             "Spell ALL Turkish diacritics with 100% accuracy (Ç, Ğ, İ, Ö, Ş, Ü, ç, ğ, ı, ö, ş, ü) and add ZERO extra words. "
+            "IN-SCENE PROPS RULE: Any open notebooks, books, papers, tablets, screens, or whiteboards in the scene MUST be completely blank, clean ruled/grid lines only, or simple abstract shapes — NEVER draw tiny unreadable handwriting, faux printed paragraphs, or gibberish letters on props. "
             "CRITICAL LAYOUT RULE: Keep the bottom 13-16% band (bottom 16% safe zone) of the 4:5 canvas as a natural, "
             "seamless, calm continuation of the artwork's ambient background (ZERO text, ZERO objects, ZERO hard divider lines or boxes) "
             "for subtle corporate branch logo signature overlay. "
@@ -547,7 +554,11 @@ def expand_agency_art_prompt(
     headline_clean = re.sub(r"\s+", " ", str(headline_tr or "").strip())
     subtext_clean = re.sub(r"\s+", " ", str(subtext_tr or "").strip())
 
-    pal = resolve_brand_palette_colors(brand_colors, templates_dir=templates_dir)
+    pal = resolve_brand_palette_colors(
+        brand_colors,
+        lock_brand_palette=lock_brand_palette,
+        templates_dir=templates_dir,
+    )
     if lock_brand_palette:
         palette_section = build_brand_palette_lock_clause(brand_colors, templates_dir=templates_dir)
         colors_str = (
@@ -564,7 +575,7 @@ def expand_agency_art_prompt(
         palette_section = ""
         colors_str = f"{THEME_PALETTES[clean_theme]['hex']} ({THEME_PALETTES[clean_theme]['description']})"
 
-    text_model = (active.gemini_text_model or "gemini-3.5-flash").strip()
+    text_model = (active.gemini_text_model or app_config.DEFAULT_GEMINI_TEXT_MODEL).strip()
 
     if effective_mode == "ai_full_art":
         exact_copy_spec = (
@@ -578,6 +589,7 @@ def expand_agency_art_prompt(
             f"{exact_copy_spec}"
             "- Design a Cannes Lions / Behance Featured / luxury print magazine caliber 4:5 vertical poster.\n"
             "- Typography must feel art-directed and integrated into the 3D/photographic depth of the scene (e.g., bold Swiss/editorial grotesk or refined display type interacting naturally with light, shadow, or subject depth—such as partially passing behind the focal subject's shoulder/head while staying 100% legible).\n"
+            "- IN-SCENE PROPS ZERO-GIBBERISH RULE: Any open notebooks, books, planners, papers, tablets, phones, or whiteboards visible in the scene MUST have blank pages, clean ruled/grid lines only, or simple abstract geometric diagrams — NEVER tiny unreadable handwriting, faux printed paragraphs, or garbled AI letters.\n"
             "- STRICTLY FORBID cheap PowerPoint templates, clip-art icons, confetti borders, yellow-outlined boxes, tacky badges, ribbon banners, or stock flyer frames.\n"
             "- BOTTOM 13-14% SIGNATURE ZONE: Let the bottom 13-14% of the canvas flow naturally as a clean, calm, uncluttered continuation of the scene's ambient shadow, floor, or tonal gradient (dark or light) so a real transparent corporate logo signature can be composited later. Do NOT draw any hard horizontal line, box, bar, or text in the bottom 14%.\n"
             "- ZERO fake logos, ZERO school crests, ZERO watermarks, ZERO phone numbers, ZERO URLs."
@@ -653,6 +665,7 @@ def expand_agency_art_prompt(
             tail_parts.append(
                 "Render ONLY the specified Turkish text with 100% accurate Turkish characters (Ç, Ğ, İ, Ö, Ş, Ü, ç, ğ, ı, ö, ş, ü) "
                 "and ZERO extra words, ZERO fake logos, ZERO URLs, ZERO phone numbers. "
+                "Keep all open notebooks, books, papers, tablets, and whiteboards in the scene completely blank or clean grid/lined only — ZERO tiny unreadable or gibberish text on props. "
                 "No cheap PowerPoint boxes, no confetti borders, no yellow-bordered frames. "
                 "Keep the bottom 14% calm, text-free, and naturally blended without hard lines or boxes."
             )
@@ -783,8 +796,8 @@ def get_ai_status(settings: Settings | None = None) -> dict[str, Any]:
         "mode": mode,
         "llm_provider": active.llm_provider,
         "default_ui": active.default_ui,
-        "text_model": (active.gemini_text_model or "gemini-2.5-flash").strip(),
-        "image_model": (active.gemini_image_model or "gemini-2.5-flash-image").strip(),
+        "text_model": (active.gemini_text_model or app_config.DEFAULT_GEMINI_TEXT_MODEL).strip(),
+        "image_model": (active.gemini_image_model or app_config.DEFAULT_GEMINI_IMAGE_MODEL).strip(),
     }
 
 
@@ -871,7 +884,7 @@ def build_poster_prompt(
         return fallback
 
     active = settings or get_settings()
-    text_model = (active.gemini_text_model or "gemini-2.5-flash").strip()
+    text_model = (active.gemini_text_model or app_config.DEFAULT_GEMINI_TEXT_MODEL).strip()
     format_desc = (
         "9:16 Instagram Reels vertical video backgrounds"
         if effective_ratio == "9:16"
@@ -1082,7 +1095,7 @@ def generate_background_candidates(
     active = settings or get_settings()
     active_client = client or create_genai_client(active)
     api_key = active.gemini_api_key.get_secret_value().strip()
-    image_model = (active.gemini_image_model or "gemini-2.5-flash-image").strip()
+    image_model = (active.gemini_image_model or app_config.DEFAULT_GEMINI_IMAGE_MODEL).strip()
     resolved_ratio = resolve_concept_aspect_ratio(
         clean_code,
         media_type=media_type,
@@ -1220,7 +1233,7 @@ def edit_image_bytes_with_prompt(
     active = settings or get_settings()
     active_client = client or create_genai_client(active)
     api_key = active.gemini_api_key.get_secret_value().strip()
-    image_model = (active.gemini_image_model or "gemini-2.5-flash-image").strip()
+    image_model = (active.gemini_image_model or app_config.DEFAULT_GEMINI_IMAGE_MODEL).strip()
     image_part = types.Part.from_bytes(data=source_bytes, mime_type=mime_type)
     return _generate_single_image_bytes(
         active_client,
@@ -1266,7 +1279,7 @@ def edit_background_draft(
         settings=active,
         must_exist=True,
     )
-    image_model = (active.gemini_image_model or "gemini-2.5-flash-image").strip()
+    image_model = (active.gemini_image_model or app_config.DEFAULT_GEMINI_IMAGE_MODEL).strip()
     resolved_ratio = resolve_concept_aspect_ratio(
         clean_code,
         media_type=media_type,

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,8 +48,13 @@ MIN_LOGO_LUMA_STDDEV = 10.0
 MIN_LOGO_CONTRAST_RATIO = 0.02
 LOGO_CONTRAST_DELTA = 25
 
+# AgencyPosterPost üst/orta gövde (%4-%84) boş/düz gradyan eşikleri
+MIN_AGENCY_BODY_LUMA_STDDEV = 14.0
+MIN_AGENCY_BODY_EDGE_MEAN = 1.5
+
 # Dış 4px kenar şeridinde aşırı yüksek-kontrast kesilme eşiği (60px güvenli alan taşma sinyali)
 MAX_BOUNDARY_HIGH_CONTRAST_RATIO = 0.35
+MAX_AGENCY_BOUNDARY_CLIP_RATIO = 0.52
 
 
 def _histogram_median(hist: list[int]) -> int:
@@ -91,22 +100,67 @@ def _edge_clip_ratio(
     return min(1.0, max(strong_edges / total, strip_contrast * 0.6))
 
 
+def _validate_background_source(
+    background_path: Path | str | None,
+    *,
+    base_dir: Path | None = None,
+) -> str | None:
+    """Zorunlu arka plan/afiş kaynağının mevcut ve okunabilir bir görsel olduğunu doğrular."""
+    raw = str(background_path or "").strip()
+    if not raw:
+        return "MISSING_BACKGROUND: Arka plan/afiş görseli tanımlanmamış; düz zeminle çıktı kabul edilemez."
+    lower = raw.lower()
+    if lower.startswith(("http://", "https://", "data:")):
+        return None
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        if base_dir is not None:
+            candidate = Path(base_dir) / candidate
+        else:
+            from app.config import BASE_DIR as _BASE_DIR
+
+            candidate = Path(_BASE_DIR) / candidate
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError) as exc:
+        return f"MISSING_BACKGROUND: Arka plan görsel yolu çözümlenemedi ({exc})."
+    if not resolved.is_file() or resolved.stat().st_size == 0:
+        return f"MISSING_BACKGROUND: Arka plan görseli diskte bulunamadı veya boş ({Path(raw).name})."
+    try:
+        with Image.open(resolved) as bg_img:
+            bg_img.verify()
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        return f"MISSING_BACKGROUND: Arka plan görseli okunamadı ({Path(raw).name}: {exc})."
+    return None
+
+
 def evaluate_poster_image(
     image_path: Path | str,
     design_variant: str,
     *,
     agency_mode: str | None = None,
     free_layout: dict[str, Any] | None = None,
+    background_path: Path | str | None = None,
+    require_background: bool = False,
+    engine_mode: str | None = None,
+    base_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Render edilmiş 1080x1350 afiş JPG/PNG dosyasını rubrik kurallarına göre denetler."""
     path = Path(image_path)
     variant = (design_variant or "").strip()
-    is_agency_full_art = agency_mode == "ai_full_art"
-    is_agency_vision = agency_mode == "vision_layout"
+    is_structured_card = (engine_mode or "").strip() == "structured_card"
+    is_agency_full_art = agency_mode == "ai_full_art" and not is_structured_card
+    is_agency_vision = agency_mode == "vision_layout" and not is_structured_card
+    enforce_bg = bool(require_background and not is_structured_card)
     failures: list[str] = []
     warnings: list[str] = []
 
-    if not is_agency_full_art and not is_agency_vision and variant not in VALID_DESIGN_VARIANTS:
+    if enforce_bg:
+        bg_error = _validate_background_source(background_path, base_dir=base_dir)
+        if bg_error is not None:
+            failures.append(bg_error)
+
+    if not is_agency_full_art and not is_agency_vision and not is_structured_card and variant not in VALID_DESIGN_VARIANTS:
         warnings.append(f"Bilinmeyen designVariant: '{variant}'")
 
     if not path.is_file() or path.stat().st_size == 0:
@@ -153,7 +207,8 @@ def evaluate_poster_image(
 
     gray = rgb.convert("L")
 
-    # 1. Orta bant kontrolü (x: %15-%85, y: %35-%72)
+    # 1. Orta bant kontrolü (x: %15-%85, y: %35-%72) ve ajans gövde kontrolü (x: %4-%96, y: %4-%84)
+    full_edges = gray.filter(ImageFilter.FIND_EDGES)
     center_box = (
         int(width * 0.15),
         int(height * 0.35),
@@ -163,13 +218,33 @@ def evaluate_poster_image(
     center_crop = gray.crop(center_box)
     center_stddev = float(ImageStat.Stat(center_crop).stddev[0])
     center_edge_mean = float(
-        ImageStat.Stat(center_crop.filter(ImageFilter.FIND_EDGES)).mean[0]
+        ImageStat.Stat(full_edges.crop(center_box)).mean[0]
     )
     center_contrast_ratio, center_median = _contrast_ratio_from_hist(
         center_crop, CENTER_CONTRAST_DELTA
     )
 
-    if not is_agency_full_art and not is_agency_vision and variant in CENTER_CHECK_VARIANTS:
+    body_box = (
+        int(width * 0.04),
+        int(height * 0.04),
+        int(width * 0.96),
+        int(height * 0.84),
+    )
+    body_crop = gray.crop(body_box)
+    body_luma_stddev = float(ImageStat.Stat(body_crop).stddev[0])
+    body_edge_mean = float(ImageStat.Stat(full_edges.crop(body_box)).mean[0])
+
+    if (
+        (is_agency_full_art or is_agency_vision)
+        and body_luma_stddev < MIN_AGENCY_BODY_LUMA_STDDEV
+        and body_edge_mean < MIN_AGENCY_BODY_EDGE_MEAN
+    ):
+        failures.append(
+            "EMPTY_AI_POSTER: Üst/orta gövde (%4-%84) düz/boş gradyan görünüyor "
+            f"(body_stddev={body_luma_stddev:.2f}, body_edge_mean={body_edge_mean:.2f})."
+        )
+
+    if not is_agency_full_art and not is_agency_vision and not is_structured_card and variant in CENTER_CHECK_VARIANTS:
         if (
             center_stddev < MIN_CENTER_LUMA_STDDEV
             or center_contrast_ratio < MIN_CENTER_CONTRAST_RATIO
@@ -190,7 +265,7 @@ def evaluate_poster_image(
             )
 
     # 2. Alt logo bandı kontrolü (ajans serbest tuvalde sol/sağ yatay imza: x %5-%95, y %86-%98.5; klasik şablonlarda x %20-%80, y %82-%96)
-    if is_agency_full_art or is_agency_vision:
+    if is_agency_full_art or is_agency_vision or is_structured_card:
         logo_box = (
             int(width * 0.05),
             int(height * 0.86),
@@ -220,7 +295,6 @@ def evaluate_poster_image(
         )
 
     # 3. 60px kenar güvenli alan & dış 8px taşma kontrolü (1px dış çerçeve artefaktı hariç)
-    full_edges = gray.filter(ImageFilter.FIND_EDGES)
     inset_pad = 1
     outer_band = 8
     edge_clip_ratios = {
@@ -268,12 +342,17 @@ def evaluate_poster_image(
         ),
     }
 
+    clip_threshold = (
+        MAX_AGENCY_BOUNDARY_CLIP_RATIO
+        if (is_agency_full_art or is_agency_vision or is_structured_card)
+        else MAX_BOUNDARY_HIGH_CONTRAST_RATIO
+    )
     overflow_edges = [
         edge_name
         for edge_name, ratio in edge_clip_ratios.items()
-        if ratio > MAX_BOUNDARY_HIGH_CONTRAST_RATIO
+        if ratio > clip_threshold
     ]
-    if not is_agency_full_art and not is_agency_vision and overflow_edges:
+    if overflow_edges:
         failures.append(
             "EDGE_OVERFLOW: 60px güvenli alan dışında yüksek kontrastlı kenar taşması "
             f"tespit edildi ({', '.join(overflow_edges)})."
@@ -285,6 +364,8 @@ def evaluate_poster_image(
         "center_luma_stddev": round(center_stddev, 2),
         "center_edge_mean": round(center_edge_mean, 2),
         "center_contrast_ratio": round(center_contrast_ratio, 4),
+        "body_luma_stddev": round(body_luma_stddev, 2),
+        "body_edge_mean": round(body_edge_mean, 2),
         "logo_band_luma_stddev": round(logo_stddev, 2),
         "logo_band_contrast_ratio": round(logo_contrast_ratio, 4),
         "edge_clip_ratios": edge_clip_ratios,
@@ -479,7 +560,12 @@ QA_ISSUE_LABELS_TR: dict[str, str] = {
     "REELS_BOTTOM_UI_OVERLAP": "Alt Reels arayüz bölgesinde (y:1500–1920) içerik çakışma riski var.",
     "REELS_RIGHT_UI_RISK": "Sağ Reels arayüz bölgesinde (x:940–1080) yüksek kenar yoğunluğu var.",
     "TURKISH_TYPO_IN_IMAGE": "Görsele gömülü Türkçe tipografide imla veya harf (Ç, Ğ, İ, Ö, Ş, Ü) hatası şüphesi var.",
+    "IN_SCENE_GIBBERISH_TEXT": "Görsel içindeki defter, kitap, tahta veya kağıtta okunaksız/bozuk AI yazısı tespit edildi.",
+    "FORBIDDEN_PALETTE_LEAK": "Yasaklı renk paleti (terrakota, kiremit, şampanya altını, kahve/bej vb.) sızıntısı tespit edildi.",
     "SUBJECT_OCCLUSION": "Dinamik metin kutusu görseldeki yüz veya ana özneyle çakışıyor.",
+    "MISSING_BACKGROUND": "Afiş arka plan/sanat görseli eksik veya yüklenemedi.",
+    "EMPTY_AI_POSTER": "AI afiş çıktısı düz/boş görünüyor; görsel katmanı render edilememiş.",
+    "REELS_FRAME_EXTRACTION_FAILED": "Reels videosundan QA için kare çıkarılamadı veya video dosyası bozuk.",
 }
 
 _ISSUE_SUGGESTIONS_TR: dict[str, str] = {
@@ -503,7 +589,12 @@ _ISSUE_SUGGESTIONS_TR: dict[str, str] = {
     "REELS_BOTTOM_UI_OVERLAP": "Metin/logo bloklarını y:1500 üstünde tutun ve alt bölgeye yumuşak gradient perde uygulayın.",
     "REELS_RIGHT_UI_RISK": "Kritik öğeleri sağ 140px Reels aksiyon alanının dışında konumlandırın.",
     "TURKISH_TYPO_IN_IMAGE": "AI görseli Türkçe yazım düzeltme talimatıyla tek cümle revize edin veya Mod A (Akıllı Serbest Tuval) kullanın.",
+    "IN_SCENE_GIBBERISH_TEXT": "Açık defter/kitap/tahta sayfaları tamamen boş veya sade çizgili olacak şekilde görseli yeniden üretin.",
+    "FORBIDDEN_PALETTE_LEAK": "Marka Renk Kilidi açık olarak elektrik mavisi (#001CA8) veya temiz beyaz zeminle görseli yeniden üretin.",
     "SUBJECT_OCCLUSION": "Editörde 'Görsele Göre Yeniden Konumlandır' düğmesine basın veya X/Y kaydırıcılarıyla metni boş alana taşıyın.",
+    "MISSING_BACKGROUND": "AI görsel üretimini yeniden çalıştırın veya kampanyaya hazır bir arka plan/afiş görseli yükleyin.",
+    "EMPTY_AI_POSTER": "Arka plan/afiş görselinin Remotion'a ulaştığını ve bozuk olmadığını doğrulayıp yeniden render edin.",
+    "REELS_FRAME_EXTRACTION_FAILED": "Reels videosunu yeniden render edin veya geçerli bir MP4 kaynağı yükleyin.",
 }
 
 AUTO_FIX_YEAR_FIELDS: tuple[str, ...] = (
@@ -612,6 +703,9 @@ def check_poster_image(
     background_path: Path | str | None = None,
     agency_mode: str | None = None,
     free_layout: dict[str, Any] | None = None,
+    require_background: bool = False,
+    engine_mode: str | None = None,
+    base_dir: Path | None = None,
 ) -> dict[str, Any]:
     """4:5 afiş çıktısını denetler ve standart rapor şemasını döndürür."""
     from app.services.background_pool import (
@@ -630,6 +724,10 @@ def check_poster_image(
         variant,
         agency_mode=agency_mode,
         free_layout=free_layout,
+        background_path=background_path,
+        require_background=require_background,
+        engine_mode=engine_mode,
+        base_dir=base_dir,
     )
     issues = [_make_issue("FAIL", item) for item in raw["failures"]]
     issues += [_make_issue("WARN", item) for item in raw["warnings"]]
@@ -659,6 +757,8 @@ def check_poster_image(
     metrics["design_variant"] = variant
     if agency_mode:
         metrics["agency_mode"] = agency_mode
+    if engine_mode:
+        metrics["engine_mode"] = engine_mode
     metrics["resolution"] = raw.get("resolution")
     return build_report(status, issues, metrics, source=REPORT_SOURCE_PIXEL)
 
@@ -682,6 +782,187 @@ def check_reels_frame(
     return build_report(status, issues, metrics, source=REPORT_SOURCE_PIXEL)
 
 
+_IMAGE_QA_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+
+def _find_ffmpeg_bin() -> str | None:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        from app.config import RENDERER_DIR
+
+        node_modules = Path(RENDERER_DIR) / "node_modules" / "@remotion"
+        if node_modules.is_dir():
+            for name in ("ffmpeg.exe", "ffmpeg"):
+                for hit in node_modules.glob(f"compositor-*/{name}"):
+                    if hit.is_file():
+                        return str(hit)
+    except Exception:
+        pass
+    return None
+
+
+def extract_reels_qa_frames(
+    video_path: Path | str,
+    *,
+    output_dir: Path,
+) -> list[tuple[str, Path]]:
+    """Reels MP4 videosundan orta (%45) ve kapanış (%88) JPEG karelerini çıkarır."""
+    source = Path(video_path)
+    if not source.is_file() or source.stat().st_size == 0:
+        return []
+    ffmpeg_bin = _find_ffmpeg_bin()
+    if not ffmpeg_bin:
+        return []
+
+    duration_sec = 4.0
+    try:
+        from app.services.media_probe import probe_video_metadata
+
+        meta = probe_video_metadata(source)
+        if meta.duration_seconds > 0.2:
+            duration_sec = float(meta.duration_seconds)
+    except Exception:
+        duration_sec = 4.0
+
+    targets = [
+        ("reels_mid", max(0.2, duration_sec * 0.45)),
+        ("reels_outro", max(0.4, duration_sec * 0.88)),
+    ]
+    extracted: list[tuple[str, Path]] = []
+    for label, ts in targets:
+        out_jpg = output_dir / f"{label}.jpg"
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-ss",
+            f"{ts:.2f}",
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            str(out_jpg),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 0:
+                extracted.append((label, out_jpg))
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+    return extracted
+
+
+def check_reels_video(
+    media_path: Path | str | None,
+    *,
+    reels_frames: list[tuple[str, Path | str] | Path | str] | None = None,
+) -> dict[str, Any]:
+    """9:16 Reels videosunu (veya hazır orta/outro karelerini) `evaluate_reels_frame` ile denetler."""
+    if reels_frames:
+        valid_frames: list[tuple[str, Path]] = []
+        for idx, item in enumerate(reels_frames, start=1):
+            if isinstance(item, tuple) and len(item) == 2:
+                lbl, p = str(item[0]), item[1]
+            else:
+                lbl, p = f"frame_{idx}", item
+            if p and Path(p).is_file():
+                valid_frames.append((lbl, Path(p)))
+        if valid_frames:
+            return _aggregate_reels_frame_reports(valid_frames)
+
+    if not media_path:
+        return build_report(
+            "FAIL",
+            [_make_issue("FAIL", "CORRUPT_IMAGE: Reels medya dosyası bulunamadı veya boş.")],
+            {"format": "reels"},
+            source=REPORT_SOURCE_PIXEL,
+        )
+
+    path = Path(media_path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return build_report(
+            "FAIL",
+            [_make_issue("FAIL", "CORRUPT_IMAGE: Reels medya dosyası bulunamadı veya boş.")],
+            {"format": "reels"},
+            source=REPORT_SOURCE_PIXEL,
+        )
+
+    if path.suffix.lower() in _IMAGE_QA_SUFFIXES:
+        return check_reels_frame(path, "reels_frame")
+
+    with tempfile.TemporaryDirectory(prefix="reels_qa_") as tmp_dir:
+        extracted = extract_reels_qa_frames(path, output_dir=Path(tmp_dir))
+        if not extracted:
+            return build_report(
+                "FAIL",
+                [
+                    _make_issue(
+                        "FAIL",
+                        f"REELS_FRAME_EXTRACTION_FAILED: '{path.name}' dosyasından orta/outro karesi çıkarılamadı.",
+                    )
+                ],
+                {"format": "reels", "file_size_bytes": path.stat().st_size},
+                source=REPORT_SOURCE_PIXEL,
+            )
+        return _aggregate_reels_frame_reports(extracted)
+
+
+def _aggregate_reels_frame_reports(
+    frames: list[tuple[str, Path]],
+) -> dict[str, Any]:
+    all_issues: list[dict[str, Any]] = []
+    seen_codes: set[tuple[str, str]] = set()
+    frame_metrics: dict[str, Any] = {}
+    last_resolution: Any = None
+
+    for label, frame_path in frames:
+        raw = evaluate_reels_frame(frame_path, scene_label=label)
+        if raw.get("resolution"):
+            last_resolution = raw["resolution"]
+        frame_metrics[label] = dict(raw.get("metrics") or {})
+        for fail_msg in raw.get("failures") or []:
+            issue = _make_issue("FAIL", fail_msg)
+            key = (issue["code"], "FAIL")
+            if key not in seen_codes:
+                seen_codes.add(key)
+                all_issues.append(issue)
+        for warn_msg in raw.get("warnings") or []:
+            issue = _make_issue("WARN", warn_msg)
+            key = (issue["code"], "WARN")
+            if key not in seen_codes:
+                seen_codes.add(key)
+                all_issues.append(issue)
+
+    if any(i["severity"] == "FAIL" for i in all_issues):
+        status = "FAIL"
+    elif all_issues:
+        status = "WARN"
+    else:
+        status = "PASS"
+
+    first_metrics = frame_metrics.get(frames[0][0], {}) if frames else {}
+    metrics: dict[str, Any] = {
+        "format": "reels",
+        "resolution": last_resolution,
+        "frames_checked": [lbl for lbl, _ in frames],
+        "frame_metrics": frame_metrics,
+        **{
+            k: v
+            for k, v in first_metrics.items()
+            if k not in ("format", "safe_zone")
+        },
+    }
+    return build_report(status, all_issues, metrics, source=REPORT_SOURCE_PIXEL)
+
+
 def check_job_media(
     image_path: Path | str | None,
     media_type: str,
@@ -690,14 +971,27 @@ def check_job_media(
     background_path: Path | str | None = None,
     agency_mode: str | None = None,
     free_layout: dict[str, Any] | None = None,
+    require_background: bool | None = None,
+    engine_mode: str | None = None,
+    base_dir: Path | None = None,
+    reels_frames: list[tuple[str, Path | str]] | None = None,
 ) -> dict[str, Any]:
-    """Medya türüne göre denetler: POST → piksel denetimi, REELS/MP4 → SKIPPED."""
-    if media_type != "POST":
+    """Medya türüne göre denetler: POST → 4:5 piksel QA, REELS/VIDEO_STORY → 9:16 kare QA."""
+    normalized_type = str(media_type or "").strip().upper()
+    if normalized_type in ("REELS", "VIDEO_STORY"):
+        return check_reels_video(image_path, reels_frames=reels_frames)
+    if normalized_type != "POST":
         return build_report(
             SKIPPED_STATUS,
             [],
             {"reason": "Bu medya türü için görsel QA henüz desteklenmiyor."},
         )
+    effective_engine = (engine_mode or agency_mode or "").strip()
+    should_require_bg = (
+        bool(require_background)
+        if require_background is not None
+        else effective_engine in ("ai_full_art", "vision_layout")
+    )
     if not image_path:
         return check_poster_image(
             "",
@@ -705,6 +999,9 @@ def check_job_media(
             background_path=background_path,
             agency_mode=agency_mode,
             free_layout=free_layout,
+            require_background=should_require_bg,
+            engine_mode=engine_mode,
+            base_dir=base_dir,
         )
     return check_poster_image(
         image_path,
@@ -712,6 +1009,9 @@ def check_job_media(
         background_path=background_path,
         agency_mode=agency_mode,
         free_layout=free_layout,
+        require_background=should_require_bg,
+        engine_mode=engine_mode,
+        base_dir=base_dir,
     )
 
 
@@ -738,12 +1038,119 @@ def persist_report(
             )
 
 
+def _normalize_bg_key(path: str | None) -> str:
+    return str(path or "").strip().replace("\\", "/")
+
+
+def find_cached_batch_vision_report(
+    conn: Any,
+    *,
+    batch_id: int,
+    background_image_path: str | None,
+    exclude_job_id: int | None = None,
+) -> tuple[int, dict[str, Any]] | None:
+    """Aynı parti ve aynı ana arka plan görseli için kaydedilmiş Vision QA raporunu bulur."""
+    target_key = _normalize_bg_key(background_image_path)
+    if not target_key:
+        return None
+    if exclude_job_id is not None:
+        rows = conn.execute(
+            """
+            SELECT id, background_image_path, visual_qa_report_json
+            FROM content_jobs
+            WHERE batch_id = ? AND id != ?
+              AND visual_qa_report_json IS NOT NULL
+              AND background_image_path IS NOT NULL
+            ORDER BY id ASC
+            """,
+            (batch_id, exclude_job_id),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT id, background_image_path, visual_qa_report_json
+            FROM content_jobs
+            WHERE batch_id = ?
+              AND visual_qa_report_json IS NOT NULL
+              AND background_image_path IS NOT NULL
+            ORDER BY id ASC
+            """,
+            (batch_id,),
+        ).fetchall()
+
+    for row in rows:
+        if _normalize_bg_key(row["background_image_path"]) != target_key:
+            continue
+        raw_report = row["visual_qa_report_json"]
+        if not raw_report:
+            continue
+        try:
+            parsed = json.loads(raw_report)
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(parsed, dict)
+            and parsed.get("source") == REPORT_SOURCE_VISION
+            and str(parsed.get("status") or "").upper() in ("PASS", "WARN", "FAIL")
+        ):
+            return int(row["id"]), parsed
+    return None
+
+
+def build_reused_vision_report(
+    cached_report: dict[str, Any],
+    pixel_report: dict[str, Any] | None = None,
+    *,
+    source_job_id: int,
+) -> dict[str, Any]:
+    """Kardeş işin Vision QA raporunu yerel piksel kontrolü sonucuyla birleştirerek kopyalar."""
+    reused = dict(cached_report)
+    reused["checked_at"] = _now_iso()
+    reused["cached_from_job_id"] = source_job_id
+    reused["reused_for_logo_only"] = True
+    if isinstance(pixel_report, dict):
+        reused["local_pixel_status"] = pixel_report.get("status")
+        reused["local_pixel_metrics"] = dict(pixel_report.get("metrics") or {})
+        pixel_issues = [
+            item for item in (pixel_report.get("issues") or []) if isinstance(item, dict)
+        ]
+        if pixel_report.get("status") == "FAIL":
+            existing_issues = [
+                item for item in (reused.get("issues") or []) if isinstance(item, dict)
+            ]
+            seen_codes = {str(i.get("code") or "").upper() for i in existing_issues}
+            for p_issue in pixel_issues:
+                code = str(p_issue.get("code") or "").upper()
+                if code and code not in seen_codes:
+                    existing_issues.append(p_issue)
+                    seen_codes.add(code)
+            reused["issues"] = existing_issues
+            reused["status"] = "FAIL"
+    return reused
+
+
 # ---------------------------------------------------------------------------
 # Vision (isteğe bağlı) denetimi
 # ---------------------------------------------------------------------------
 
 VISION_PASS_SCORE = 8.0
 VISION_WARN_SCORE = 6.0
+_CRITICAL_VISION_RED_FLAGS: frozenset[str] = frozenset(
+    {
+        "TURKISH_TYPO_IN_IMAGE",
+        "IN_SCENE_GIBBERISH_TEXT",
+        "FORBIDDEN_PALETTE_LEAK",
+        "MISSING_BACKGROUND",
+        "EMPTY_AI_POSTER",
+        "EMPTY_LOGO_BAND",
+        "SUBJECT_OCCLUSION",
+        "EDGE_OVERFLOW",
+        "CORRUPT_IMAGE",
+        "DEAD_CENTER_VOID",
+        "BACKGROUND_VARIANT_MISMATCH",
+        "BACKGROUND_MISMATCH",
+    }
+)
 
 
 class VisualQAVisionError(Exception):
@@ -779,18 +1186,23 @@ def load_rubric_summary(max_chars: int = 3500) -> str:
 
 
 def status_from_score(score: float, red_flags: list[str]) -> str:
-    if red_flags and score < VISION_PASS_SCORE:
-        return "FAIL" if score < VISION_WARN_SCORE else "WARN"
-    if score >= VISION_PASS_SCORE:
-        return "PASS"
-    return "WARN" if score >= VISION_WARN_SCORE else "FAIL"
+    """Deterministik Vision QA karar kuralı: < 8.0 veya kritik kırmızı bayrak asla PASS olamaz."""
+    norm_flags = {str(x).strip().upper() for x in (red_flags or []) if str(x).strip()}
+    if norm_flags & _CRITICAL_VISION_RED_FLAGS:
+        return "FAIL"
+    if score < VISION_WARN_SCORE:
+        return "FAIL"
+    if score < VISION_PASS_SCORE or norm_flags:
+        return "WARN"
+    return "PASS"
 
 
 def _vision_report(parsed: dict[str, Any]) -> dict[str, Any]:
     score = float(parsed.get("score_10", 0))
     flags = [str(x).strip() for x in parsed.get("red_flags") or [] if str(x).strip()]
     suggestions = [str(x) for x in parsed.get("suggestions_tr") or []]
-    status = parsed.get("status") if parsed.get("status") in ("PASS", "WARN", "FAIL") else status_from_score(score, flags)
+    # Modelin serbest status metnine güvenme; her zaman deterministik skor/bayrak kuralıyla hesapla
+    status = status_from_score(score, flags)
     issues = []
     for flag in flags:
         normalized = flag.upper()
@@ -854,8 +1266,8 @@ def run_vision_check(
 
     if agency_mode == "ai_full_art":
         prompt = (
-            "Aşağıdaki 1080x1350 'Komple AI Ajans Afişi' (ai_full_art) çıktısını Türkçe kalite ve "
-            "yazım doğruluğu açısından denetle.\n"
+            "Aşağıdaki 1080x1350 'Komple AI Ajans Afişi' (ai_full_art) çıktısını Türkçe kalite, "
+            "yazım doğruluğu ve marka DNA disiplini açısından denetle.\n"
             f"Beklenen ana başlık (varsa): {expected_headline or '-'}\n"
             "Özellikle kontrol et:\n"
             "1) Görselin içindeki gömülü Türkçe kelimelerde imla, bozuk karakter veya eksik noktalama/harf "
@@ -863,7 +1275,12 @@ def run_vision_check(
             "2) En alt %16 kurumsal logo/iletişim bandı görselin ana tipografisini veya ana öznesini kesiyorsa "
             "red_flags içine 'EDGE_OVERFLOW' veya 'SUBJECT_OCCLUSION' ekle.\n"
             "3) Alt logo ve kurum türü (KURS) okunaksızsa 'EMPTY_LOGO_BAND' ekle.\n"
-            "4) DEAD_CENTER_VOID kuralını bu serbest sanat afişinde uygulama.\n"
+            "4) Görselin sahnesindeki açık defter, kitap, kağıt, tablet veya yazı tahtası üzerinde okunaksız, "
+            "anlamsız veya bozuk AI harfleri (gibberish) varsa red_flags içine 'IN_SCENE_GIBBERISH_TEXT' ekle.\n"
+            "5) Final VIP marka paleti (elektrik kraliyet mavisi #001CA8, temiz beyaz, bayrak kırmızısı #E30613, "
+            "canlı sarı #FFDE00) yerine baskın terrakota, kiremit turuncusu, şampanya altını, çamurlu kahve veya "
+            "bej sızıntısı varsa red_flags içine 'FORBIDDEN_PALETTE_LEAK' ekle.\n"
+            "6) DEAD_CENTER_VOID kuralını bu serbest sanat afişinde uygulama.\n"
             "score_10 (0-10), status (PASS/WARN/FAIL), red_flags ve suggestions_tr döndür."
         )
     else:
@@ -873,11 +1290,13 @@ def run_vision_check(
             "score_10 (0-10), status (PASS/WARN/FAIL), red_flags (kod listesi: DEAD_CENTER_VOID, "
             "EMPTY_LOGO_BAND, EDGE_OVERFLOW, BACKGROUND_VARIANT_MISMATCH, SUBJECT_OCCLUSION vb.) ve suggestions_tr (Türkçe öneriler) döndür."
         )
+    from app.config import DEFAULT_GEMINI_TEXT_MODEL
+
     api_key = active.gemini_api_key.get_secret_value().strip()
     try:
         active_client = client or create_genai_client(active)
         response = active_client.models.generate_content(
-            model=(active.gemini_text_model or "gemini-2.5-flash").strip(),
+            model=(active.gemini_text_model or DEFAULT_GEMINI_TEXT_MODEL).strip(),
             contents=[
                 types.Part.from_bytes(data=path.read_bytes(), mime_type="image/jpeg"),
                 prompt,

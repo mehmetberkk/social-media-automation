@@ -102,6 +102,11 @@ def _build_custom_builder_env(
         renderer=mock_renderer,
         exports_dir=exports_dir,
         publisher=publisher,
+        base_dir=root,
+        campaign_assets_dir=campaign_assets_dir,
+        backgrounds_dir=backgrounds_dir,
+        style_references_dir=style_refs_dir,
+        templates_dir=templates_dir,
     )
     settings = Settings(
         db_path=db_path,
@@ -896,6 +901,7 @@ def test_t027_builtin_independence_sync_lock_and_multibranch_custom_campaigns(
             data={
                 "concept_code": custom_post["code"],
                 "target_date": "2026-12-26",
+                "branch_mode": "branch_varied",
                 "branch_ids": [str(bid) for bid in branch_ids],
                 "shared__campaign_title": "Kış Kampı Deneme Maratonu",
                 "shared__program_items": list_items_text,
@@ -1605,3 +1611,686 @@ def test_preview_reframe_scale_offset_preserves_dimensions_and_rejects_invalid(
                 },
             )
             assert r_bad_val.status_code == 422, (bad_params, r_bad_val.status_code)
+
+
+# ---------------------------------------------------------------------------
+# Regresyon: Parti #3 (vision_layout) & Parti #4 (ai_full_art) eksik arka plan
+# ---------------------------------------------------------------------------
+
+
+def test_regression_batch_3_4_missing_background_never_passes_silently_and_ai_generation_wires_props(
+    tmp_path: Path,
+) -> None:
+    from PIL import ImageDraw
+
+    from app.services import background_pool, visual_qa_service
+    from app.services.render_worker import _build_render_props
+
+    # 1) base_image_path manuel arka plan olarak tanınmalı
+    assert background_pool.has_manual_background_image({"base_image_path": "data/x.png"}) is True
+    assert background_pool.has_manual_background_image({"base_image_path": "   "}) is False
+
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=False, start_worker=False)
+
+    # Mock modda $0: havuz boş + base_image_path boş iken RenderWorker işi HATA yapmalı
+    with TestClient(env["app"]) as client:
+        conn = get_connection(env["db_path"])
+        try:
+            branch_ids = _seed_branches(conn, env["logos_dir"], count=1)
+        finally:
+            conn.close()
+
+        custom_tpl = _create_custom_template_via_api(
+            client,
+            name="Öğrenci motivasyon",
+            fmt="POST",
+            engine_preference="ai_full_art",
+            brief_tr="Kraliyet mavisi zemin, kırmızı başlık şeridi ve masada kitaplarıyla öğrenci.",
+            activate_immediately=True,
+        )
+        code = custom_tpl["code"]
+
+        for mode in ("vision_layout", "ai_full_art"):
+            res = client.post(
+                "/api/v1/batches",
+                data={
+                    "concept_code": code,
+                    "target_date": "2026-12-22",
+                    "branch_ids": [str(branch_ids[0])],
+                    "shared__engine_mode": mode,
+                    "shared__agency_mode": mode,
+                    "shared__campaign_topic": "Öğrenci Motivasyon Kampanyası",
+                    "shared__headline_highlight": "red_strip",
+                    "shared__footer_style": "centered_emblem",
+                    "shared__base_image_path": "",
+                },
+            )
+            assert res.status_code == 201, res.text
+            job_id = res.json()["jobs"][0]["id"]
+
+            # Arka plan yokken render edilmeye çalışıldığında HATA olarak kapanmalı (sessiz RENDER_EDILDI YOK)
+            conn = get_connection(env["db_path"])
+            try:
+                env["worker"].enqueue_job(conn, job_id, by_operator=True)
+            finally:
+                conn.close()
+            failed_job = env["worker"].process_job(job_id)
+            assert failed_job.status == JobStatus.HATA, (mode, failed_job.status)
+            assert failed_job.error_message and "Arka plan" in failed_job.error_message
+            assert failed_job.output_media_path is None
+
+            # Eski Parti #3/#4 gibi düz lacivert ekran kaydedilmişse visual-qa FAIL üretmeli
+            flat_jpg = env["exports_dir"] / f"flat_{mode}_{job_id}.jpg"
+            flat_jpg.parent.mkdir(parents=True, exist_ok=True)
+            img = Image.new("RGB", (1080, 1350), (10, 26, 82))
+            draw = ImageDraw.Draw(img)
+            # Alt logo bandı dolu (eski QA'yı yanıltan durum)
+            draw.rectangle([380, 1180, 700, 1300], fill=(255, 255, 255))
+            if mode == "vision_layout":
+                # Parti #3'teki gibi kırmızı şeritli metin alanı
+                draw.rectangle([80, 140, 620, 420], fill=(227, 6, 19))
+            img.save(flat_jpg, format="JPEG", quality=92)
+
+            conn = get_connection(env["db_path"])
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE content_jobs SET status = ?, output_media_path = ?, background_image_path = NULL WHERE id = ?",
+                        (JobStatus.RENDER_EDILDI.value, str(flat_jpg), job_id),
+                    )
+            finally:
+                conn.close()
+
+            qa_res = client.post(f"/api/v1/jobs/{job_id}/visual-qa", params={"mode": "pixel"})
+            assert qa_res.status_code == 200, qa_res.text
+            qa_report = qa_res.json()["report"]
+            assert qa_report["status"] == "FAIL", (mode, qa_report)
+            issue_codes = {i["code"] for i in qa_report["issues"]}
+            assert "MISSING_BACKGROUND" in issue_codes
+            if mode == "ai_full_art":
+                assert "EMPTY_AI_POSTER" in issue_codes
+
+        # structured_card modu arka plan görseli olmadan geçerli kalmalı
+        card_res = client.post(
+            "/api/v1/batches",
+            data={
+                "concept_code": code,
+                "target_date": "2026-12-22",
+                "branch_ids": [str(branch_ids[0])],
+                "shared__engine_mode": "structured_card",
+                "shared__agency_mode": "vision_layout",
+                "shared__campaign_topic": "Yapılandırılmış Kart Konusu",
+            },
+        )
+        assert card_res.status_code == 201, card_res.text
+        card_job_id = card_res.json()["jobs"][0]["id"]
+        conn = get_connection(env["db_path"])
+        try:
+            env["worker"].enqueue_job(conn, card_job_id, by_operator=True)
+        finally:
+            conn.close()
+        card_done = env["worker"].process_job(card_job_id)
+        assert card_done.status == JobStatus.RENDER_EDILDI
+
+        # manuel base_image_path varsa AI çağrılmadan background_image prop'una taşınmalı
+        manual_bg = env["campaign_assets_dir"] / "manual_bg.png"
+        manual_bg.write_bytes(_make_png_bytes((20, 60, 180), (1080, 1350)))
+        manual_rel = manual_bg.relative_to(env["root"]).as_posix()
+        manual_batch = client.post(
+            "/api/v1/batches",
+            data={
+                "concept_code": code,
+                "target_date": "2026-12-22",
+                "branch_ids": [str(branch_ids[0])],
+                "shared__engine_mode": "vision_layout",
+                "shared__agency_mode": "vision_layout",
+                "shared__campaign_topic": "Manuel Görselli Kampanya",
+                "shared__base_image_path": manual_rel,
+            },
+        )
+        assert manual_batch.status_code == 201, manual_batch.text
+        manual_job = manual_batch.json()["jobs"][0]
+        assert manual_job["background_image_path"] == manual_rel
+
+        conn = get_connection(env["db_path"])
+        try:
+            from app.db.models import CampaignBatch, ContentJob
+
+            j_obj = ContentJob.from_row(
+                conn.execute("SELECT * FROM content_jobs WHERE id = ?", (manual_job["id"],)).fetchone()
+            )
+            b_obj = CampaignBatch.from_row(
+                conn.execute("SELECT * FROM campaign_batches WHERE id = ?", (j_obj.batch_id,)).fetchone()
+            )
+            br_obj = custom_template_service._pick_sample_branch_for_proof(conn)
+            props = _build_render_props(j_obj, b_obj, br_obj)
+            assert props["background_image"] == manual_rel
+        finally:
+            conn.close()
+
+    # 2) Canlı Gemini modu simülasyonu ($0 mock patch): ai_full_art & vision_layout görsel üretip Remotion'a iletmeli
+    ai_drafts_dir = env["root"] / "data" / "tmp" / "ai_drafts"
+    ai_drafts_dir.mkdir(parents=True, exist_ok=True)
+    rich_png = Image.new("RGB", (1080, 1350), (0, 28, 168))
+    rich_draw = ImageDraw.Draw(rich_png)
+    for x in range(80, 1000, 90):
+        rich_draw.rectangle([x, 120, x + 55, 920], fill=(255, 222, 0))
+    rich_draw.ellipse([260, 420, 820, 1020], fill=(227, 6, 19))
+    rich_draw.rectangle([300, 1170, 780, 1290], fill=(255, 255, 255))
+
+    gemini_env = _build_custom_builder_env(tmp_path / "gemini_sim", copy_all_builtins=False, start_worker=False)
+    from pydantic import SecretStr
+
+    gemini_settings = gemini_env["settings"].model_copy(
+        update={
+            "llm_provider": "gemini",
+            "gemini_api_key": SecretStr("fake-key-for-unit-test"),
+            "ai_drafts_dir": gemini_env["root"] / "data" / "tmp" / "ai_drafts",
+        }
+    )
+    gemini_settings.ai_drafts_dir.mkdir(parents=True, exist_ok=True)
+
+    captured_ai_calls: list[dict[str, Any]] = []
+
+    def _fake_generate_candidates(**kwargs: Any) -> list[dict[str, Any]]:
+        captured_ai_calls.append(kwargs)
+        draft_id = f"draft_sim_{len(captured_ai_calls):04d}"
+        draft_file = gemini_settings.ai_drafts_dir / f"{draft_id}.png"
+        rich_png.save(draft_file, format="PNG")
+        return [{"draft_id": draft_id, "preview_url": f"/api/v1/ai/drafts/{draft_id}", "prompt_used": "stub"}]
+
+    from app.services import vision_layout_service as _vls
+
+    _real_analyze_layout = _vls.analyze_image_for_layout
+
+    def _fake_analyze_layout(image_path: Path, **kwargs: Any) -> dict[str, Any]:
+        kwargs["settings"] = gemini_env["settings"]  # mock provider ($0, no HTTP)
+        return _real_analyze_layout(image_path, **kwargs)
+
+    with (
+        patch(
+            "app.services.render_worker.google_ai_service.generate_background_candidates",
+            side_effect=_fake_generate_candidates,
+        ),
+        patch(
+            "app.services.render_worker.vision_layout_service.analyze_image_for_layout",
+            side_effect=_fake_analyze_layout,
+        ),
+        TestClient(gemini_env["app"]) as g_client,
+    ):
+        # Şablon oluşturmayı mock modda ($0) yap, ardından kampanya üretiminde gemini moduna geç
+        gemini_env["app"].state.ctx.settings = gemini_env["settings"]
+        conn = get_connection(gemini_env["db_path"])
+        try:
+            g_branch_ids = _seed_branches(conn, gemini_env["logos_dir"], count=1)
+        finally:
+            conn.close()
+
+        g_tpl = _create_custom_template_via_api(
+            g_client,
+            name="Öğrenci motivasyon AI",
+            fmt="POST",
+            engine_preference="ai_full_art",
+            brief_tr="Kraliyet mavisi zemin ve masada çalışan öğrenci afişi.",
+            activate_immediately=True,
+        )
+        gemini_env["app"].state.ctx.settings = gemini_settings
+        gemini_env["app"].state.ctx.render_worker.settings = gemini_settings
+        gemini_env["app"].state.ctx.render_worker.ai_drafts_dir = gemini_settings.ai_drafts_dir
+
+        for mode in ("vision_layout", "ai_full_art"):
+            b_res = g_client.post(
+                "/api/v1/batches",
+                data={
+                    "concept_code": g_tpl["code"],
+                    "target_date": "2026-12-22",
+                    "branch_ids": [str(g_branch_ids[0])],
+                    "shared__engine_mode": mode,
+                    "shared__agency_mode": mode,
+                    "shared__campaign_topic": "Öğrenci Motivasyon Kampanyası",
+                    "shared__headline_highlight": "red_strip",
+                    "shared__footer_style": "centered_emblem",
+                    "shared__base_image_path": "",
+                },
+            )
+            assert b_res.status_code == 201, b_res.text
+            g_job = b_res.json()["jobs"][0]
+            assert g_job["background_image_path"], (mode, g_job)
+            saved_bg = gemini_env["root"] / g_job["background_image_path"]
+            assert saved_bg.is_file() and saved_bg.stat().st_size > 0
+            assert "agency_generated" in g_job["background_image_path"]
+            if mode == "vision_layout":
+                assert isinstance(g_job["layout_overrides"].get("freeLayout"), dict)
+
+            # Worker render çağrısında background_image prop'u dolu geçmeli (ikinci AI çağrısı YAPILMAMALI)
+            calls_before = len(captured_ai_calls)
+            conn = get_connection(gemini_env["db_path"])
+            try:
+                gemini_env["worker"].enqueue_job(conn, g_job["id"], by_operator=True)
+            finally:
+                conn.close()
+            rendered_g = gemini_env["worker"].process_job(g_job["id"])
+            assert rendered_g.status == JobStatus.RENDER_EDILDI
+            assert len(captured_ai_calls) == calls_before
+            last_render = gemini_env["mock_renderer"].calls[-1]
+            assert last_render["props"].get("background_image") == g_job["background_image_path"]
+
+            # Üretilmiş dolu JPG piksel QA'dan PASS almalı
+            good_jpg = gemini_env["exports_dir"] / f"good_{mode}.jpg"
+            rich_png.save(good_jpg, format="JPEG", quality=92)
+            qa_good = visual_qa_service.check_job_media(
+                good_jpg,
+                "POST",
+                None,
+                background_path=g_job["background_image_path"],
+                agency_mode=mode,
+                engine_mode=mode,
+                base_dir=gemini_env["root"],
+            )
+            assert qa_good["status"] == "PASS", qa_good
+
+        assert [c["agency_mode"] for c in captured_ai_calls] == ["vision_layout", "ai_full_art"]
+
+
+def test_a01_design_with_gemini_enforces_anti_cloning_and_guards_leaked_ref_text(
+    tmp_path: Path,
+) -> None:
+    """A-01: _design_with_gemini sistem yönergesi klonlama yasağı içermeli ve sızan referans metnini temizlemeli."""
+    refs_dir = tmp_path / "style_references"
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    ref_img = Image.new("RGB", (480, 600), (0, 28, 168))
+    ref_path = refs_dir / "royal_blue_doodle_denklemini_dogru_kur.jpg"
+    ref_img.save(ref_path, format="JPEG")
+    manifest_payload = {
+        "references": [
+            {
+                "id": "ref_0db5263ee00d",
+                "filename": ref_path.name,
+                "category": "royal_blue_doodle",
+                "label": "Denklemini Doğru Kur Doodle",
+                "width": 480,
+                "height": 600,
+                "aspect_ratio": 0.8,
+                "is_sliced_single": True,
+                "is_hero": True,
+            }
+        ]
+    }
+    (refs_dir / "manifest.json").write_text(
+        json.dumps(manifest_payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+    captured_calls: list[dict[str, Any]] = []
+    leaked_recipe_json = json.dumps(
+        {
+            "schema_version": 1,
+            "format": "POST",
+            "engine_mode": "ai_full_art",
+            "engine_rationale_tr": "Tam sanat afişi seçildi.",
+            "headline_highlight": "red_strip",
+            "footer_style": "centered_emblem",
+            "lock_brand_palette": True,
+            "style_reference_ids": ["ref_0db5263ee00d"],
+            "art_preset": "royal_blue_doodle",
+            "art_direction_tr": "Denklemini doğru kur temalı gömülü başlık ve kırmızı kupa.",
+            "art_direction_en": "Royal blue poster with study desk.",
+            "fields": [
+                {
+                    "name": "headline_word",
+                    "label": "Ana Başlık",
+                    "type": "text",
+                    "required": True,
+                    "max_chars": 40,
+                    "placeholder": "DENKLEMİNİ DOĞRU KUR",
+                    "default": "DENKLEMİNİ DOĞRU KUR",
+                },
+                {
+                    "name": "detail_text",
+                    "label": "Açıklama",
+                    "type": "textarea",
+                    "required": False,
+                    "max_chars": 160,
+                    "placeholder": "Planlı çalışma",
+                    "default": "Denklemini doğru kur ve ilerle",
+                },
+            ],
+            "sample_values": json.dumps(
+                {
+                    "headline_word": "DENKLEMİNİ DOĞRU KUR",
+                    "detail_text": "Denklemini doğru kur ile hedefe ulaş",
+                },
+                ensure_ascii=False,
+            ),
+            "overlay_defaults": {
+                "overlay_style": "top_title_and_bottom",
+                "include_outro": True,
+                "keep_original_audio": True,
+                "auto_hide_top_title": True,
+                "theme_variant": "navy",
+            },
+        },
+        ensure_ascii=False,
+    )
+
+    class _FakeModels:
+        def generate_content(self, **kwargs: Any) -> Any:
+            captured_calls.append(kwargs)
+            return SimpleNamespace(text=leaked_recipe_json)
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    result = custom_template_service.design_template_draft(
+        name="Öğrenci Motivasyon",
+        format="POST",
+        engine_preference="ai_full_art",
+        brief_tr="Zeki öğrenci kitapları ile bir masada odaklanarak çalışıyor",
+        lock_brand_palette=True,
+        footer_style="centered_emblem",
+        style_reference_ids=["ref_0db5263ee00d"],
+        settings=Settings(_env_file=None, llm_provider="gemini", gemini_api_key="dummy"),
+        client=fake_client,
+        style_references_dir=refs_dir,
+    )
+
+    assert len(captured_calls) == 1
+    sys_inst = str(captured_calls[0]["config"].system_instruction or "")
+    assert "REFERANS KLONLAMA YASAĞI" in sys_inst
+    assert "ASLA" in sys_inst
+
+    recipe = result["recipe"]
+    assert "denklemini" not in str(recipe["sample_values"]["headline_word"]).lower()
+    assert "denklemini" not in str(recipe["sample_values"]["detail_text"]).lower()
+    assert "denklemini" not in str(recipe["fields"][0]["default"]).lower()
+    assert "denklemini" not in str(recipe["art_direction_tr"]).lower()
+    assert "100% original scene" in recipe["art_direction_en"].lower()
+
+
+def test_a03_custom_campaign_fields_forwarded_to_agency_generation_brief_and_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A-03: Özel şablonun kampanya shared_params alanları art_direction_tr varken de AI brief'ine aktarılmalı."""
+    from app.db.database import init_db
+    from app.services import google_ai_service
+    from app.services.render_worker import _build_agency_generation_brief, ensure_agency_job_background
+    from app.services.template_registry import parse_template_manifest
+
+    env = _build_custom_builder_env(tmp_path)
+    conn = get_connection(env["db_path"])
+    init_db(conn)
+    try:
+        _seed_branches(conn, env["logos_dir"], count=1)
+        tpl = custom_template_service.create_custom_template(
+            conn,
+            name="Özel Motivasyon Afişi",
+            brief_tr="Elektrik mavisi zeminde kırmızı vurgulu motivasyon afişi",
+            recipe={
+                "schema_version": 1,
+                "format": "POST",
+                "engine_mode": "ai_full_art",
+                "engine_rationale_tr": "Tam sanat afişi.",
+                "headline_highlight": "red_strip",
+                "footer_style": "centered_emblem",
+                "lock_brand_palette": True,
+                "style_reference_ids": [],
+                "art_preset": "royal_blue_doodle",
+                "art_direction_tr": "Kraliyet mavisi stüdyo zemini ve dinamik ok doodle'ları.",
+                "art_direction_en": "Electric royal blue studio background with dynamic doodle arrows.",
+                "fields": [
+                    {
+                        "name": "headline_highlight_word",
+                        "label": "Vurgu Kelimesi",
+                        "type": "text",
+                        "required": True,
+                        "max_chars": 25,
+                    },
+                    {
+                        "name": "headline_suffix",
+                        "label": "Başlık Devamı",
+                        "type": "text",
+                        "required": True,
+                        "max_chars": 30,
+                    },
+                    {
+                        "name": "cloud_text",
+                        "label": "Bulut Metni",
+                        "type": "textarea",
+                        "required": False,
+                        "max_chars": 150,
+                    },
+                ],
+                "sample_values": {
+                    "headline_highlight_word": "STRATEJİNİ",
+                    "headline_suffix": "BUGÜN KUR",
+                    "cloud_text": "Düzenli tekrar ve doğru analizle öne geç.",
+                },
+            },
+            activate_immediately=True,
+            custom_previews_dir=env["root"] / "data" / "tmp" / "custom_template_previews",
+            previews_dir=env["root"] / "data" / "assets" / "previews",
+            base_dir=env["root"],
+        )
+        code = tpl.code
+        manifest = parse_template_manifest(tpl)
+        shared_params = {
+            "headline_highlight_word": "ZAMANINI",
+            "headline_suffix": "AKILLI YÖNET",
+            "cloud_text": "Haftalık deneme analiziyle eksiklerini anında kapat.",
+            "engine_mode": "ai_full_art",
+            "agency_mode": "ai_full_art",
+            "lock_brand_palette": True,
+            "art_preset": "royal_blue_doodle",
+        }
+        brief = _build_agency_generation_brief(tpl, manifest, shared_params)
+        assert "Kraliyet mavisi stüdyo zemini" in brief
+        assert "ZAMANINI" in brief
+        assert "AKILLI YÖNET" in brief
+        assert "Haftalık deneme analiziyle eksiklerini anında kapat." in brief
+
+        # ensure_agency_job_background çağrısında özel alanların hem brief'e hem kopya ipuçlarına aktarıldığını doğrula
+        captured: list[dict[str, Any]] = []
+        drafts_dir = tmp_path / "ai_drafts"
+        drafts_dir.mkdir(parents=True, exist_ok=True)
+        fake_png = Image.new("RGB", (1080, 1350), (0, 28, 168))
+
+        def _fake_generate(**kwargs: Any) -> list[dict[str, Any]]:
+            captured.append(kwargs)
+            did = "draft_a03test0001"
+            fake_png.save(drafts_dir / f"{did}.png", format="PNG")
+            return [{"draft_id": did, "preview_url": f"/api/v1/ai/drafts/{did}"}]
+
+        monkeypatch.setattr(
+            google_ai_service, "generate_background_candidates", _fake_generate
+        )
+
+        from app.db.models import CampaignBatch, ContentJob
+        from app.services.branch_service import list_branches
+
+        branch = list_branches(conn)[0]
+        batch_id = conn.execute(
+            "INSERT INTO campaign_batches (concept_code, concept_version, target_date, shared_params, created_at) "
+            "VALUES (?, '1.0.0', '2026-12-24', ?, '2026-12-23T00:00:00+00:00')",
+            (code, json.dumps(shared_params, ensure_ascii=False)),
+        ).lastrowid
+        job_id = conn.execute(
+            "INSERT INTO content_jobs (batch_id, branch_id, status, text_fields, caption, hashtags, generated_props_json, created_at, updated_at) "
+            "VALUES (?, ?, 'METIN_HAZIR', '{}', 'Test caption.', '[]', ?, '2026-12-23T00:00:00+00:00', '2026-12-23T00:00:00+00:00')",
+            (
+                batch_id,
+                branch.id,
+                json.dumps({"shared_params": shared_params, "text_fields": {}}, ensure_ascii=False),
+            ),
+        ).lastrowid
+        conn.commit()
+        batch = CampaignBatch.from_row(
+            conn.execute("SELECT * FROM campaign_batches WHERE id = ?", (batch_id,)).fetchone()
+        )
+        job = ContentJob.from_row(
+            conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
+        )
+
+        ensure_agency_job_background(
+            conn,
+            job=job,
+            batch=batch,
+            branch=branch,
+            template=tpl,
+            manifest=manifest,
+            settings=Settings(_env_file=None, llm_provider="gemini", gemini_api_key="dummy"),
+            base_dir=env["root"],
+            campaign_assets_dir=env["root"] / "data" / "campaign_assets",
+            ai_drafts_dir=drafts_dir,
+            genai_client=object(),
+        )
+        assert len(captured) == 1
+        assert captured[0]["headline_tr"] == "ZAMANINI AKILLI YÖNET"
+        assert captured[0]["subtext_tr"] == "Haftalık deneme analiziyle eksiklerini anında kapat."
+        assert "ZAMANINI" in captured[0]["user_idea_tr"]
+        assert "Kraliyet mavisi stüdyo zemini" in captured[0]["user_idea_tr"]
+    finally:
+        conn.close()
+
+
+def test_a02_dynamic_light_dark_luma_and_remotion_vs_mock_proof_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A-02: Dinamik alt luma açık/koyu tespiti + canlıda Remotion prova, mock'ta $0 Pillow."""
+    from app.services import google_ai_service
+    from app.services.render_worker import RenderError
+
+    light_recipe = custom_template_service.CustomTemplateRecipe(
+        format="POST",
+        engine_mode="ai_full_art",
+        engine_rationale_tr="Beyaz kareli defter kompozisyonu tam sanat afişi olarak üretilir.",
+        art_preset="white_notebook_collage",
+        art_direction_tr="Beyaz kareli defter zemini üzerinde öğrencilere yönelik ferah duyuru.",
+        art_direction_en="Clean white grid notebook page background with red accent strip.",
+        footer_style="centered_emblem",
+        headline_highlight="red_strip",
+        lock_brand_palette=True,
+        fields=[
+            {
+                "name": "headline",
+                "label": "Başlık",
+                "type": "text",
+                "required": True,
+                "max_chars": 45,
+            }
+        ],
+        sample_values={"headline": "DEFTERİNİ AÇ HEDEFİNİ KUR"},
+    )
+    dark_recipe = light_recipe.model_copy(update={"art_preset": "royal_blue_doodle"})
+
+    # 1) Alt %14 gerçek piksel parlaklığı (luma) tespiti
+    white_img = Image.new("RGB", (1080, 1350), (245, 245, 242))
+    navy_img = Image.new("RGB", (1080, 1350), (0, 28, 168))
+    assert custom_template_service.detect_light_footer_background(white_img, dark_recipe) is True
+    assert custom_template_service.detect_light_footer_background(navy_img, light_recipe) is False
+
+    previews_dir = tmp_path / "custom_previews"
+    drafts_dir = tmp_path / "ai_drafts"
+    drafts_dir.mkdir(parents=True, exist_ok=True)
+
+    # 2) Mock modda ($0) hızlı Pillow yolu korunur ve açık tema algılanır
+    mock_settings = Settings(_env_file=None, llm_provider="mock")
+    mock_res = custom_template_service.generate_recipe_proof_preview(
+        name="Beyaz Defter Prova",
+        brief_tr="Beyaz defter sayfası üzerinde sade duyuru afişi.",
+        recipe=light_recipe,
+        settings=mock_settings,
+        custom_previews_dir=previews_dir,
+        ai_drafts_dir=drafts_dir,
+    )
+    assert mock_res["proof_renderer"] == "pillow"
+    assert mock_res["detected_light_bg"] is True
+
+    # 3) Canlı Gemini modunda white_notebook_collage için theme="light" geçilir ve Remotion still kullanılır
+    captured_ai_calls: list[dict[str, Any]] = []
+
+    def _fake_generate_bg(**kwargs: Any) -> list[dict[str, Any]]:
+        captured_ai_calls.append(kwargs)
+        did = "draft_a02light01"
+        white_img.save(drafts_dir / f"{did}.png", format="PNG")
+        return [{"draft_id": did, "preview_url": f"/api/v1/ai/drafts/{did}"}]
+
+    monkeypatch.setattr(
+        google_ai_service, "generate_background_candidates", _fake_generate_bg
+    )
+
+    remotion_calls: list[dict[str, Any]] = []
+
+    class _FakeRemotionRenderer:
+        produces_real_media = True
+
+        def __init__(self, *, should_fail: bool = False) -> None:
+            self.should_fail = should_fail
+
+        def render_still_frame(
+            self,
+            *,
+            job: Any,
+            template: Any,
+            props: dict[str, Any],
+            output_path: Path,
+            frame: int = 0,
+        ) -> Path:
+            remotion_calls.append(
+                {
+                    "job": job,
+                    "template": template,
+                    "props": props,
+                    "frame": frame,
+                }
+            )
+            if self.should_fail:
+                raise RenderError("Simüle Remotion hatası")
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            white_img.save(output_path, format="JPEG", quality=90)
+            return output_path
+
+    live_settings = Settings(_env_file=None, llm_provider="gemini", gemini_api_key="dummy")
+    live_res = custom_template_service.generate_recipe_proof_preview(
+        name="Beyaz Defter Canlı",
+        brief_tr="Beyaz defter sayfası üzerinde sade duyuru afişi.",
+        recipe=light_recipe,
+        settings=live_settings,
+        custom_previews_dir=previews_dir,
+        ai_drafts_dir=drafts_dir,
+        renderer=_FakeRemotionRenderer(should_fail=False),
+    )
+    assert len(captured_ai_calls) == 1
+    assert captured_ai_calls[0]["theme"] == "light"  # sabit "navy" olmamalı
+    assert live_res["proof_renderer"] == "remotion"
+    assert live_res["detected_light_bg"] is True
+    assert len(remotion_calls) == 1
+    assert remotion_calls[0]["template"].render_engine == "AgencyPosterPost"
+    assert remotion_calls[0]["props"]["layout_overrides"]["logoTone"] == "dark"
+
+    # 4) Remotion geçici hata verirse dinamik açık/koyu Pillow kompozitine güvenli düşüş yapar
+    fallback_res = custom_template_service.generate_recipe_proof_preview(
+        name="Beyaz Defter Fallback",
+        brief_tr="Beyaz defter sayfası üzerinde sade duyuru afişi.",
+        recipe=light_recipe,
+        settings=live_settings,
+        custom_previews_dir=previews_dir,
+        ai_drafts_dir=drafts_dir,
+        renderer=_FakeRemotionRenderer(should_fail=True),
+    )
+    assert fallback_res["proof_renderer"] == "pillow"
+    assert fallback_res["detected_light_bg"] is True
+    assert (previews_dir / fallback_res["preview_filename"]).is_file()
+
+    # 5) preview-reframe sonrası da dinamik açık/koyu algılama ve Remotion/Pillow kuralı korunur
+    reframed = custom_template_service.reframe_custom_template_preview(
+        preview_image_path=live_res["preview_filename"],
+        recipe=light_recipe,
+        scale=1.1,
+        offset_x=0.0,
+        offset_y=0.0,
+        name="Beyaz Defter Reframe",
+        settings=live_settings,
+        custom_previews_dir=previews_dir,
+        renderer=_FakeRemotionRenderer(should_fail=False),
+    )
+    assert reframed["proof_renderer"] == "remotion"
+    assert reframed["detected_light_bg"] is True

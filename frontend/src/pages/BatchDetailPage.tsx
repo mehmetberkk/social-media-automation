@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft,
+  Check,
   CheckCheck,
   Download,
   ExternalLink,
@@ -13,6 +14,7 @@ import {
   RotateCcw,
   Save,
   ScanEye,
+  Sparkles,
   Trash2,
   Wrench,
 } from 'lucide-react'
@@ -99,6 +101,16 @@ const QA_ISSUE_LABELS_TR: Record<string, string> = {
   UNKNOWN_VARIANT: 'Bilinmeyen iskelet; iskelete özgü kontroller atlandı.',
   TURKISH_TYPO_IN_IMAGE: 'Görsele gömülü Türkçe tipografide imla veya harf hatası şüphesi var.',
   SUBJECT_OCCLUSION: 'Dinamik metin kutusu görseldeki yüz veya ana özneyle çakışıyor.',
+  IN_SCENE_GIBBERISH_TEXT:
+    'Sahnedeki defter, kitap, tahta veya kağıt üzerinde okunaksız/sahte (gibberish) yazı tespit edildi.',
+  FORBIDDEN_PALETTE_LEAK:
+    'Marka DNA renk kilidi dışına çıkan (yasaklı pastel/neon vb.) renk sızıntısı tespit edildi.',
+  MISSING_BACKGROUND: 'Görsel arka planı eksik veya boş render edildi.',
+  EMPTY_AI_POSTER: 'AI afiş arka planı boş veya tekdüze düz renk olarak üretilmiş.',
+  REELS_EMPTY_SAFE_ZONE: 'Reels 9:16 orta güvenli alanı boş veya tekdüze görünüyor.',
+  REELS_BOTTOM_UI_OVERLAP: 'Reels alt %16 Instagram arayüz bölgesinde taşma/çakışma riski var.',
+  REELS_RIGHT_UI_RISK: 'Reels sağ %14 Instagram ikon bölgesinde içerik sıkışması riski var.',
+  REELS_FRAME_EXTRACTION_FAILED: 'Reels videosundan kalite kontrol kareleri okunamadı.',
 }
 
 function resolveQaIssueDisplay(issue: VisualQAIssue): { code: string; label: string } {
@@ -170,42 +182,48 @@ function QaPanel({
             </span>
           )}
         </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          disabled={disabled}
-          onClick={onVision}
-          className="h-7 px-2 text-[11px]"
-        >
-          {busy ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <ScanEye className="h-3.5 w-3.5" />
-          )}
-          {busy ? 'Denetleniyor...' : 'AI Gözüyle Denetle'}
-        </Button>
+        {!job.is_video && (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={disabled}
+            onClick={onVision}
+            className="h-7 px-2 text-[11px]"
+          >
+            {busy ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <ScanEye className="h-3.5 w-3.5" />
+            )}
+            {busy ? 'Denetleniyor...' : 'AI Gözüyle Denetle'}
+          </Button>
+        )}
       </div>
 
-      {report && (open || report.source === 'vision') && (
+      {report && (open || status === 'FAIL' || report.source === 'vision') && (
         <div className="space-y-1.5 text-[11px] leading-relaxed text-muted-foreground">
           {report.issues.length === 0 && report.status !== 'SKIPPED' && (
             <p>Sorun bulunmadı.</p>
           )}
-          {report.issues.map((issue, idx) => {
-            const { code, label } = resolveQaIssueDisplay(issue)
-            return (
-              <div key={`${code || 'issue'}-${idx}`}>
-                <p className="text-foreground">
-                  {code && (
-                    <span className="font-mono text-[10px] text-muted-foreground">{code}</span>
-                  )}
-                  {code && label ? ' ' : ''}
-                  {label}
-                </p>
-                {issue.suggestion_tr && <p>Öneri: {issue.suggestion_tr}</p>}
-              </div>
-            )
-          })}
+          {report.issues.length > 0 && (
+            <ul className="list-disc space-y-1 pl-4">
+              {report.issues.map((issue, idx) => {
+                const { code, label } = resolveQaIssueDisplay(issue)
+                return (
+                  <li key={`${code || 'issue'}-${idx}`}>
+                    <p className="text-foreground">
+                      {code && (
+                        <span className="font-mono text-[10px] text-muted-foreground">{code}</span>
+                      )}
+                      {code && label ? ' — ' : ''}
+                      {label}
+                    </p>
+                    {issue.suggestion_tr && <p>Öneri: {issue.suggestion_tr}</p>}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
           {(report.suggestions_tr ?? []).map((tip, idx) => (
             <p key={`tip-${idx}`}>Öneri: {tip}</p>
           ))}
@@ -217,7 +235,7 @@ function QaPanel({
         </div>
       )}
 
-      {isActionableQa && (
+      {isActionableQa && !job.is_video && (
         <div className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-2">
           {isPublished ? (
             <p className="text-[11px] text-muted-foreground">
@@ -272,9 +290,17 @@ export function BatchDetailPage() {
 
   const [drafts, setDrafts] = useState<Record<number, JobDraft>>({})
   const [busyBatchAction, setBusyBatchAction] = useState<
-    'enqueue' | 'approve' | 'export' | 'publish-all' | 'delete-batch' | 'bulk-delete' | null
+    | 'enqueue'
+    | 'approve'
+    | 'export'
+    | 'publish-all'
+    | 'delete-batch'
+    | 'bulk-delete'
+    | 'batch-vision-qa'
+    | null
   >(null)
   const [includeRenderedInZip, setIncludeRenderedInZip] = useState(false)
+  const [applyToBatch, setApplyToBatch] = useState(true)
   const [selectedJobIds, setSelectedJobIds] = useState<number[]>([])
   const [busyJobAction, setBusyJobAction] = useState<Record<number, string>>({})
   const [mediaCacheKeys, setMediaCacheKeys] = useState<Record<number, number>>({})
@@ -880,32 +906,57 @@ export function BatchDetailPage() {
     if (!detail) return
     const draft = draftsRef.current[job.id]
     if (!draft) return
+    const isLogoOnly = detail.batch.branch_mode === 'logo_only'
+    const shouldApplyToBatch = isLogoOnly && applyToBatch
 
     setBusyJobAction((prev) => ({ ...prev, [job.id]: 'save' }))
     try {
       const res = await api.saveBatchJobText(detail.batch.id, job.id, {
         text_fields: draft.text_fields,
         caption: draft.caption,
+        apply_to_batch: shouldApplyToBatch,
       })
-      setDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              queue_summary: res.queue_summary,
-              jobs: prev.jobs.map((j) => (j.id === job.id ? res.job : j)),
-            }
-          : prev,
-      )
-      setDrafts((prev) => ({
-        ...prev,
-        [job.id]: buildDraftFromJob(res.job, detail.template.text_field_specs),
-      }))
-      syncJobMediaCacheKeys([res.job])
+      const siblingCount = res.applied_sibling_job_ids?.length ?? 0
+      if (siblingCount > 0) {
+        setDrafts((prev) => {
+          const next = { ...prev }
+          for (const sibId of res.applied_sibling_job_ids ?? []) {
+            delete next[sibId]
+          }
+          next[job.id] = buildDraftFromJob(res.job, detail.template.text_field_specs)
+          return next
+        })
+        await fetchBatch(true)
+      } else {
+        setDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                queue_summary: res.queue_summary,
+                jobs: prev.jobs.map((j) => (j.id === job.id ? res.job : j)),
+              }
+            : prev,
+        )
+        setDrafts((prev) => ({
+          ...prev,
+          [job.id]: buildDraftFromJob(res.job, detail.template.text_field_specs),
+        }))
+        syncJobMediaCacheKeys([res.job])
+      }
       await notify({
         title: 'Metinler kaydedildi',
-        description: `${job.branch_name} metin değişiklikleri kaydedildi.`,
+        description:
+          siblingCount > 0
+            ? `Ana metin güncellendi ve ${siblingCount + 1} şubeye uygulandı.`
+            : `${job.branch_name} metin değişiklikleri kaydedildi.`,
         rows: [
-          { label: 'Şube', value: job.branch_name },
+          {
+            label: 'Kapsam',
+            value:
+              siblingCount > 0
+                ? `Tüm şubeler (${siblingCount + 1} iş)`
+                : job.branch_name,
+          },
           { label: 'Durum', value: 'Metinler kaydedildi' },
         ],
         tone: 'success',
@@ -925,48 +976,272 @@ export function BatchDetailPage() {
     }
   }
 
+  const handleBatchVisionQa = async () => {
+    if (!detail) return
+    setBusyBatchAction('batch-vision-qa')
+    try {
+      const res = await api.runBatchVisualQa(detail.batch.id, 'vision')
+      setDetail({
+        batch: res.batch,
+        template: res.template,
+        queue_summary: res.queue_summary,
+        jobs: res.jobs,
+      })
+      syncDraftsFromDetail(res)
+      syncJobMediaCacheKeys(res.jobs)
+
+      const summaryRows: Array<{ label: string; value: string }> = [
+        { label: 'Parti', value: `#${detail.batch.id} (${detail.batch.concept_name})` },
+        { label: 'Denetlenen', value: `${res.checked_count} iş` },
+        { label: 'QA Geçti', value: `${res.pass_count} iş` },
+        { label: 'QA Uyarı', value: `${res.warn_count} iş` },
+        { label: 'QA Sorunlu', value: `${res.fail_count} iş` },
+      ]
+      if (res.skipped_count > 0) {
+        summaryRows.push({ label: 'Atlanan', value: `${res.skipped_count} iş (henüz render edilmedi)` })
+      }
+      if (res.error_count > 0) {
+        summaryRows.push({ label: 'Hata', value: `${res.error_count} iş` })
+      }
+      const errorDetails = (res.errors ?? []).map(
+        (item) => `${item.branch_name} (#${item.job_id}): ${item.detail}`,
+      )
+
+      await notify({
+        title: 'Toplu AI Görsel Denetimi Tamamlandı',
+        description:
+          res.fail_count > 0
+            ? `${res.checked_count} iş denetlendi; ${res.fail_count} iş QA Sorunlu olarak işaretlendi.`
+            : `${res.checked_count} iş başarıyla denetlendi.`,
+        rows: summaryRows,
+        details: errorDetails.length > 0 ? errorDetails : undefined,
+        tone: res.fail_count > 0 || res.error_count > 0 ? 'warning' : 'success',
+      })
+    } catch (err) {
+      await notify({
+        title: 'Toplu AI denetimi başarısız',
+        description:
+          err instanceof ApiError ? err.message : 'Toplu AI görsel denetimi başarısız oldu.',
+        tone: 'error',
+      })
+    } finally {
+      setBusyBatchAction(null)
+    }
+  }
+
+  const handleApproveSingleJob = async (job: BatchJob) => {
+    if (!detail) return
+    const isQaFail = job.visual_qa_status === 'FAIL'
+    if (isQaFail) {
+      const qaIssues = (job.visual_qa_report?.issues ?? []).map((issue) => {
+        const { code, label } = resolveQaIssueDisplay(issue)
+        return code && label ? `${code}: ${label}` : label || code
+      })
+      const accepted = await confirm({
+        title: 'QA Sorunlu İş Onaylansın mı?',
+        description: `"${job.branch_name}" işi kalite kontrolünden geçemedi. Yine de bilinçli olarak onaylamak istediğinize emin misiniz?`,
+        rows: [
+          { label: 'Şube', value: job.branch_name },
+          { label: 'QA Durumu', value: 'QA Sorunlu (FAIL)' },
+          ...(typeof job.visual_qa_report?.score_10 === 'number'
+            ? [{ label: 'AI Puanı', value: `${job.visual_qa_report.score_10}/10` }]
+            : []),
+          { label: 'Yeni Durum', value: 'Onaylandı' },
+        ],
+        details:
+          qaIssues.length > 0
+            ? qaIssues
+            : ['Görsel QA kritik sorun tespit etti. İsterseniz önce otomatik düzeltme veya yeniden üretim deneyebilirsiniz.'],
+        confirmLabel: 'Yine de Onayla',
+        cancelLabel: 'Vazgeç',
+        tone: 'warning',
+      })
+      if (!accepted) return
+    }
+
+    setBusyJobAction((prev) => ({ ...prev, [job.id]: 'approve-single' }))
+    try {
+      await api.approveJob(job.id)
+      await fetchBatch(true)
+      await notify({
+        title: 'İş onaylandı',
+        description: isQaFail
+          ? `"${job.branch_name}" işi QA uyarısına rağmen operatör onayı ile onaylandı.`
+          : `"${job.branch_name}" işi onaylandı.`,
+        rows: [
+          { label: 'Şube', value: job.branch_name },
+          { label: 'Yeni Durum', value: 'Onaylandı' },
+        ],
+        tone: 'success',
+      })
+    } catch (err) {
+      await notify({
+        title: 'İş onaylanamadı',
+        description: err instanceof ApiError ? err.message : 'İş onaylanamadı.',
+        tone: 'error',
+      })
+    } finally {
+      setBusyJobAction((prev) => {
+        const copy = { ...prev }
+        delete copy[job.id]
+        return copy
+      })
+    }
+  }
+
+  const handleSaveAndRegenerateBackgroundJob = async (job: BatchJob) => {
+    if (!detail) return
+    const draft = draftsRef.current[job.id]
+    if (!draft) return
+    const isLogoOnly = detail.batch.branch_mode === 'logo_only'
+    const shouldApplyToBatch = isLogoOnly && applyToBatch
+    const eligibleCount = detail.jobs.filter(
+      (j) => j.status !== 'RENDER_KUYRUKTA' && j.status !== 'PAYLASILDI',
+    ).length
+
+    if (shouldApplyToBatch && eligibleCount > 1) {
+      const accepted = await confirm({
+        title: 'Ana tasarım tüm şubeler için yenilensin mi?',
+        description: `Yeni metin kaydedilecek, tek bir ana AI görseli yeniden üretilecek ve ${eligibleCount} şube işi yeniden render kuyruğuna alınacak.`,
+        rows: [
+          { label: 'Parti', value: `#${detail.batch.id} (${detail.batch.concept_name})` },
+          { label: 'Kapsam', value: `Tüm şubeler (${eligibleCount} iş)` },
+          { label: 'İşlem', value: '1 yeni ana görsel üret + tümünü render al' },
+        ],
+        confirmLabel: 'Yeniden Üret & Render Al',
+        cancelLabel: 'Vazgeç',
+        tone: 'warning',
+      })
+      if (!accepted) return
+    }
+
+    setBusyJobAction((prev) => ({ ...prev, [job.id]: 'save-regen-bg' }))
+    try {
+      const saveRes = await api.saveBatchJobText(detail.batch.id, job.id, {
+        text_fields: draft.text_fields,
+        caption: draft.caption,
+        apply_to_batch: shouldApplyToBatch,
+      })
+      const siblingIds = saveRes.applied_sibling_job_ids ?? []
+      setDrafts((prev) => {
+        const next = { ...prev }
+        if (shouldApplyToBatch) {
+          for (const sibId of siblingIds) {
+            delete next[sibId]
+          }
+        }
+        next[job.id] = buildDraftFromJob(saveRes.job, detail.template.text_field_specs)
+        return next
+      })
+
+      const retryRes = await api.retryBatchJob(detail.batch.id, job.id, {
+        regenerate_background: true,
+        apply_to_batch: shouldApplyToBatch,
+      })
+      if (shouldApplyToBatch && siblingIds.length > 0) {
+        await fetchBatch(true)
+      } else {
+        setDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                queue_summary: retryRes.queue_summary,
+                jobs: prev.jobs.map((j) => (j.id === job.id ? retryRes.job : j)),
+              }
+            : prev,
+        )
+        syncJobMediaCacheKeys([retryRes.job])
+      }
+      await notify({
+        title: 'Yeni metinle görsel yenileniyor',
+        description: shouldApplyToBatch
+          ? `Tek ana görsel güncel metinle yeniden üretiliyor ve ${siblingIds.length + 1} şube yeniden render kuyruğuna alındı.`
+          : `${job.branch_name} için eski AI afiş görseli temizlendi; güncel metinle yeni görsel üretilip render alınacak.`,
+        rows: [
+          {
+            label: 'Kapsam',
+            value: shouldApplyToBatch
+              ? `Tüm şubeler (${siblingIds.length + 1} iş)`
+              : job.branch_name,
+          },
+          { label: 'İşlem', value: 'AI Görsel Yeniden Üret + Render' },
+          { label: 'Yeni Durum', value: 'Render kuyruğunda' },
+        ],
+        tone: 'success',
+      })
+    } catch (err) {
+      await notify({
+        title: 'Görsel yenileme başarısız',
+        description:
+          err instanceof ApiError
+            ? err.message
+            : 'Yeni metinle görsel yeniden üretimi başlatılamadı.',
+        tone: 'error',
+      })
+    } finally {
+      setBusyJobAction((prev) => {
+        const copy = { ...prev }
+        delete copy[job.id]
+        return copy
+      })
+    }
+  }
+
   const handleSaveAndRenderJob = async (job: BatchJob) => {
     if (!detail) return
     const draft = draftsRef.current[job.id]
     if (!draft) return
+    const isLogoOnly = detail.batch.branch_mode === 'logo_only'
+    const shouldApplyToBatch = isLogoOnly && applyToBatch
 
     setBusyJobAction((prev) => ({ ...prev, [job.id]: 'save-render' }))
     try {
       const saveRes = await api.saveBatchJobText(detail.batch.id, job.id, {
         text_fields: draft.text_fields,
         caption: draft.caption,
+        apply_to_batch: shouldApplyToBatch,
       })
-      setDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              queue_summary: saveRes.queue_summary,
-              jobs: prev.jobs.map((j) => (j.id === job.id ? saveRes.job : j)),
-            }
-          : prev,
-      )
-      setDrafts((prev) => ({
-        ...prev,
-        [job.id]: buildDraftFromJob(saveRes.job, detail.template.text_field_specs),
-      }))
-      syncJobMediaCacheKeys([saveRes.job])
+      const siblingIds = saveRes.applied_sibling_job_ids ?? []
+      setDrafts((prev) => {
+        const next = { ...prev }
+        if (shouldApplyToBatch) {
+          for (const sibId of siblingIds) {
+            delete next[sibId]
+          }
+        }
+        next[job.id] = buildDraftFromJob(saveRes.job, detail.template.text_field_specs)
+        return next
+      })
 
-      const retryRes = await api.retryBatchJob(detail.batch.id, job.id)
-      setDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              queue_summary: retryRes.queue_summary,
-              jobs: prev.jobs.map((j) => (j.id === job.id ? retryRes.job : j)),
-            }
-          : prev,
-      )
-      syncJobMediaCacheKeys([retryRes.job])
+      const retryRes = await api.retryBatchJob(detail.batch.id, job.id, {
+        apply_to_batch: shouldApplyToBatch,
+      })
+      if (shouldApplyToBatch && siblingIds.length > 0) {
+        await fetchBatch(true)
+      } else {
+        setDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                queue_summary: retryRes.queue_summary,
+                jobs: prev.jobs.map((j) => (j.id === job.id ? retryRes.job : j)),
+              }
+            : prev,
+        )
+        syncJobMediaCacheKeys([retryRes.job])
+      }
       await notify({
         title: 'Render kuyruğuna alındı',
-        description: `${job.branch_name} metinleri kaydedildi ve yeniden render kuyruğuna alındı.`,
+        description: shouldApplyToBatch
+          ? `Ana metin kaydedildi ve ${siblingIds.length + 1} şube yeniden render kuyruğuna alındı.`
+          : `${job.branch_name} metinleri kaydedildi ve yeniden render kuyruğuna alındı.`,
         rows: [
-          { label: 'Şube', value: job.branch_name },
+          {
+            label: 'Kapsam',
+            value: shouldApplyToBatch
+              ? `Tüm şubeler (${siblingIds.length + 1} iş)`
+              : job.branch_name,
+          },
           { label: 'Yeni Durum', value: 'Render kuyruğunda' },
         ],
         tone: 'success',
@@ -1079,23 +1354,41 @@ export function BatchDetailPage() {
 
   const handleRegenerateJob = async (job: BatchJob) => {
     if (!detail) return
+    const isLogoOnly = detail.batch.branch_mode === 'logo_only'
+    const shouldApplyToBatch = isLogoOnly && applyToBatch
     setBusyJobAction((prev) => ({ ...prev, [job.id]: 'regenerate' }))
     try {
-      const res = await api.regenerateBatchJob(detail.batch.id, job.id)
-      setDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              queue_summary: res.queue_summary,
-              jobs: prev.jobs.map((j) => (j.id === job.id ? res.job : j)),
+      const res = await api.regenerateBatchJob(detail.batch.id, job.id, {
+        apply_to_batch: shouldApplyToBatch,
+      })
+      if (shouldApplyToBatch) {
+        setDrafts((prev) => {
+          const next = { ...prev }
+          for (const j of detail.jobs) {
+            if (j.status !== 'RENDER_KUYRUKTA' && j.status !== 'PAYLASILDI') {
+              delete next[j.id]
             }
-          : prev,
-      )
-      setDrafts((prev) => ({
-        ...prev,
-        [job.id]: buildDraftFromJob(res.job, detail.template.text_field_specs),
-      }))
-      syncJobMediaCacheKeys([res.job])
+          }
+          next[job.id] = buildDraftFromJob(res.job, detail.template.text_field_specs)
+          return next
+        })
+        await fetchBatch(true)
+      } else {
+        setDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                queue_summary: res.queue_summary,
+                jobs: prev.jobs.map((j) => (j.id === job.id ? res.job : j)),
+              }
+            : prev,
+        )
+        setDrafts((prev) => ({
+          ...prev,
+          [job.id]: buildDraftFromJob(res.job, detail.template.text_field_specs),
+        }))
+        syncJobMediaCacheKeys([res.job])
+      }
       if (res.error) {
         await notify({
           title: 'Varyasyon yenilenemedi',
@@ -1104,11 +1397,21 @@ export function BatchDetailPage() {
         })
       } else {
         await notify({
-          title: 'Varyasyon yenilendi',
-          description: res.notice || `${job.branch_name} varyasyonu yenilendi.`,
+          title: shouldApplyToBatch ? 'Ana metin yenilendi' : 'Varyasyon yenilendi',
+          description:
+            res.notice ||
+            (shouldApplyToBatch
+              ? 'Ana metin yeniden üretildi ve tüm şubelere uygulandı.'
+              : `${job.branch_name} varyasyonu yenilendi.`),
           rows: [
-            { label: 'Şube', value: job.branch_name },
-            { label: 'Durum', value: 'Varyasyon yenilendi' },
+            {
+              label: 'Kapsam',
+              value: shouldApplyToBatch ? 'Tüm şubeler' : job.branch_name,
+            },
+            {
+              label: 'Durum',
+              value: shouldApplyToBatch ? 'Ana metin yenilendi' : 'Varyasyon yenilendi',
+            },
           ],
           tone: 'success',
         })
@@ -1291,6 +1594,7 @@ export function BatchDetailPage() {
   if (!detail) return null
 
   const { batch, template, queue_summary: summary, jobs } = detail
+  const isLogoOnlyBatch = batch.branch_mode === 'logo_only'
   const progressRatio =
     summary.total > 0 ? Math.min(1, summary.rendered_count / summary.total) : 0
 
@@ -1298,6 +1602,9 @@ export function BatchDetailPage() {
   const canApproveAll = summary.awaiting_approval_count > 0
   const approvedOnlyCount = jobs.filter((job) => job.status === 'ONAYLANDI').length
   const canBulkPublish = approvedOnlyCount > 0
+  const hasRenderedMedia = jobs.some(
+    (job) => Boolean(job.media_url) && !isJobInProgressStatus(job.status),
+  )
   const allJobsSelected =
     jobs.length > 0 && jobs.every((job) => selectedJobIds.includes(job.id))
 
@@ -1319,6 +1626,9 @@ export function BatchDetailPage() {
               <h1 className="text-xl font-semibold tracking-tight text-foreground">
                 {batch.concept_name}
               </h1>
+              {isLogoOnlyBatch && (
+                <Badge tone="ready">Tek Ana Tasarım · Sadece Logo</Badge>
+              )}
               <span className="text-xs text-muted-foreground">
                 Parti{' '}
                 <span className="font-mono tabular-nums">#{batch.id}</span> ·{' '}
@@ -1341,6 +1651,24 @@ export function BatchDetailPage() {
           {/* Contextual header actions (strictly at most 1 filled primary button) */}
           <div className="flex flex-col items-start gap-2 sm:items-end">
             <div className="flex flex-wrap items-center gap-2">
+              {hasRenderedMedia && (
+                <Button
+                  variant="outline"
+                  size="md"
+                  disabled={busyBatchAction !== null}
+                  onClick={() => void handleBatchVisionQa()}
+                >
+                  {busyBatchAction === 'batch-vision-qa' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ScanEye className="h-4 w-4" />
+                  )}
+                  {busyBatchAction === 'batch-vision-qa'
+                    ? 'Denetleniyor...'
+                    : 'Tümünü AI Gözüyle Denetle'}
+                </Button>
+              )}
+
               <Button
                 variant="outline"
                 size="md"
@@ -1680,7 +2008,7 @@ export function BatchDetailPage() {
                     </div>
                   )}
 
-                  {job.media_url && !job.is_video && !isQueued && (
+                  {job.media_url && !isQueued && (
                     <QaPanel
                       job={job}
                       busy={busyAction === 'vision-qa'}
@@ -1965,110 +2293,193 @@ export function BatchDetailPage() {
                   )}
 
                   {/* Card Actions */}
-                  <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={isQueued || Boolean(busyAction)}
-                        onClick={() => void handleSaveJob(job)}
-                      >
-                        {busyAction === 'save' ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Save className="h-3.5 w-3.5" />
+                  {(() => {
+                    const ov = (job.layout_overrides ?? {}) as Record<string, unknown>
+                    const effectiveEngineMode = String(
+                      ov.engineMode ??
+                        ov.agencyMode ??
+                        batch.shared_params?.engine_mode ??
+                        batch.shared_params?.agency_mode ??
+                        template.recipe?.engine_mode ??
+                        '',
+                    )
+                    const isAiFullArtJob =
+                      !job.is_video && effectiveEngineMode === 'ai_full_art'
+
+                    return (
+                      <div className="mt-auto space-y-2.5 border-t border-border pt-3.5">
+                        {isLogoOnlyBatch && (
+                          <label className="inline-flex cursor-pointer select-none items-center gap-2 text-[11px] font-medium text-foreground">
+                            <input
+                              type="checkbox"
+                              checked={applyToBatch}
+                              disabled={isQueued || Boolean(busyAction)}
+                              onChange={(e) => setApplyToBatch(e.target.checked)}
+                              className="h-3.5 w-3.5 rounded border-border accent-zinc-900 dark:accent-zinc-100"
+                            />
+                            <span>Tüm şubelere uygula</span>
+                          </label>
                         )}
-                        {draft.dirty ? 'Kaydet *' : 'Kaydet'}
-                      </Button>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={isQueued || Boolean(busyAction)}
+                            onClick={() => void handleSaveJob(job)}
+                          >
+                            {busyAction === 'save' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Save className="h-3.5 w-3.5" />
+                            )}
+                            {draft.dirty ? 'Kaydet *' : 'Kaydet'}
+                          </Button>
 
-                      <Button
-                        variant={draft.dirty ? 'primary' : 'outline'}
-                        size="sm"
-                        disabled={isQueued || Boolean(busyAction)}
-                        onClick={() => void handleSaveAndRenderJob(job)}
-                      >
-                        {busyAction === 'save-render' ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <RotateCcw className="h-3.5 w-3.5" />
-                        )}
-                        {draft.dirty ? 'Kaydet ve Render Al' : 'Yeniden Render Al'}
-                      </Button>
+                          {isAiFullArtJob ? (
+                            <>
+                              <Button
+                                variant={draft.dirty ? 'primary' : 'outline'}
+                                size="sm"
+                                disabled={isQueued || Boolean(busyAction)}
+                                onClick={() => void handleSaveAndRegenerateBackgroundJob(job)}
+                              >
+                                {busyAction === 'save-regen-bg' ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-3.5 w-3.5" />
+                                )}
+                                Yeni Metinle Görseli Yeniden Üret &amp; Render Al
+                              </Button>
 
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={isQueued || Boolean(busyAction)}
-                        onClick={() => void handleRegenerateJob(job)}
-                      >
-                        {busyAction === 'regenerate' ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <RefreshCw className="h-3.5 w-3.5" />
-                        )}
-                        Varyasyonu Yenile
-                      </Button>
-                    </div>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={isQueued || Boolean(busyAction)}
+                                onClick={() => void handleSaveAndRenderJob(job)}
+                              >
+                                {busyAction === 'save-render' ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                )}
+                                Yalnızca Metni Kaydet &amp; Render
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              variant={draft.dirty ? 'primary' : 'outline'}
+                              size="sm"
+                              disabled={isQueued || Boolean(busyAction)}
+                              onClick={() => void handleSaveAndRenderJob(job)}
+                            >
+                              {busyAction === 'save-render' ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              )}
+                              {draft.dirty ? 'Kaydet ve Render Al' : 'Yeniden Render Al'}
+                            </Button>
+                          )}
 
-                    <div className="flex flex-wrap items-center gap-1">
-                      {(job.status === 'HATA' || job.status === 'METIN_HAZIR') && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={isQueued || Boolean(busyAction)}
-                          onClick={() => void handleRetryOrEnqueueJob(job)}
-                          className="h-7 px-2 text-[11px]"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          Tekrar Render
-                        </Button>
-                      )}
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={isQueued || Boolean(busyAction)}
+                            onClick={() => void handleRegenerateJob(job)}
+                          >
+                            {busyAction === 'regenerate' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3.5 w-3.5" />
+                            )}
+                            {isLogoOnlyBatch && applyToBatch ? 'Ana Metni Yenile' : 'Varyasyonu Yenile'}
+                          </Button>
 
-                      {job.editor_url && (
-                        <a
-                          href={`${job.editor_url}?from=studio&batch=${job.batch_id}`}
-                          className={buttonVariants({
-                            variant: 'ghost',
-                            size: 'sm',
-                            className: 'h-7 px-2 text-[11px]',
-                          })}
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          Editörde Aç
-                        </a>
-                      )}
+                          {job.status === 'RENDER_EDILDI' && (
+                            <Button
+                              variant={job.visual_qa_status === 'FAIL' ? 'outline' : 'outline'}
+                              size="sm"
+                              disabled={isQueued || Boolean(busyAction)}
+                              onClick={() => void handleApproveSingleJob(job)}
+                              className={
+                                job.visual_qa_status === 'FAIL'
+                                  ? 'border-status-amber/40 text-status-amber hover:bg-status-amber-bg'
+                                  : 'border-status-emerald/40 text-status-emerald hover:bg-status-emerald-bg'
+                              }
+                            >
+                              {busyAction === 'approve-single' ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Check className="h-3.5 w-3.5" />
+                              )}
+                              {job.visual_qa_status === 'FAIL' ? 'Uyarıya Rağmen Onayla' : 'Onayla'}
+                            </Button>
+                          )}
+                        </div>
 
-                      {job.download_url && (
-                        <a
-                          href={job.download_url}
-                          download
-                          className={buttonVariants({
-                            variant: 'ghost',
-                            size: 'sm',
-                            className: 'h-7 px-2 text-[11px]',
-                          })}
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          İndir
-                        </a>
-                      )}
+                        <div className="flex flex-wrap items-center gap-1">
+                          {(job.status === 'HATA' || job.status === 'METIN_HAZIR') && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={isQueued || Boolean(busyAction)}
+                              onClick={() => void handleRetryOrEnqueueJob(job)}
+                              className="h-7 px-2 text-[11px]"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Tekrar Render
+                            </Button>
+                          )}
 
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={Boolean(busyAction)}
-                        onClick={() => void handleDeleteJob(job)}
-                        className="h-7 px-2 text-[11px] text-muted-foreground hover:bg-status-rose-bg hover:text-status-rose"
-                      >
-                        {busyAction === 'delete' ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-3.5 w-3.5" />
-                        )}
-                        İşi Sil
-                      </Button>
-                    </div>
-                  </div>
+                          {job.editor_url && (
+                            <a
+                              href={`${job.editor_url}?from=studio&batch=${job.batch_id}`}
+                              className={buttonVariants({
+                                variant: 'ghost',
+                                size: 'sm',
+                                className: 'h-7 px-2 text-[11px]',
+                              })}
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              Editörde Aç
+                            </a>
+                          )}
+
+                          {job.download_url && (
+                            <a
+                              href={job.download_url}
+                              download
+                              className={buttonVariants({
+                                variant: 'ghost',
+                                size: 'sm',
+                                className: 'h-7 px-2 text-[11px]',
+                              })}
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              İndir
+                            </a>
+                          )}
+
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleDeleteJob(job)}
+                            className="h-7 px-2 text-[11px] text-muted-foreground hover:bg-status-rose-bg hover:text-status-rose"
+                          >
+                            {busyAction === 'delete' ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
+                            İşi Sil
+                          </Button>
+                        </div>
+                        </div>
+                      </div>
+                    )
+                  })()}
                 </div>
               </div>
             </section>

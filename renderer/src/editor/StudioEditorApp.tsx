@@ -15,11 +15,13 @@ import {
   BlockTransformOverride,
   DesignVariant,
   EditableBlockId,
+  EngineMode,
   FOCAL_DEFAULT,
   FOCAL_MAX,
   FOCAL_MIN,
   FooterStyle,
   FreeLayoutSpec,
+  HeadlineHighlight,
   LayoutOverrides,
   PhotoCropOverride,
   SCALE_MAX,
@@ -30,6 +32,8 @@ import {
   ZOOM_MIN,
   clampNumber,
   parseBackgroundPreset,
+  resolveEngineMode,
+  resolveHeadlineHighlight,
 } from "../shared/layoutOverrides";
 import { AssetSrcContext } from "../shared/resolveAssetSrc";
 import type { BrandProps, ConceptRenderProps } from "../types";
@@ -322,6 +326,8 @@ function sanitizeOverrides(raw?: LayoutOverrides | null): LayoutOverrides {
     ...(raw.fontPreset ? { fontPreset: raw.fontPreset } : {}),
     ...(raw.designVariant ? { designVariant: raw.designVariant } : {}),
     ...(raw.agencyMode ? { agencyMode: raw.agencyMode } : {}),
+    ...(raw.engineMode ? { engineMode: raw.engineMode } : {}),
+    ...(raw.headlineHighlight ? { headlineHighlight: raw.headlineHighlight } : {}),
     ...(raw.artPreset ? { artPreset: raw.artPreset } : {}),
     ...(raw.footerStyle ? { footerStyle: raw.footerStyle } : {}),
     ...(raw.freeLayout ? { freeLayout: raw.freeLayout } : {}),
@@ -2257,16 +2263,26 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
             {inspectorTab === "design" && (
               <>
                 {context.concept.composition_id === "AgencyPosterPost" ? (() => {
+                  const currentEngineMode: EngineMode = resolveEngineMode(
+                    layoutOverrides,
+                    context.render_props.shared_params,
+                  );
                   const currentAgencyMode: AgencyMode =
-                    layoutOverrides.agencyMode ||
-                    (String(context.render_props.shared_params?.agency_mode || "") === "ai_full_art"
-                      ? "ai_full_art"
-                      : "vision_layout");
+                    currentEngineMode === "ai_full_art" ? "ai_full_art" : "vision_layout";
+                  const currentHeadlineHighlight: HeadlineHighlight = resolveHeadlineHighlight(
+                    layoutOverrides,
+                    context.render_props.shared_params,
+                  );
                   const currentFooterStyle: FooterStyle =
                     layoutOverrides.footerStyle ||
                     ((context.render_props.shared_params?.footer_style as FooterStyle | undefined) ?? "centered_emblem");
                   const currentFree: FreeLayoutSpec = layoutOverrides.freeLayout ?? {
-                    text_box: { x_pct: 7, y_pct: 8, width_pct: 52, align: "left" },
+                    text_box: {
+                      x_pct: 7,
+                      y_pct: 8,
+                      width_pct: currentEngineMode === "structured_card" ? 86 : 52,
+                      align: "left",
+                    },
                     palette: {
                       text_color: "#FFFFFF",
                       accent_color: "#FFDE00",
@@ -2291,16 +2307,17 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                     <>
                       <div className="editor-panel">
                         <div className="editor-panel-header">
-                          <h2 className="editor-panel-title">Serbest Ajans Modu</h2>
+                          <h2 className="editor-panel-title">Üretim Motoru Modu</h2>
                         </div>
-                        <div className="editor-segmented editor-segmented-grid-2" role="group" aria-label="Serbest Ajans Modu">
+                        <div className="editor-segmented" role="group" aria-label="Üretim Motoru Modu">
                           {(
                             [
-                              { value: "vision_layout", label: "Akıllı Serbest Tuval" },
-                              { value: "ai_full_art", label: "Komple AI Afiş" },
+                              { value: "vision_layout", label: "Akıllı Tuval" },
+                              { value: "ai_full_art", label: "Komple AI" },
+                              { value: "structured_card", label: "Kart / Liste" },
                             ] as const
                           ).map((opt) => {
-                            const active = currentAgencyMode === opt.value;
+                            const active = currentEngineMode === opt.value;
                             return (
                               <button
                                 key={opt.value}
@@ -2312,7 +2329,11 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                                   setLayoutOverrides((prev) => ({
                                     ...prev,
                                     version: 1,
-                                    agencyMode: opt.value,
+                                    engineMode: opt.value,
+                                    agencyMode:
+                                      opt.value === "ai_full_art"
+                                        ? "ai_full_art"
+                                        : "vision_layout",
                                   }));
                                   setIsDirty(true);
                                 }}
@@ -2322,17 +2343,19 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                             );
                           })}
                         </div>
-                        <button
-                          type="button"
-                          className="btn btn-secondary"
-                          disabled={readOnly || analyzingLayout}
-                          onClick={handleAnalyzeAgencyLayout}
-                          style={{ width: "100%", marginTop: 10 }}
-                        >
-                          {analyzingLayout
-                            ? "Görsel Analiz Ediliyor..."
-                            : "Görsele Göre Yeniden Konumlandır"}
-                        </button>
+                        {currentEngineMode !== "structured_card" ? (
+                          <button
+                            type="button"
+                            className="btn btn-secondary"
+                            disabled={readOnly || analyzingLayout}
+                            onClick={handleAnalyzeAgencyLayout}
+                            style={{ width: "100%", marginTop: 10 }}
+                          >
+                            {analyzingLayout
+                              ? "Görsel Analiz Ediliyor..."
+                              : "Görsele Göre Yeniden Konumlandır"}
+                          </button>
+                        ) : null}
                         {currentFree.reasoning_tr ? (
                           <p style={{ marginTop: 8, fontSize: 11, opacity: 0.8, lineHeight: 1.4 }}>
                             {currentFree.reasoning_tr}
@@ -2343,9 +2366,46 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                       {currentAgencyMode === "vision_layout" ? (
                         <div className="editor-panel">
                           <div className="editor-panel-header">
-                            <h2 className="editor-panel-title">Serbest Metin Yerleşimi (Mod A)</h2>
+                            <h2 className="editor-panel-title">
+                              {currentEngineMode === "structured_card"
+                                ? "Kart Tipografi & Vurgu"
+                                : "Serbest Metin Yerleşimi (Mod A)"}
+                            </h2>
                           </div>
                           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                            <div>
+                              <span className="editor-field-label">Başlık Vurgu Şeridi</span>
+                              <div className="editor-segmented" role="group" aria-label="Başlık Vurgu Şeridi" style={{ marginTop: 4 }}>
+                                {(
+                                  [
+                                    { value: "none", label: "Vurgusuz" },
+                                    { value: "red_strip", label: "Kırmızı Şerit" },
+                                    { value: "yellow_strip", label: "Sarı Şerit" },
+                                  ] as const
+                                ).map((opt) => {
+                                  const active = currentHeadlineHighlight === opt.value;
+                                  return (
+                                    <button
+                                      key={opt.value}
+                                      type="button"
+                                      className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                                      disabled={readOnly}
+                                      aria-pressed={active}
+                                      onClick={() => {
+                                        setLayoutOverrides((prev) => ({
+                                          ...prev,
+                                          version: 1,
+                                          headlineHighlight: opt.value,
+                                        }));
+                                        setIsDirty(true);
+                                      }}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
                             <label className="editor-field-label">
                               Yatay Konum (X%): <strong>{Math.round(currentFree.text_box.x_pct)}%</strong>
                               <input

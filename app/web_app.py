@@ -296,6 +296,12 @@ def create_app(
         publisher=active_publisher
         if isinstance(active_publisher, LocalPanelPublisher)
         else LocalPanelPublisher(exports_dir=resolved_exports_dir),
+        settings=active_settings,
+        base_dir=resolved_base_dir,
+        campaign_assets_dir=resolved_campaign_assets_dir,
+        backgrounds_dir=resolved_backgrounds_dir,
+        style_references_dir=resolved_style_refs_dir,
+        templates_dir=resolved_templates_dir,
     )
     active_stock_service = stock_photo_service or StockPhotoService(
         settings=active_settings,

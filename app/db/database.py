@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS campaign_batches (
     concept_version TEXT NOT NULL,
     target_date TEXT NOT NULL,
     shared_params TEXT NOT NULL DEFAULT '{}',
+    branch_mode TEXT NOT NULL DEFAULT 'branch_varied' CHECK(branch_mode IN ('logo_only', 'branch_varied')),
     created_at TEXT NOT NULL
 );
 
@@ -247,6 +248,13 @@ BACKGROUND_ASSET_USAGE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ),
 )
 
+CAMPAIGN_BATCH_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    (
+        "branch_mode",
+        "TEXT NOT NULL DEFAULT 'branch_varied' CHECK(branch_mode IN ('logo_only', 'branch_varied'))",
+    ),
+)
+
 
 def _migrate_table_columns(
     conn: sqlite3.Connection,
@@ -298,6 +306,11 @@ def migrate_background_asset_usage(conn: sqlite3.Connection) -> list[str]:
     return added
 
 
+def migrate_campaign_batches(conn: sqlite3.Connection) -> list[str]:
+    """Mevcut campaign_batches tablosuna geriye uyumlu branch_mode sütununu ekler."""
+    return _migrate_table_columns(conn, "campaign_batches", CAMPAIGN_BATCH_MIGRATIONS)
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     """Veritabanı tablolarını ve indekslerini kurar, eksik sütunları göçürür."""
     conn.executescript(SCHEMA_SQL)
@@ -306,6 +319,7 @@ def init_db(conn: sqlite3.Connection) -> None:
     migrate_concept_templates(conn)
     migrate_publication_records(conn)
     migrate_background_asset_usage(conn)
+    migrate_campaign_batches(conn)
     conn.execute("PRAGMA user_version = 1")
     conn.commit()
 

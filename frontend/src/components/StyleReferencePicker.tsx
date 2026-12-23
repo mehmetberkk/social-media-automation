@@ -131,12 +131,13 @@ export interface StyleReferencePickerProps {
   category?: string
   onCategoryChange?: (category: string) => void
   onOverlayOpenChange?: (open: boolean) => void
+  mode?: 'inline' | 'compact'
   className?: string
 }
 
 /**
  * Shared 3-layer style reference picker:
- * 1) Compact inline grid with quick select and zoom-in action
+ * 1) Compact inline grid with quick select and zoom-in action (or modal-only chip bar in `compact` mode)
  * 2) Expanded dark gallery modal (createPortal z-[60])
  * 3) Fullscreen single-reference lightbox with arrow navigation (createPortal z-[70])
  */
@@ -157,6 +158,7 @@ export function StyleReferencePicker({
   category: controlledCategory,
   onCategoryChange,
   onOverlayOpenChange,
+  mode = 'inline',
   className,
 }: StyleReferencePickerProps) {
   const [internalCategory, setInternalCategory] = useState<string>('all')
@@ -357,14 +359,93 @@ export function StyleReferencePicker({
   const activeLightboxIsSelected = activeLightboxSelectedOrder !== undefined
   const activeLightboxLimitBlocked = !activeLightboxIsSelected && isAtLimit
 
+  const referenceById = useMemo(() => {
+    const map = new Map<string, StyleReferenceItem>()
+    for (const ref of references) {
+      map.set(ref.id, ref)
+    }
+    return map
+  }, [references])
+
   return (
     <>
-      <div
-        className={cn(
-          'space-y-2.5 rounded-lg border border-border bg-elevated/35 p-3.5',
-          className,
-        )}
-      >
+      {mode === 'compact' ? (
+        <div className={cn('space-y-2.5', className)}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-foreground">{title}</p>
+              {selectedCount === 0 && (
+                <p className="mt-0.5 text-[11px] text-zinc-400">
+                  {references.length === 0
+                    ? 'Referans havuzu boş · Şablonlar ekranından ekleyin.'
+                    : countLabel ?? 'Seçili değil (preset için oto 2)'}
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={disabled || references.length === 0}
+              onClick={() => {
+                setGalleryLimitNotice(false)
+                setGalleryOpen(true)
+              }}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-border-strong hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span>
+                Galeriden Seç ({selectedCount}/{maxSelected})
+              </span>
+            </button>
+          </div>
+
+          {selectedCount > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {effectiveSelectedIds.map((id) => {
+                const ref = referenceById.get(id)
+                if (!ref) return null
+                return (
+                  <div
+                    key={ref.id}
+                    className="flex max-w-full items-center gap-2 rounded-lg bg-elevated/80 p-1 pr-2"
+                  >
+                    <img
+                      src={ref.thumbnail_url ?? ref.url}
+                      alt={ref.label}
+                      loading="lazy"
+                      decoding="async"
+                      draggable={false}
+                      className="h-10 w-8 shrink-0 rounded bg-zinc-800 object-cover"
+                    />
+                    <span
+                      className="max-w-[140px] truncate text-xs font-medium text-foreground"
+                      title={ref.label}
+                    >
+                      {ref.label}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      aria-label={`${ref.label} kaldır`}
+                      title="Kaldır"
+                      onClick={() => onToggle(ref.id)}
+                      className="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-zinc-400 transition-colors hover:bg-zinc-700/60 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div
+          className={cn(
+            'space-y-2.5 rounded-lg border border-border bg-elevated/35 p-3.5',
+            className,
+          )}
+        >
         {/* Header Row */}
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
@@ -536,10 +617,11 @@ export function StyleReferencePicker({
                   </div>
                 </div>
               )
-            })}
-          </div>
-        )}
-      </div>
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Layer 2: Expanded Gallery Modal (z-[60]) */}
       {galleryOpen &&

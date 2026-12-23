@@ -1,5 +1,5 @@
-import React from "react";
-import { AbsoluteFill, Img } from "remotion";
+import React, { useEffect } from "react";
+import { AbsoluteFill, Img, cancelRender, getRemotionEnvironment } from "remotion";
 import { BranchLogoLockup } from "../shared/BranchLogoLockup";
 import {
   CAVEAT_FONT_STACK,
@@ -148,50 +148,384 @@ function getSubheadlineFontSize(len: number, widthPct: number): number {
   return 20;
 }
 
+interface HeadlineTiers {
+  leadLine: string;
+  focusLine: string;
+  tailLine: string;
+}
+
+function splitHeadlineTiers(text: string): HeadlineTiers {
+  const normalized = text.trim();
+  if (!normalized) {
+    return { leadLine: "", focusLine: "", tailLine: "" };
+  }
+
+  // Kullanıcı elle satır kırılımı verdiyse koru
+  const explicitLines = normalized
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (explicitLines.length >= 3) {
+    return {
+      leadLine: explicitLines[0],
+      focusLine: explicitLines[1],
+      tailLine: explicitLines.slice(2).join(" "),
+    };
+  }
+  if (explicitLines.length === 2) {
+    return {
+      leadLine: explicitLines[0],
+      focusLine: explicitLines[1],
+      tailLine: "",
+    };
+  }
+
+  const words = normalized.split(/\s+/).filter(Boolean);
+  if (words.length <= 1) {
+    return { leadLine: "", focusLine: normalized, tailLine: "" };
+  }
+  if (words.length === 2) {
+    return { leadLine: words[0], focusLine: words[1], tailLine: "" };
+  }
+  if (words.length === 3) {
+    return {
+      leadLine: words[0],
+      focusLine: words.slice(1).join(" "),
+      tailLine: "",
+    };
+  }
+  if (words.length <= 5) {
+    return {
+      leadLine: words.slice(0, 2).join(" "),
+      focusLine: words.slice(2).join(" "),
+      tailLine: "",
+    };
+  }
+  // 6+ kelime: 3 ritmik katman (hafif giriş + ana vurgu kancası + kısa kapanış)
+  const leadCount = 2;
+  const focusEnd = Math.min(words.length - 1, leadCount + 3);
+  return {
+    leadLine: words.slice(0, leadCount).join(" "),
+    focusLine: words.slice(leadCount, focusEnd).join(" "),
+    tailLine: words.slice(focusEnd).join(" "),
+  };
+}
+
+function getTierFlexAlign(
+  align: FreeLayoutSpec["text_box"]["align"],
+): React.CSSProperties["alignItems"] {
+  if (align === "center") return "center";
+  if (align === "right") return "flex-end";
+  return "flex-start";
+}
+
 function renderAccentHeadline(
   text: string,
   leadColor: string,
   accentColor: string,
+  options: {
+    fontSize: number;
+    align: FreeLayoutSpec["text_box"]["align"];
+    isEditorial: boolean;
+    isPoster: boolean;
+    leadFontFamily: string;
+    focusFontFamily: string;
+    textShadow: string;
+  },
 ): React.ReactNode {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-  if (words.length < 2) {
-    return <span style={{ color: leadColor }}>{text}</span>;
-  }
-  const accentCount = words.length >= 4 ? 2 : 1;
-  const lead = words.slice(0, words.length - accentCount).join(" ");
-  const tail = words.slice(words.length - accentCount).join(" ");
+  const { leadLine, focusLine, tailLine } = splitHeadlineTiers(text);
+  const {
+    fontSize,
+    align,
+    isEditorial,
+    isPoster,
+    leadFontFamily,
+    focusFontFamily,
+    textShadow,
+  } = options;
+
+  const leadSize = Math.max(26, Math.round(fontSize * 0.56));
+  const focusSize = Math.round(fontSize * 1.04);
+  const tailSize = Math.max(30, Math.round(fontSize * 0.72));
+
   return (
-    <>
-      <span style={{ color: leadColor }}>{lead}</span>{" "}
-      <span style={{ color: accentColor }}>{tail}</span>
-    </>
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        alignItems: getTierFlexAlign(align),
+        gap: isEditorial ? 4 : 6,
+        width: "100%",
+      }}
+    >
+      {leadLine ? (
+        <span
+          style={{
+            display: "block",
+            color: leadColor,
+            fontFamily: leadFontFamily,
+            fontSize: leadSize,
+            fontWeight: isEditorial ? 600 : 400,
+            lineHeight: 1.16,
+            letterSpacing: isEditorial ? "0.01em" : "0.06em",
+            textTransform: isEditorial ? "none" : "uppercase",
+            opacity: 0.94,
+            textShadow,
+          }}
+        >
+          {leadLine}
+        </span>
+      ) : null}
+
+      {focusLine ? (
+        <span
+          style={{
+            display: "block",
+            color: tailLine ? leadColor : accentColor,
+            fontFamily: focusFontFamily,
+            fontSize: focusSize,
+            fontWeight: isPoster || isEditorial ? 700 : 900,
+            lineHeight: isEditorial ? 1.08 : 1.01,
+            letterSpacing: isPoster ? "0.015em" : "-0.03em",
+            textTransform: isEditorial ? "none" : "uppercase",
+            textShadow,
+          }}
+        >
+          {focusLine}
+        </span>
+      ) : null}
+
+      {tailLine ? (
+        <span
+          style={{
+            display: "block",
+            color: accentColor,
+            fontFamily: focusFontFamily,
+            fontSize: tailSize,
+            fontWeight: isPoster || isEditorial ? 700 : 800,
+            lineHeight: 1.08,
+            letterSpacing: isPoster ? "0.015em" : "-0.02em",
+            textTransform: isEditorial ? "none" : "uppercase",
+            textShadow,
+          }}
+        >
+          {tailLine}
+        </span>
+      ) : null}
+    </div>
   );
 }
 
 function renderHighlightedHeadline(
   text: string,
   highlight: Exclude<HeadlineHighlight, "none">,
+  options: {
+    leadColor: string;
+    fontSize: number;
+    align: FreeLayoutSpec["text_box"]["align"];
+    isEditorial: boolean;
+    isPoster: boolean;
+    leadFontFamily: string;
+    focusFontFamily: string;
+    leadShadow: string;
+  },
 ): React.ReactNode {
   const isRed = highlight === "red_strip";
   const backgroundColor = isRed ? "#E30613" : "#FFDE00";
   const color = isRed ? "#FFFFFF" : "#001CA8";
+  const { leadLine, focusLine, tailLine } = splitHeadlineTiers(text);
+  const {
+    leadColor,
+    fontSize,
+    align,
+    isEditorial,
+    isPoster,
+    leadFontFamily,
+    focusFontFamily,
+    leadShadow,
+  } = options;
+
+  const leadSize = Math.max(26, Math.round(fontSize * 0.56));
+  const focusSize = Math.round(fontSize * 1.0);
+  const tailSize = Math.max(30, Math.round(fontSize * 0.72));
+
   return (
-    <span
+    <div
       style={{
-        display: "inline",
-        backgroundColor,
-        color,
-        padding: "6px 18px",
-        borderRadius: 4,
-        boxDecorationBreak: "clone",
-        WebkitBoxDecorationBreak: "clone",
-        boxShadow: "0 6px 20px rgba(0, 4, 24, 0.28)",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: getTierFlexAlign(align),
+        gap: 10,
+        width: "100%",
       }}
     >
-      {text}
-    </span>
+      {leadLine ? (
+        <span
+          style={{
+            display: "block",
+            color: leadColor,
+            fontFamily: leadFontFamily,
+            fontSize: leadSize,
+            fontWeight: isEditorial ? 600 : 400,
+            lineHeight: 1.15,
+            letterSpacing: isEditorial ? "0.01em" : "0.06em",
+            textTransform: isEditorial ? "none" : "uppercase",
+            opacity: 0.96,
+            textShadow: leadShadow,
+          }}
+        >
+          {leadLine}
+        </span>
+      ) : null}
+
+      {focusLine ? (
+        <span
+          style={{
+            display: "inline-block",
+            backgroundColor,
+            color,
+            fontFamily: focusFontFamily,
+            fontSize: focusSize,
+            fontWeight: isPoster || isEditorial ? 700 : 900,
+            lineHeight: 1.06,
+            letterSpacing: isPoster ? "0.015em" : "-0.025em",
+            textTransform: isEditorial ? "none" : "uppercase",
+            padding: "8px 22px 10px 22px",
+            borderRadius: 4,
+            transform: "rotate(-1.2deg)",
+            transformOrigin:
+              align === "right"
+                ? "right center"
+                : align === "center"
+                  ? "center center"
+                  : "left center",
+            boxShadow: "0 8px 22px rgba(0, 8, 42, 0.30)",
+            maxWidth: "100%",
+            boxSizing: "border-box",
+          }}
+        >
+          {focusLine}
+        </span>
+      ) : null}
+
+      {tailLine ? (
+        <span
+          style={{
+            display: "block",
+            color: leadColor,
+            fontFamily: focusFontFamily,
+            fontSize: tailSize,
+            fontWeight: isPoster || isEditorial ? 700 : 800,
+            lineHeight: 1.1,
+            letterSpacing: isPoster ? "0.01em" : "-0.02em",
+            textTransform: isEditorial ? "none" : "uppercase",
+            textShadow: leadShadow,
+            marginTop: 2,
+          }}
+        >
+          {tailLine}
+        </span>
+      ) : null}
+    </div>
   );
 }
+
+const AgencyEditorialAccentBar: React.FC<{
+  align: FreeLayoutSpec["text_box"]["align"];
+  isDarkText: boolean;
+  accentColor: string;
+  showPointerArrow: boolean;
+}> = ({ align, isDarkText, accentColor, showPointerArrow }) => {
+  const strokePrimary = isDarkText ? "#E30613" : accentColor || "#FFDE00";
+  const strokeSecondary = isDarkText ? "#001CA8" : "#FFFFFF";
+  const justifyContent =
+    align === "center"
+      ? "center"
+      : align === "right"
+        ? "flex-end"
+        : "flex-start";
+
+  return (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent,
+        gap: 10,
+        width: "100%",
+        marginTop: -2,
+        marginBottom: -2,
+        pointerEvents: "none",
+      }}
+    >
+      {/* İnce el çizimi stilinde ajans vurgu çizgisi */}
+      <svg
+        width="88"
+        height="14"
+        viewBox="0 0 88 14"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <path
+          d="M2 10.5C22 5.5 54 3.5 85 6.5"
+          stroke={strokePrimary}
+          strokeWidth="4"
+          strokeLinecap="round"
+        />
+        <path
+          d="M12 12.2C32 9.4 58 8.8 76 10.2"
+          stroke={strokeSecondary}
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeOpacity="0.72"
+        />
+      </svg>
+
+      {/* Minimal 4 uçlu parıltı yıldızı */}
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 16 16"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <path
+          d="M8 0.8L9.7 6.3L15.2 8L9.7 9.7L8 15.2L6.3 9.7L0.8 8L6.3 6.3L8 0.8Z"
+          fill={strokePrimary}
+        />
+      </svg>
+
+      {/* Başlıktan alt mesaja zarif yön oku */}
+      {showPointerArrow ? (
+        <svg
+          width="24"
+          height="18"
+          viewBox="0 0 24 18"
+          fill="none"
+          xmlns="http://www.w3.org/2000/svg"
+          style={{
+            transform: align === "right" ? "scaleX(-1)" : undefined,
+            opacity: 0.9,
+          }}
+        >
+          <path
+            d="M3 3C11 3 16 6.5 17.5 14"
+            stroke={strokeSecondary}
+            strokeWidth="2.2"
+            strokeLinecap="round"
+          />
+          <path
+            d="M12.5 11.2L17.8 14.8L21 9.5"
+            stroke={strokeSecondary}
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      ) : null}
+    </div>
+  );
+};
 
 const NON_CARD_LIST_SHARED_KEYS = new Set([
   "engine_mode",
@@ -383,6 +717,18 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
     getStringParam(shared_params, "background_asset_path");
   const baseImageSrc = useResolvedAssetSrc(rawBgPath || undefined);
   const cropStyle = computePhotoCropStyle(overrides);
+  const isRendering = getRemotionEnvironment().isRendering;
+
+  useEffect(() => {
+    if (isRendering && !isStructuredCard && !baseImageSrc) {
+      cancelRender(
+        new Error(
+          `AgencyPosterPost: Arka plan/afiş görseli eksik (mod: ${agencyMode}). ` +
+            "Düz lacivert ekranla sessiz render engellendi.",
+        ),
+      );
+    }
+  }, [isRendering, isStructuredCard, baseImageSrc, agencyMode]);
 
   // Tipografi
   const fontPreset = resolveFontPreset(overrides);
@@ -586,6 +932,15 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
         {baseImageSrc ? (
           <Img
             src={baseImageSrc}
+            onError={() => {
+              if (isRendering && !isStructuredCard) {
+                cancelRender(
+                  new Error(
+                    `AgencyPosterPost: Arka plan/afiş görseli yüklenemedi (${rawBgPath}).`,
+                  ),
+                );
+              }
+            }}
             style={{
               width: "100%",
               height: "100%",
@@ -677,29 +1032,57 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
                 textAlign: freeLayout.text_box.align,
                 fontFamily: headlineFontFamily,
                 fontSize: headlineFontSize,
-                fontWeight: fontPreset === "editorial" ? 700 : 800,
+                fontWeight: fontPreset === "editorial" ? 700 : 900,
                 lineHeight: headlineLineHeight,
-                letterSpacing: fontPreset === "poster" ? "0.01em" : "-0.02em",
+                letterSpacing: fontPreset === "poster" ? "0.015em" : "-0.025em",
                 textTransform: fontPreset === "editorial" ? "none" : "uppercase",
-                textShadow:
-                  headlineHighlight !== "none"
-                    ? "none"
-                    : isDarkTextColor
-                      ? "0 1px 12px rgba(255, 255, 255, 0.35)"
-                      : "0 4px 22px rgba(0, 4, 24, 0.46)",
                 overflowWrap: "break-word",
                 wordBreak: "normal",
                 boxSizing: "border-box",
               }}
             >
               {headlineHighlight !== "none"
-                ? renderHighlightedHeadline(headline, headlineHighlight)
+                ? renderHighlightedHeadline(headline, headlineHighlight, {
+                    leadColor: freeLayout.palette.text_color,
+                    fontSize: headlineFontSize,
+                    align: freeLayout.text_box.align,
+                    isEditorial: fontPreset === "editorial",
+                    isPoster: fontPreset === "poster",
+                    leadFontFamily:
+                      fontPreset === "editorial" ? CAVEAT_FONT_STACK : LOCAL_FONT_STACK,
+                    focusFontFamily: headlineFontFamily,
+                    leadShadow: isDarkTextColor
+                      ? "0 1px 10px rgba(255, 255, 255, 0.35)"
+                      : "0 3px 16px rgba(0, 4, 24, 0.45)",
+                  })
                 : renderAccentHeadline(
                     headline,
                     freeLayout.palette.text_color,
                     freeLayout.palette.accent_color,
+                    {
+                      fontSize: headlineFontSize,
+                      align: freeLayout.text_box.align,
+                      isEditorial: fontPreset === "editorial",
+                      isPoster: fontPreset === "poster",
+                      leadFontFamily:
+                        fontPreset === "editorial" ? CAVEAT_FONT_STACK : LOCAL_FONT_STACK,
+                      focusFontFamily: headlineFontFamily,
+                      textShadow: isDarkTextColor
+                        ? "0 1px 12px rgba(255, 255, 255, 0.35)"
+                        : "0 4px 22px rgba(0, 4, 24, 0.46)",
+                    },
                   )}
             </div>
+          ) : null}
+
+          {/* Minimal Ajans Grafik Aksanı — Yalnızca Mod A (vision_layout), ai_full_art & structured_card'a sızmaz */}
+          {!isStructuredCard && agencyMode === "vision_layout" && headline ? (
+            <AgencyEditorialAccentBar
+              align={freeLayout.text_box.align}
+              isDarkText={isDarkTextColor}
+              accentColor={freeLayout.palette.accent_color}
+              showPointerArrow={Boolean(subheadline)}
+            />
           ) : null}
 
           {subheadline ? (

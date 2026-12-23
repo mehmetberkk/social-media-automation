@@ -375,8 +375,9 @@ def _enforce_brand_palette_and_scrim(
         "scrim": dict(spec.get("scrim") or {}),
     }
 
-    brand_navy = _safe_hex_color(primary_color, BRAND_NAVY)
-    brand_yellow = _safe_hex_color(secondary_color, BRAND_YELLOW)
+    # Renk kilidi açıkken şube renkleri (örn. Tailwind #1E3A8A/#F59E0B) kurumsal DNA paletini ezemez.
+    brand_navy = BRAND_NAVY if lock_brand_palette else _safe_hex_color(primary_color, BRAND_NAVY)
+    brand_yellow = BRAND_YELLOW if lock_brand_palette else _safe_hex_color(secondary_color, BRAND_YELLOW)
     brand_red = BRAND_RED
 
     luma_mean = 90.0
@@ -701,8 +702,8 @@ def analyze_image_for_layout(
             secondary_color=secondary_color,
         )
 
-    brand_navy = _safe_hex_color(primary_color, BRAND_NAVY)
-    brand_yellow = _safe_hex_color(secondary_color, BRAND_YELLOW)
+    brand_navy = BRAND_NAVY if lock_brand_palette else _safe_hex_color(primary_color, BRAND_NAVY)
+    brand_yellow = BRAND_YELLOW if lock_brand_palette else _safe_hex_color(secondary_color, BRAND_YELLOW)
     palette_prompt_rule = (
         "4) KURUMSAL MARKA RENK PALETİ KİLİDİ (ZORUNLU): Rastgele turuncu, kiremit, terrakota, şeftali veya bej tonları ASLA kullanma!\n"
         f"   - Koyu/sinematik zeminde text_color='{BRAND_WHITE}', accent_color='{brand_yellow}' (veya '{BRAND_RED}'), badge_bg='{BRAND_RED}', badge_text='{BRAND_WHITE}', scrim.color='{brand_navy}'.\n"
@@ -743,8 +744,10 @@ def analyze_image_for_layout(
             "metin yönüne göre 'top'|'bottom'|'left'|'right'|'radial' ve opacity=0.42..0.58 uygulanmalıdır.\n"
             "6) reasoning_tr: Görsel akış ve renk uyumu kararını açıklayan kısa Türkçe sanat yönetmeni notu."
         )
+        from app.config import DEFAULT_GEMINI_TEXT_MODEL
+
         response = active_client.models.generate_content(
-            model=(active.gemini_text_model or "gemini-3.5-flash").strip(),
+            model=(active.gemini_text_model or DEFAULT_GEMINI_TEXT_MODEL).strip(),
             contents=[
                 types.Part.from_bytes(data=path.read_bytes(), mime_type=mime_type),
                 prompt,

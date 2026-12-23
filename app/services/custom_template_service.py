@@ -9,13 +9,13 @@ import re
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps, ImageStat, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app import config as app_config
@@ -98,10 +98,199 @@ _DESIGN_CONFIG_FIELD_NAMES: frozenset[str] = frozenset(
 )
 
 _TR_LOWER_MAP = str.maketrans({"İ": "i", "I": "ı"})
+_TR_FOLD_ASCII_MAP = str.maketrans(
+    {
+        "ç": "c",
+        "Ç": "c",
+        "ğ": "g",
+        "Ğ": "g",
+        "ı": "i",
+        "İ": "i",
+        "I": "i",
+        "ö": "o",
+        "Ö": "o",
+        "ş": "s",
+        "Ş": "s",
+        "ü": "u",
+        "Ü": "u",
+    }
+)
+_REFERENCE_LABEL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "final",
+        "kurs",
+        "egitim",
+        "kurumlari",
+        "ogrenci",
+        "ogrenciler",
+        "sinav",
+        "sinavi",
+        "mavi",
+        "elektrik",
+        "kraliyet",
+        "beyaz",
+        "zemin",
+        "defter",
+        "kolaj",
+        "kirmizi",
+        "sari",
+        "doodle",
+        "duyuru",
+        "kampanya",
+        "bursluluk",
+        "kayit",
+        "rehberlik",
+        "takvim",
+        "takvimi",
+        "basari",
+        "tercih",
+        "gunu",
+        "bayrami",
+        "yeni",
+        "donem",
+        "afis",
+        "poster",
+        "banner",
+        "kart",
+        "ozel",
+        "enerji",
+        "derin",
+        "vurgu",
+        "yirtik",
+        "kagit",
+        "royal",
+        "blue",
+        "white",
+        "notebook",
+        "collage",
+        "yellow",
+        "announcement",
+        "special",
+    }
+)
 
 
 def _tr_lower(text: str) -> str:
     return str(text or "").translate(_TR_LOWER_MAP).lower()
+
+
+def _tokenize_folded_words(text: str) -> set[str]:
+    folded = str(text or "").translate(_TR_FOLD_ASCII_MAP).lower()
+    return {tok for tok in re.findall(r"[a-z0-9]{4,}", folded)}
+
+
+def _extract_distinctive_ref_tokens(
+    ref_items: Sequence[Mapping[str, Any]],
+    *,
+    brief_tr: str,
+    name: str,
+) -> list[set[str]]:
+    """Her referansın kullanıcı brief'inde geçmeyen ayırt edici etiket/dosya kelimelerini çıkarır."""
+    user_tokens = _tokenize_folded_words(f"{name} {brief_tr}")
+    per_ref_tokens: list[set[str]] = []
+    for item in ref_items:
+        raw_label = str(item.get("label") or "")
+        raw_stem = Path(str(item.get("filename") or "")).stem
+        tokens = (_tokenize_folded_words(raw_label) | _tokenize_folded_words(raw_stem))
+        distinctive = tokens - _REFERENCE_LABEL_STOPWORDS - user_tokens
+        if distinctive:
+            per_ref_tokens.append(distinctive)
+    return per_ref_tokens
+
+
+def _has_reference_text_leak(
+    candidate_text: str,
+    per_ref_tokens: Sequence[set[str]],
+) -> bool:
+    if not candidate_text or not per_ref_tokens:
+        return False
+    cand_tokens = _tokenize_folded_words(candidate_text)
+    if not cand_tokens:
+        return False
+    for ref_tokens in per_ref_tokens:
+        overlap = cand_tokens & ref_tokens
+        if not overlap:
+            continue
+        if len(overlap) >= 2:
+            return True
+        if len(ref_tokens) >= 2 and (len(overlap) / len(ref_tokens)) >= 0.5 and (len(overlap) / len(cand_tokens)) >= 0.5:
+            return True
+        if len(cand_tokens) <= 2 and len(overlap) >= 1 and (len(overlap) / len(cand_tokens)) >= 0.5:
+            return True
+    return False
+
+
+def _guard_reference_cloning(
+    decoded: dict[str, Any],
+    *,
+    ref_items: Sequence[Mapping[str, Any]],
+    brief_tr: str,
+    name: str,
+) -> dict[str, Any]:
+    """Referans etiketiyle yüksek metin örtüşmesi (klonlama) varsa örnek metinleri brief'ten özgünleştirir."""
+    if not ref_items:
+        return decoded
+    per_ref_tokens = _extract_distinctive_ref_tokens(
+        ref_items,
+        brief_tr=brief_tr,
+        name=name,
+    )
+    if not per_ref_tokens:
+        return decoded
+
+    guarded = copy.deepcopy(decoded)
+    fields = guarded.get("fields")
+    samples = guarded.get("sample_values")
+    if not isinstance(samples, dict):
+        samples = {}
+        guarded["sample_values"] = samples
+
+    field_type_by_name: dict[str, str] = {}
+    if isinstance(fields, list):
+        for field in fields:
+            if not isinstance(field, dict):
+                continue
+            fname = str(field.get("name") or "")
+            ftype = str(field.get("type") or "text")
+            field_type_by_name[fname] = ftype
+            default_val = field.get("default")
+            if isinstance(default_val, str) and _has_reference_text_leak(default_val, per_ref_tokens):
+                field["default"] = (
+                    brief_tr[:180]
+                    if ftype == "textarea"
+                    else name[:80]
+                )
+            placeholder_val = field.get("placeholder")
+            if isinstance(placeholder_val, str) and _has_reference_text_leak(placeholder_val, per_ref_tokens):
+                field["placeholder"] = f"Örn: {name[:60]}"
+
+    for key, val in list(samples.items()):
+        if isinstance(val, str) and _has_reference_text_leak(val, per_ref_tokens):
+            ftype = field_type_by_name.get(str(key), "text")
+            samples[key] = brief_tr[:180] if ftype == "textarea" else name[:80]
+        elif isinstance(val, list):
+            cleaned_list = [
+                item for item in val
+                if not (isinstance(item, str) and _has_reference_text_leak(item, per_ref_tokens))
+            ]
+            if len(cleaned_list) != len(val):
+                samples[key] = cleaned_list or [name[:80]]
+
+    art_tr = str(guarded.get("art_direction_tr") or "").strip()
+    if art_tr and _has_reference_text_leak(art_tr, per_ref_tokens):
+        guarded["art_direction_tr"] = (
+            f"Özgün kompozisyon ({brief_tr}) — Referanstan yalnızca renk paleti, ışık enerjisi ve grafik dili alınır; alt %14 logo alanı temiz bırakılır."
+        )[:1200]
+
+    art_en = str(guarded.get("art_direction_en") or "").strip()
+    anti_clone_en = (
+        "100% original scene and typography derived solely from the user's brief; "
+        "NEVER copy faces, poses, objects, or old text from style references."
+    )
+    if anti_clone_en.lower() not in art_en.lower():
+        guarded["art_direction_en"] = f"{art_en} {anti_clone_en}".strip()[:1200]
+
+    return guarded
 
 
 class CustomTemplateError(Exception):
@@ -864,7 +1053,7 @@ def _design_with_gemini(
     from google.genai import types
 
     active_client = client or google_ai_service.create_genai_client(settings)
-    text_model = (settings.gemini_text_model or "gemini-2.5-flash").strip()
+    text_model = (settings.gemini_text_model or app_config.DEFAULT_GEMINI_TEXT_MODEL).strip()
 
     brand_dna = art_direction_service.load_brand_dna(templates_dir=templates_dir)
     brand_dna_summary = (
@@ -891,6 +1080,14 @@ def _design_with_gemini(
     allowed_modes = (
         sorted(_REELS_ENGINE_MODES) if fmt == "REELS" else sorted(_POST_ENGINE_MODES)
     )
+    anti_clone_instruction = (
+        "REFERANS KLONLAMA YASAĞI (KESİN KURAL): Ekli stil referansı görselleri YALNIZCA "
+        "renk paleti, ışık enerjisi, vurgu şeridi ve grafik işçiliği (doodle/kolaj ruhu) ilhamı içindir. "
+        "Referans afişlerdeki eski başlıkları, sloganları, alt metinleri, cümleleri, kişileri/yüzleri, "
+        "pozları, kıyafetleri ve birebir sahne objelerini ASLA `fields`, `sample_values`, `art_direction_tr` "
+        "veya `art_direction_en` içine kopyalama. Tüm form alanlarını, örnek metinleri ve görsel sahne "
+        "kurgusunu %100 kullanıcının `brief_tr` ve `template_name` girdisinden sıfırdan özgün tasarla. "
+    )
     system_instruction = (
         "Sen Final VIP Eğitim Kurumları için sosyal medya şablon mimarısın. "
         "Görevin kullanıcının Türkçe tarifinden yapılandırılmış `CustomTemplateRecipe` JSON üretmektir. "
@@ -898,6 +1095,7 @@ def _design_with_gemini(
         "Sabit marka alanları (display_name, phone, phone_primary, logo_path, primary_color, secondary_color, "
         "address, application_url, brand_tagline vb.) ASLA `fields` içine konulmaz; bunlar SQLite'tan gelir. "
         "Desteklenen alan tipleri: text, textarea, list, number, date. "
+        f"{anti_clone_instruction}"
         f"Marka Görsel DNA kuralı: {brand_dna_summary}. "
         "Yalnızca geçerli JSON döndür."
     )
@@ -971,6 +1169,13 @@ def _design_with_gemini(
     if current_recipe is None:
         decoded["lock_brand_palette"] = lock_brand_palette
         decoded["footer_style"] = footer_style
+
+    decoded = _guard_reference_cloning(
+        decoded,
+        ref_items=ref_items,
+        brief_tr=brief_tr,
+        name=name,
+    )
 
     return CustomTemplateRecipe.model_validate(decoded)
 
@@ -1309,6 +1514,16 @@ def _extract_proof_copy(
             headline_text = raw.strip()
             break
 
+    headline_parts: list[str] = []
+    if not headline_text:
+        for field in recipe.fields:
+            if field.type == "text" and "headline" in field.name:
+                val = merged.get(field.name)
+                if val is not None and str(val).strip():
+                    headline_parts.append(str(val).strip())
+        if headline_parts:
+            headline_text = " ".join(headline_parts)
+
     for field in recipe.fields:
         val = merged.get(field.name)
         if val is None:
@@ -1320,9 +1535,13 @@ def _extract_proof_copy(
                 list_items.extend(line.strip() for line in val.splitlines() if line.strip())
         elif not headline_text and field.type == "text" and str(val).strip():
             headline_text = str(val).strip()
-        elif not subtext_text and field.type in ("textarea", "text") and str(val).strip():
+        elif not subtext_text and field.type == "textarea" and str(val).strip():
             cand = str(val).strip()
             if cand != headline_text:
+                subtext_text = cand
+        elif not subtext_text and field.type == "text" and str(val).strip():
+            cand = str(val).strip()
+            if cand != headline_text and cand not in headline_parts:
                 subtext_text = cand
 
     for extra_key in ("bullet_list", "rows"):
@@ -1341,11 +1560,204 @@ def _extract_proof_copy(
     return headline_text, subtext_text, list_items[:6]
 
 
+_LIGHT_ART_PRESETS: frozenset[str] = frozenset(
+    {"white_notebook_collage", "special_day", "paper_collage"}
+)
+
+
 def _is_light_recipe_background(recipe: CustomTemplateRecipe) -> bool:
     return (
-        recipe.art_preset == "white_notebook_collage"
+        recipe.art_preset in _LIGHT_ART_PRESETS
         or (recipe.format == "REELS" and recipe.overlay_defaults.theme_variant == "light")
     )
+
+
+def detect_light_footer_background(
+    img: Image.Image | None,
+    recipe: CustomTemplateRecipe,
+) -> bool:
+    """Alt %14 imza bandının gerçek ortalama piksel parlaklığı (luma) ve `art_preset` ile açık/koyu zemini çözer."""
+    preset_light = _is_light_recipe_background(recipe)
+    if img is None:
+        return preset_light
+    try:
+        width, height = img.size
+        if width <= 0 or height <= 0:
+            return preset_light
+        left = int(width * 0.08)
+        right = max(left + 1, int(width * 0.92))
+        top = int(height * 0.86)
+        bottom = max(top + 1, height)
+        footer_gray = img.crop((left, top, right, bottom)).convert("L")
+        mean_luma = float(ImageStat.Stat(footer_gray).mean[0])
+        if mean_luma >= 145.0:
+            return True
+        if mean_luma <= 115.0:
+            return False
+        return preset_light
+    except Exception:
+        return preset_light
+
+
+def _render_remotion_proof_image(
+    raw_img: Image.Image | None,
+    recipe: CustomTemplateRecipe,
+    *,
+    name: str,
+    sample_values: Mapping[str, Any],
+    branch: BranchAccount,
+    is_light_bg: bool,
+    settings: Settings | None = None,
+    renderer: Any | None = None,
+    custom_previews_dir: Path | None = None,
+    base_dir: Path | None = None,
+) -> Image.Image | None:
+    """Canlı modda (`llm_provider=='gemini'`) Post provalarını gerçek Remotion `AgencyPosterPost` ile üretir.
+
+    Remotion çalışamazsa `None` döner ve çağıran dinamik açık/koyu Pillow kompozitine güvenli düşer.
+    """
+    active_settings = settings or get_settings()
+    if active_settings.llm_provider != "gemini" or recipe.format != "POST":
+        return None
+
+    from app.db.models import ConceptTemplateRecord, ContentJob, JobStatus
+    from app.services import vision_layout_service
+    from app.services.render_worker import RemotionRenderer
+    from app.services.variation_agent import build_brand_props
+
+    active_renderer = renderer
+    if active_renderer is None or not getattr(active_renderer, "produces_real_media", False):
+        resolved_base = Path(base_dir) if base_dir is not None else Path(app_config.BASE_DIR)
+        active_renderer = RemotionRenderer(
+            renderer_dir=app_config.RENDERER_DIR,
+            base_dir=resolved_base,
+        )
+
+    headline_text, subtext_text, list_items = _extract_proof_copy(recipe, sample_values, name)
+    now = datetime.now(timezone.utc)
+    proof_code = slugify_custom_code(name)
+    manifest = build_manifest_from_recipe(
+        code=proof_code,
+        name=name,
+        recipe=recipe,
+        brief_tr=recipe.art_direction_tr or name,
+        activate_immediately=True,
+    )
+    tpl_record = ConceptTemplateRecord(
+        id=0,
+        code=proof_code,
+        name=name,
+        version="1.0.0",
+        media_type=MediaType.POST,
+        width=1080,
+        height=1350,
+        duration_seconds=0.0,
+        fps=30,
+        manifest=manifest.model_dump(mode="json"),
+        manifest_path=None,
+        origin="custom",
+        recipe=recipe.model_dump(mode="json"),
+        render_engine="AgencyPosterPost",
+        brief_tr=recipe.art_direction_tr or name,
+        is_active=True,
+        overflow_validated=True,
+        visual_approved=True,
+        created_at=now,
+        updated_at=now,
+    )
+    dummy_job = ContentJob(
+        id=0,
+        batch_id=0,
+        branch_id=branch.id or 0,
+        status=JobStatus.METIN_HAZIR,
+        text_fields={"headline": headline_text, "subheadline": subtext_text},
+        created_at=now,
+        updated_at=now,
+    )
+
+    tmp_dir_root = _resolve_custom_previews_root(custom_previews_dir)
+    tmp_dir_root.mkdir(parents=True, exist_ok=True)
+    tmp_raw_path: Path | None = None
+    tmp_out_path: Path | None = None
+    try:
+        bg_path_str: str | None = None
+        free_layout: dict[str, Any] | None = None
+        if raw_img is not None:
+            with tempfile.NamedTemporaryFile(
+                dir=tmp_dir_root,
+                prefix=".remotion_proof_raw_",
+                suffix=".png",
+                delete=False,
+            ) as tmp_raw:
+                tmp_raw_path = Path(tmp_raw.name)
+                raw_img.convert("RGB").save(tmp_raw, format="PNG")
+            bg_path_str = str(tmp_raw_path)
+            if recipe.engine_mode == "vision_layout":
+                free_layout = vision_layout_service.analyze_image_for_layout(
+                    tmp_raw_path,
+                    headline=headline_text,
+                    subtext=subtext_text,
+                    lock_brand_palette=recipe.lock_brand_palette,
+                    primary_color=branch.primary_color,
+                    secondary_color=branch.secondary_color,
+                    settings=active_settings,
+                )
+
+        shared_params: dict[str, Any] = {
+            **dict(recipe.sample_values),
+            **dict(sample_values),
+            "engine_mode": recipe.engine_mode,
+            "agency_mode": "ai_full_art" if recipe.engine_mode == "ai_full_art" else "vision_layout",
+            "headline_highlight": recipe.headline_highlight,
+            "footer_style": recipe.footer_style,
+            "lock_brand_palette": recipe.lock_brand_palette,
+            "art_preset": recipe.art_preset,
+            "background_tone": "light" if is_light_bg else "navy",
+        }
+        if list_items:
+            shared_params.setdefault("bullet_list", list_items)
+
+        layout_overrides: dict[str, Any] = {
+            "version": 1,
+            "engineMode": recipe.engine_mode,
+            "agencyMode": "ai_full_art" if recipe.engine_mode == "ai_full_art" else "vision_layout",
+            "headlineHighlight": recipe.headline_highlight,
+            "artPreset": recipe.art_preset,
+            "footerStyle": recipe.footer_style,
+            "logoTone": "dark" if is_light_bg else "light",
+            "showTextOverlay": recipe.engine_mode != "ai_full_art",
+        }
+        if free_layout is not None:
+            layout_overrides["freeLayout"] = free_layout
+
+        props: dict[str, Any] = {
+            "shared_params": shared_params,
+            "text_fields": {"headline": headline_text, "subheadline": subtext_text},
+            "brand_props": build_brand_props(branch, shared_params=shared_params),
+            "layout_overrides": layout_overrides,
+        }
+        if bg_path_str:
+            props["background_image"] = bg_path_str
+
+        tmp_out_path = tmp_dir_root / f".remotion_proof_out_{uuid.uuid4().hex[:10]}.jpg"
+        active_renderer.render_still_frame(
+            job=dummy_job,
+            template=tpl_record,
+            props=props,
+            output_path=tmp_out_path,
+            frame=0,
+        )
+        if not tmp_out_path.is_file() or tmp_out_path.stat().st_size == 0:
+            return None
+        with Image.open(tmp_out_path) as rendered:
+            return rendered.convert("RGB").copy()
+    except Exception:
+        return None
+    finally:
+        if tmp_raw_path is not None and tmp_raw_path.exists():
+            tmp_raw_path.unlink(missing_ok=True)
+        if tmp_out_path is not None and tmp_out_path.exists():
+            tmp_out_path.unlink(missing_ok=True)
 
 
 def _composite_branch_footer(
@@ -1605,7 +2017,11 @@ def _composite_recipe_preview(
     base_dir: Path | None = None,
 ) -> Image.Image:
     """Ham görsel üzerine (`vision_layout` metni +) sabit alt şube imzasını basar."""
-    light_flag = _is_light_recipe_background(recipe) if is_light_bg is None else is_light_bg
+    light_flag = (
+        detect_light_footer_background(raw_img, recipe)
+        if is_light_bg is None
+        else is_light_bg
+    )
     working = raw_img.convert("RGB")
     if recipe.engine_mode == "vision_layout":
         working = _composite_vision_text_overlay(
@@ -1877,7 +2293,7 @@ def _composite_live_ai_proof(
     branch: BranchAccount,
     base_dir: Path | None = None,
 ) -> tuple[bytes, int, int]:
-    """Canlı AI görselini 1080×1350 profiline oturtup alt %14 imza bandıyla birleştirir."""
+    """Canlı AI görselini 1080×1350 profiline oturtup dinamik açık/koyu alt %14 imza bandıyla birleştirir."""
     with Image.open(BytesIO(raw_png_bytes)) as src_img:
         canvas = ImageOps.fit(
             src_img.convert("RGB"),
@@ -1885,13 +2301,14 @@ def _composite_live_ai_proof(
             method=Image.Resampling.LANCZOS,
         )
 
+    detected_light = detect_light_footer_background(canvas, recipe)
     composited = _composite_recipe_preview(
         canvas,
         recipe,
         name=name,
         sample_values=sample_values,
         branch=branch,
-        is_light_bg=False,
+        is_light_bg=detected_light,
         base_dir=base_dir,
     )
     return _encode_jpeg_bytes(composited), 1080, 1350
@@ -1947,6 +2364,7 @@ def generate_recipe_proof_preview(
     conn: sqlite3.Connection | None = None,
     settings: Settings | None = None,
     client: Any | None = None,
+    renderer: Any | None = None,
     custom_previews_dir: Path | None = None,
     ai_drafts_dir: Path | None = None,
     style_references_dir: Path | None = None,
@@ -2029,10 +2447,11 @@ def generate_recipe_proof_preview(
                 and (Path(templates_dir) / "agency_poster_post" / "art_direction_presets.json").is_file()
                 else None
             )
+            ai_theme = "light" if _is_light_recipe_background(active_recipe) else "navy"
             candidates = google_ai_service.generate_background_candidates(
                 concept_code=slugify_custom_code(clean_name),
                 layout="top_hero",
-                theme="navy",
+                theme=ai_theme,
                 user_idea_tr=active_recipe.art_direction_tr or clean_brief,
                 count=1,
                 agency_mode=agency_mode,
@@ -2062,15 +2481,33 @@ def generate_recipe_proof_preview(
                     (1080, 1350),
                     method=Image.Resampling.LANCZOS,
                 )
-            final_img = _composite_recipe_preview(
+            detected_light = detect_light_footer_background(raw_img, active_recipe)
+            remotion_img = _render_remotion_proof_image(
                 raw_img,
                 active_recipe,
                 name=clean_name,
                 sample_values=merged_samples,
                 branch=branch,
-                is_light_bg=False,
+                is_light_bg=detected_light,
+                settings=active_settings,
+                renderer=renderer,
+                custom_previews_dir=custom_previews_dir,
                 base_dir=base_dir,
             )
+            if remotion_img is not None:
+                final_img = remotion_img
+                proof_renderer = "remotion"
+            else:
+                final_img = _composite_recipe_preview(
+                    raw_img,
+                    active_recipe,
+                    name=clean_name,
+                    sample_values=merged_samples,
+                    branch=branch,
+                    is_light_bg=detected_light,
+                    base_dir=base_dir,
+                )
+                proof_renderer = "pillow"
             proof_source = "live_gemini"
         except Exception as exc:
             fallback_used = True
@@ -2082,15 +2519,41 @@ def generate_recipe_proof_preview(
                 branch=branch,
                 base_dir=base_dir,
             )
+            detected_light = detect_light_footer_background(raw_img, active_recipe)
+            proof_renderer = "pillow"
             proof_source = "local_fallback"
     else:
-        raw_img, final_img, _, _ = _render_local_pillow_proof_layers(
-            active_recipe,
-            name=clean_name,
-            sample_values=merged_samples,
-            branch=branch,
-            base_dir=base_dir,
+        detected_light = _is_light_recipe_background(active_recipe)
+        remotion_img = (
+            _render_remotion_proof_image(
+                None,
+                active_recipe,
+                name=clean_name,
+                sample_values=merged_samples,
+                branch=branch,
+                is_light_bg=detected_light,
+                settings=active_settings,
+                renderer=renderer,
+                custom_previews_dir=custom_previews_dir,
+                base_dir=base_dir,
+            )
+            if (active_settings.llm_provider == "gemini" and active_recipe.format == "POST")
+            else None
         )
+        if remotion_img is not None:
+            raw_img = None
+            final_img = remotion_img
+            proof_renderer = "remotion"
+        else:
+            raw_img, final_img, _, _ = _render_local_pillow_proof_layers(
+                active_recipe,
+                name=clean_name,
+                sample_values=merged_samples,
+                branch=branch,
+                base_dir=base_dir,
+            )
+            detected_light = detect_light_footer_background(raw_img, active_recipe)
+            proof_renderer = "pillow"
         proof_source = (
             "local_mock"
             if active_settings.llm_provider == "mock"
@@ -2111,6 +2574,8 @@ def generate_recipe_proof_preview(
         "sample_values": merged_samples,
         "provider": active_settings.llm_provider,
         "proof_source": proof_source,
+        "proof_renderer": proof_renderer,
+        "detected_light_bg": detected_light,
         "fallback_used": fallback_used,
         "fallback_reason": fallback_reason,
     }
@@ -2166,6 +2631,7 @@ def edit_custom_template_preview(
     conn: sqlite3.Connection | None = None,
     settings: Settings | None = None,
     client: Any | None = None,
+    renderer: Any | None = None,
     custom_previews_dir: Path | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -2297,15 +2763,33 @@ def edit_custom_template_preview(
         )
         preview_source = "mock_edit"
 
-    final_img = _composite_recipe_preview(
+    detected_light = detect_light_footer_background(edited_raw_img, active_recipe)
+    remotion_img = _render_remotion_proof_image(
         edited_raw_img,
         active_recipe,
         name=clean_name,
         sample_values=merged_samples,
         branch=branch,
-        is_light_bg=is_light_bg,
+        is_light_bg=detected_light,
+        settings=active_settings,
+        renderer=renderer,
+        custom_previews_dir=custom_previews_dir,
         base_dir=base_dir,
     )
+    if remotion_img is not None:
+        final_img = remotion_img
+        proof_renderer = "remotion"
+    else:
+        final_img = _composite_recipe_preview(
+            edited_raw_img,
+            active_recipe,
+            name=clean_name,
+            sample_values=merged_samples,
+            branch=branch,
+            is_light_bg=detected_light,
+            base_dir=base_dir,
+        )
+        proof_renderer = "pillow"
     saved = _save_preview_pair(
         raw_img=edited_raw_img,
         final_img=final_img,
@@ -2316,6 +2800,8 @@ def edit_custom_template_preview(
         "ok": True,
         **saved,
         "preview_source": preview_source,
+        "proof_renderer": proof_renderer,
+        "detected_light_bg": detected_light,
     }
 
 
@@ -2353,6 +2839,8 @@ def reframe_custom_template_preview(
     name: str = "Özel Şablon",
     sample_values: Mapping[str, Any] | None = None,
     conn: sqlite3.Connection | None = None,
+    settings: Settings | None = None,
+    renderer: Any | None = None,
     custom_previews_dir: Path | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -2426,15 +2914,34 @@ def reframe_custom_template_preview(
     paste_y = int(round((target_h - scaled_h) / 2.0 + (float(offset_y) / 100.0) * target_h))
     reframed_raw.paste(scaled_img, (paste_x, paste_y))
 
-    final_img = _composite_recipe_preview(
+    detected_light = detect_light_footer_background(reframed_raw, active_recipe)
+    active_settings = settings or get_settings()
+    remotion_img = _render_remotion_proof_image(
         reframed_raw,
         active_recipe,
         name=clean_name,
         sample_values=merged_samples,
         branch=branch,
-        is_light_bg=is_light_bg,
+        is_light_bg=detected_light,
+        settings=active_settings,
+        renderer=renderer,
+        custom_previews_dir=custom_previews_dir,
         base_dir=base_dir,
     )
+    if remotion_img is not None:
+        final_img = remotion_img
+        proof_renderer = "remotion"
+    else:
+        final_img = _composite_recipe_preview(
+            reframed_raw,
+            active_recipe,
+            name=clean_name,
+            sample_values=merged_samples,
+            branch=branch,
+            is_light_bg=detected_light,
+            base_dir=base_dir,
+        )
+        proof_renderer = "pillow"
     saved = _save_preview_pair(
         raw_img=reframed_raw,
         final_img=final_img,
@@ -2445,6 +2952,8 @@ def reframe_custom_template_preview(
         "ok": True,
         **saved,
         "preview_source": "local_reframe",
+        "proof_renderer": proof_renderer,
+        "detected_light_bg": detected_light,
         "scale": float(scale),
         "offset_x": float(offset_x),
         "offset_y": float(offset_y),

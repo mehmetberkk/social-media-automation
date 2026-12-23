@@ -658,6 +658,10 @@ def get_editor_context(job_id: int, request: Request) -> JSONResponse:
             )
             if parsed_overrides.agencyMode is not None:
                 layout_overrides_payload["agencyMode"] = parsed_overrides.agencyMode
+            if parsed_overrides.engineMode is not None:
+                layout_overrides_payload["engineMode"] = parsed_overrides.engineMode
+            if parsed_overrides.headlineHighlight is not None:
+                layout_overrides_payload["headlineHighlight"] = parsed_overrides.headlineHighlight
             if parsed_overrides.artPreset is not None:
                 layout_overrides_payload["artPreset"] = parsed_overrides.artPreset
             if parsed_overrides.footerStyle is not None:

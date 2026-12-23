@@ -559,3 +559,120 @@ def test_style_reference_thumbnail_cache_headers_and_traversal_protection(tmp_pa
 
     missing_res = client.get("/api/v1/agency/style-references/ref_000000000000/file?thumb=1")
     assert missing_res.status_code == 404
+
+
+def test_a04_brand_palette_lock_ignores_branch_tailwind_defaults(tmp_path: Path) -> None:
+    """A-04: lock_brand_palette=True iken şube #1E3A8A/#F59E0B renkleri brand_dna.json paletini ezemez."""
+    locked = google_ai_service.resolve_brand_palette_colors(
+        ["#1E3A8A", "#F59E0B"],
+        lock_brand_palette=True,
+    )
+    assert locked["royal_blue"] == "#001CA8"
+    assert locked["secondary"] == "#FFDE00"
+    assert locked["accent_red"] == "#E30613"
+    assert "#1E3A8A" not in locked.values()
+    assert "#F59E0B" not in locked.values()
+
+    unlocked = google_ai_service.resolve_brand_palette_colors(
+        ["#1E3A8A", "#F59E0B"],
+        lock_brand_palette=False,
+    )
+    assert unlocked["primary"] == "#1E3A8A"
+    assert unlocked["secondary"] == "#F59E0B"
+
+    dark_img = tmp_path / "dark_poster.jpg"
+    Image.new("RGB", (400, 500), (0, 28, 168)).save(dark_img, format="JPEG")
+    spec = vision_layout_service.analyze_image_locally(
+        dark_img,
+        headline="HEDEFİN NET",
+        lock_brand_palette=True,
+        primary_color="#1E3A8A",
+        secondary_color="#F59E0B",
+    )
+    assert spec["palette"]["accent_color"] == "#FFDE00"
+    assert spec["scrim"]["color"] == "#001CA8"
+
+
+def test_a09_mode_b_prompt_bans_in_scene_gibberish_and_uses_central_default_model(
+    tmp_path: Path,
+) -> None:
+    """A-09: Mod B promptu sahne içi gibberish yazıyı yasaklamalı ve merkezi DEFAULT_GEMINI_TEXT_MODEL kullanmalı."""
+    from app.config import DEFAULT_GEMINI_TEXT_MODEL
+
+    det_prompt = google_ai_service.build_agency_poster_prompt(
+        agency_mode="ai_full_art",
+        art_preset="royal_blue_doodle",
+        user_idea_tr="Defter tutan odaklanmış öğrenci",
+        headline_tr="STRATEJİNİ KUR",
+        subtext_tr="Doğru planla hedefe ulaş.",
+    )
+    assert "notebooks" in det_prompt.lower()
+    assert "gibberish" in det_prompt.lower()
+
+    captured_models: list[str] = []
+    captured_instructions: list[str] = []
+
+    class _FakeModels:
+        def generate_content(self, **kwargs: Any) -> Any:
+            captured_models.append(str(kwargs.get("model") or ""))
+            contents = kwargs.get("contents")
+            captured_instructions.append(str(contents))
+            return SimpleNamespace(text="Clean electric blue studio poster prompt.")
+
+    fake_client = SimpleNamespace(models=_FakeModels())
+    expanded = google_ai_service.expand_agency_art_prompt(
+        brief_tr="Elinde açık defter tutan öğrenci",
+        headline_tr="STRATEJİNİ KUR",
+        subtext_tr="Doğru planla hedefe ulaş.",
+        agency_mode="ai_full_art",
+        settings=Settings(
+            _env_file=None,
+            llm_provider="gemini",
+            gemini_api_key="dummy",
+            gemini_text_model="",
+        ),
+        client=fake_client,
+    )
+    assert captured_models == [DEFAULT_GEMINI_TEXT_MODEL]
+    assert "gemini-3.5-flash" not in captured_models
+    assert "gibberish" in captured_instructions[0].lower()
+    assert "gibberish" in expanded.lower()
+
+    vision_models: list[str] = []
+    sample_img = tmp_path / "sample.jpg"
+    Image.new("RGB", (400, 500), (0, 28, 168)).save(sample_img, format="JPEG")
+    fake_vision_json = json.dumps(
+        {
+            "text_box": {"x_pct": 10, "y_pct": 10, "width_pct": 70, "align": "left"},
+            "palette": {
+                "text_color": "#FFFFFF",
+                "accent_color": "#FFDE00",
+                "badge_bg": "#E30613",
+                "badge_text": "#FFFFFF",
+                "footer_tone": "light",
+            },
+            "scrim": {"direction": "none", "opacity": 0.0, "color": "#001CA8"},
+            "subject_avoid_boxes": [],
+            "confidence": 0.9,
+            "reasoning_tr": "Temiz üst boşluk.",
+        },
+        ensure_ascii=False,
+    )
+
+    class _FakeVisionModels:
+        def generate_content(self, **kwargs: Any) -> Any:
+            vision_models.append(str(kwargs.get("model") or ""))
+            return SimpleNamespace(text=fake_vision_json)
+
+    vision_layout_service.analyze_image_for_layout(
+        sample_img,
+        headline="STRATEJİNİ KUR",
+        settings=Settings(
+            _env_file=None,
+            llm_provider="gemini",
+            gemini_api_key="dummy",
+            gemini_text_model="",
+        ),
+        client=SimpleNamespace(models=_FakeVisionModels()),
+    )
+    assert vision_models == [DEFAULT_GEMINI_TEXT_MODEL]

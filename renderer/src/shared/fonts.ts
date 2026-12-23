@@ -1,9 +1,15 @@
 // Offline local font registration (latin + latin-ext for full Turkish character support: ğşüöçıİ).
 // Zero external font requests (no Google Fonts or remote CDNs).
+import "@fontsource/inter/latin-300.css";
+import "@fontsource/inter/latin-ext-300.css";
 import "@fontsource/inter/latin-400.css";
 import "@fontsource/inter/latin-ext-400.css";
+import "@fontsource/inter/latin-500.css";
+import "@fontsource/inter/latin-ext-500.css";
 import "@fontsource/inter/latin-600.css";
 import "@fontsource/inter/latin-ext-600.css";
+import "@fontsource/inter/latin-700.css";
+import "@fontsource/inter/latin-ext-700.css";
 import "@fontsource/inter/latin-800.css";
 import "@fontsource/inter/latin-ext-800.css";
 import "@fontsource/inter/latin-900.css";
@@ -20,8 +26,11 @@ export const OSWALD_FONT_STACK = `"Oswald", ${LOCAL_FONT_STACK}`;
 export const CAVEAT_FONT_STACK = `"Caveat", "Segoe Script", cursive, ${LOCAL_FONT_STACK}`;
 
 export const FONT_WEIGHTS = {
+  light: 300,
   regular: 400,
+  medium: 500,
   semibold: 600,
+  bold: 700,
   extrabold: 800,
   black: 900,
 } as const;

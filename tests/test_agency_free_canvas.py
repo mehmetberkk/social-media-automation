@@ -289,10 +289,13 @@ def test_agency_mode_a_and_b_prompts_and_qa_labels(tmp_path: Path) -> None:
     assert "TURKISH_TYPO_IN_IMAGE" in visual_qa_service.QA_ISSUE_LABELS_TR
     assert "SUBJECT_OCCLUSION" in visual_qa_service.QA_ISSUE_LABELS_TR
 
-    # ai_full_art piksel QA'sı DEAD_CENTER_VOID yanlış alarmı vermez
+    # ai_full_art piksel QA'sı üstte görsel varken orta alan sakin kalsa da DEAD_CENTER_VOID yanlış alarmı vermez
     flat_with_logo = tmp_path / "full_art_flat_center.jpg"
     img = Image.new("RGB", (1080, 1350), (10, 24, 66))
     draw = ImageDraw.Draw(img)
+    # Üst 1/3 afiş başlık/sanat alanı (orta alan tamamen sakin/düz kalır)
+    draw.rectangle([120, 110, 960, 340], fill=(227, 6, 19))
+    draw.rectangle([160, 150, 920, 300], fill=(255, 222, 0))
     # Alt logo bandına belirgin içerik çiz
     draw.rectangle([280, 1150, 800, 1280], fill=(255, 255, 255))
     draw.rectangle([310, 1180, 420, 1250], fill=(217, 30, 42))
@@ -306,6 +309,20 @@ def test_agency_mode_a_and_b_prompts_and_qa_labels(tmp_path: Path) -> None:
     issue_codes = {i["code"] for i in report_b["issues"]}
     assert "DEAD_CENTER_VOID" not in issue_codes
     assert report_b["status"] == "PASS", report_b
+
+    # Ancak üst/orta gövde tamamen düz/boşsa A-05 EMPTY_AI_POSTER ile FAIL yakalanır
+    truly_empty = tmp_path / "full_art_empty_body.jpg"
+    empty_img = Image.new("RGB", (1080, 1350), (10, 24, 66))
+    empty_draw = ImageDraw.Draw(empty_img)
+    empty_draw.rectangle([280, 1150, 800, 1280], fill=(255, 255, 255))
+    empty_img.save(truly_empty, format="JPEG", quality=95)
+    empty_report = visual_qa_service.check_poster_image(
+        truly_empty,
+        "top_hero",
+        agency_mode="ai_full_art",
+    )
+    assert empty_report["status"] == "FAIL"
+    assert any(i["code"] == "EMPTY_AI_POSTER" for i in empty_report["issues"])
 
     # vision_layout özne çakışması varsa SUBJECT_OCCLUSION üretir
     report_overlap = visual_qa_service.check_poster_image(

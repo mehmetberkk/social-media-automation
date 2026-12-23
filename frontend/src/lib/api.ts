@@ -453,12 +453,15 @@ export interface BranchItem {
   updated_at: string | null
 }
 
+export type BranchMode = 'logo_only' | 'branch_varied'
+
 export interface BatchSummaryItem {
   id: number
   concept_code: string
   concept_name: string
   media_type: string
   target_date: string
+  branch_mode?: BranchMode
   created_at: string | null
   total_jobs: number
   completed_jobs: number
@@ -552,6 +555,7 @@ export interface BatchDetailResponse {
     concept_version: string
     media_type: string
     target_date: string
+    branch_mode?: BranchMode
     shared_params: Record<string, unknown>
     created_at: string | null
   }
@@ -562,12 +566,27 @@ export interface BatchDetailResponse {
     width: number
     height: number
     is_editor_enabled: boolean
+    render_engine?: string | null
+    recipe?: CustomTemplateRecipe | null
     text_field_specs: TextFieldSpec[]
     shared_field_specs: SharedFieldSpec[]
     caption_rules: Record<string, unknown>
   }
   queue_summary: BatchQueueSummary
   jobs: BatchJob[]
+}
+
+export interface BatchVisualQaResponse extends BatchDetailResponse {
+  ok: boolean
+  batch_id: number
+  mode: 'pixel' | 'vision' | string
+  checked_count: number
+  pass_count: number
+  warn_count: number
+  fail_count: number
+  skipped_count: number
+  error_count: number
+  errors: Array<{ job_id: number; branch_name: string; detail: string }>
 }
 
 export interface BulkPublishSkippedReason {
@@ -943,7 +962,11 @@ export const api = {
     return requestJson(`/api/v1/batches?limit=${limit}`)
   },
 
-  createBatch(formData: FormData): Promise<{ batch_id: number } & BatchDetailResponse> {
+  createBatch(
+    formData: FormData,
+  ): Promise<
+    { batch_id: number; auto_render?: boolean; auto_enqueued_job_ids?: number[] } & BatchDetailResponse
+  > {
     return requestJson('/api/v1/batches', {
       method: 'POST',
       body: formData,
@@ -983,6 +1006,15 @@ export const api = {
     mode: 'pixel' | 'vision' = 'pixel',
   ): Promise<{ ok: boolean; mode: string; job: BatchJob; report: VisualQAReport }> {
     return requestJson(`/api/v1/jobs/${jobId}/visual-qa?mode=${mode}`, {
+      method: 'POST',
+    })
+  },
+
+  runBatchVisualQa(
+    batchId: number,
+    mode: 'pixel' | 'vision' = 'vision',
+  ): Promise<BatchVisualQaResponse> {
+    return requestJson(`/api/v1/batches/${batchId}/visual-qa?mode=${mode}`, {
       method: 'POST',
     })
   },
@@ -1085,8 +1117,18 @@ export const api = {
   saveBatchJobText(
     batchId: number,
     jobId: number,
-    payload: { text_fields: Record<string, string>; caption?: string },
-  ): Promise<{ ok: boolean; job: BatchJob; queue_summary: BatchQueueSummary }> {
+    payload: {
+      text_fields: Record<string, string>
+      caption?: string
+      apply_to_batch?: boolean
+    },
+  ): Promise<{
+    ok: boolean
+    job: BatchJob
+    queue_summary: BatchQueueSummary
+    applied_to_batch?: boolean
+    applied_sibling_job_ids?: number[]
+  }> {
     return requestJson(`/api/v1/batches/${batchId}/jobs/${jobId}/save`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1097,24 +1139,46 @@ export const api = {
   regenerateBatchJob(
     batchId: number,
     jobId: number,
+    options?: { apply_to_batch?: boolean },
   ): Promise<{
     ok: boolean
     job: BatchJob
     error: string | null
     notice: string | null
     queue_summary: BatchQueueSummary
+    apply_to_batch?: boolean
   }> {
     return requestJson(`/api/v1/batches/${batchId}/jobs/${jobId}/regenerate`, {
       method: 'POST',
+      ...(options !== undefined
+        ? {
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              apply_to_batch: options.apply_to_batch !== false,
+            }),
+          }
+        : {}),
     })
   },
 
   retryBatchJob(
     batchId: number,
     jobId: number,
-  ): Promise<{ ok: boolean; job: BatchJob; queue_summary: BatchQueueSummary }> {
+    options?: { regenerate_background?: boolean; apply_to_batch?: boolean },
+  ): Promise<{
+    ok: boolean
+    regenerate_background?: boolean
+    apply_to_batch?: boolean
+    job: BatchJob
+    queue_summary: BatchQueueSummary
+  }> {
     return requestJson(`/api/v1/batches/${batchId}/jobs/${jobId}/retry`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        regenerate_background: Boolean(options?.regenerate_background),
+        apply_to_batch: options?.apply_to_batch !== false,
+      }),
     })
   },
 

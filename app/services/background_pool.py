@@ -132,6 +132,7 @@ def order_pool_for_batch(paths: list[Path]) -> list[Path]:
         last_key = chosen_key
     return ordered
 _MANUAL_BACKGROUND_KEYS: tuple[str, ...] = (
+    "base_image_path",
     "background_image",
     "background_image_path",
     "background_asset_path",

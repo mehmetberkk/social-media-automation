@@ -332,7 +332,11 @@ LogoToneOverride = Literal["auto", "light", "dark"]
 FontPreset = Literal["modern", "poster", "editorial"]
 DesignVariant = Literal["top_hero", "split_left", "center_stage", "bottom_band"]
 AgencyMode = Literal["vision_layout", "ai_full_art"]
+EngineMode = Literal["ai_full_art", "vision_layout", "structured_card"]
+HeadlineHighlight = Literal["none", "red_strip", "yellow_strip"]
 FooterStyle = Literal["centered_emblem", "solid_bar", "floating_pill", "minimal_transparent"]
+BranchMode = Literal["logo_only", "branch_varied"]
+VALID_BRANCH_MODES: frozenset[str] = frozenset({"logo_only", "branch_varied"})
 
 
 class LayoutOverrides(BaseModel):
@@ -349,6 +353,8 @@ class LayoutOverrides(BaseModel):
     fontPreset: FontPreset = "modern"
     designVariant: DesignVariant = "top_hero"
     agencyMode: AgencyMode | None = None
+    engineMode: EngineMode | None = None
+    headlineHighlight: HeadlineHighlight | None = None
     artPreset: str | None = None
     footerStyle: FooterStyle | None = None
     freeLayout: dict[str, Any] | None = None
@@ -374,6 +380,8 @@ class LayoutOverrides(BaseModel):
             and self.fontPreset == "modern"
             and self.designVariant == "top_hero"
             and self.agencyMode is None
+            and self.engineMode is None
+            and self.headlineHighlight is None
             and self.artPreset is None
             and self.footerStyle is None
             and self.freeLayout is None
@@ -689,11 +697,13 @@ class CampaignBatch(BaseModel):
     concept_version: str = Field(..., min_length=1)
     target_date: date
     shared_params: dict[str, Any] = Field(default_factory=dict)
+    branch_mode: BranchMode = "branch_varied"
     created_at: datetime | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> CampaignBatch:
         """SQLite satırından CampaignBatch modeli oluşturur."""
+        keys = set(row.keys())
         raw_params = row["shared_params"]
         shared_params = (
             json.loads(raw_params) if isinstance(raw_params, str) else dict(raw_params)
@@ -701,6 +711,14 @@ class CampaignBatch(BaseModel):
         raw_date = row["target_date"]
         target_date = (
             raw_date if isinstance(raw_date, date) else date.fromisoformat(raw_date)
+        )
+        raw_branch_mode = (
+            str(row["branch_mode"]).strip().lower()
+            if "branch_mode" in keys and row["branch_mode"]
+            else "branch_varied"
+        )
+        branch_mode: BranchMode = (
+            "logo_only" if raw_branch_mode == "logo_only" else "branch_varied"
         )
         created_at = (
             datetime.fromisoformat(row["created_at"]) if row["created_at"] else None
@@ -711,6 +729,7 @@ class CampaignBatch(BaseModel):
             concept_version=row["concept_version"],
             target_date=target_date,
             shared_params=shared_params,
+            branch_mode=branch_mode,
             created_at=created_at,
         )
 

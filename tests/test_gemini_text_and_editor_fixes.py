@@ -551,6 +551,7 @@ def test_api_v1_scholarship_batch_preserves_shared_factual_fields_through_approv
             data={
                 "concept_code": "scholarship_exam_post",
                 "target_date": "2026-12-16",
+                "branch_mode": "branch_varied",
                 "branch_ids": [str(branches[0].id), str(branches[1].id)],
                 "shared__campaign_topic": "2027 Bursluluk ve Kabul Sınavı",
                 "shared__shared_exam_date": "16 - 17 OCAK",

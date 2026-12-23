@@ -22,11 +22,13 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from app import config as app_config
 from app.db.models import (
     BranchAccount,
+    BranchMode,
     CampaignBatch,
     ContentJob,
     JobStatus,
     LayoutOverrides,
     MediaType,
+    VALID_BRANCH_MODES,
     parse_layout_overrides,
 )
 from app.routes._uploads import UploadValidationError, has_uploaded_file
@@ -44,6 +46,7 @@ from app.routes.batches import (
     perform_enqueue_batch_jobs,
     perform_regenerate_job,
     perform_retry_batch_job,
+    propagate_logo_only_text_to_batch,
     validate_editor_text_edit,
 )
 from app.routes.branches import (
@@ -86,7 +89,13 @@ from app.services.media_probe import (
     compute_reel_duration_frames,
     generate_synthetic_vertical_video,
 )
-from app.services.render_worker import RenderError
+from app.services.render_worker import (
+    RenderError,
+    _merge_recipe_defaults_into_shared_params,
+    extract_manual_background_value,
+    is_agency_poster_template,
+    resolve_agency_modes,
+)
 from app.services.export_service import (
     ExportError,
     ExportJobRecord,
@@ -169,12 +178,26 @@ class BatchJobSaveRequest(BaseModel):
 
     text_fields: dict[str, Any] = Field(default_factory=dict)
     caption: str | None = None
+    apply_to_batch: bool = True
 
 
 class BatchEnqueueRequest(BaseModel):
     """Partide seçili veya tüm hazır işleri kuyruğa alma isteği."""
 
     job_ids: list[int] = Field(default_factory=list)
+
+
+class BatchJobRetryRequest(BaseModel):
+    """Tek işi yeniden render kuyruğuna alma ve opsiyonel AI arka plan yenileme isteği."""
+
+    regenerate_background: bool = False
+    apply_to_batch: bool = True
+
+
+class BatchJobRegenerateRequest(BaseModel):
+    """Tek işi veya logo_only partisini yeniden metin üretimine alma isteği."""
+
+    apply_to_batch: bool = True
 
 
 class BulkDeleteJobsRequest(BaseModel):
@@ -801,6 +824,7 @@ def _build_batch_detail_payload(
             "concept_version": batch.concept_version,
             "media_type": manifest.media_type.value,
             "target_date": str(batch.target_date),
+            "branch_mode": batch.branch_mode,
             "shared_params": dict(batch.shared_params or {}),
             "created_at": _iso_or_none(batch.created_at),
         },
@@ -811,6 +835,8 @@ def _build_batch_detail_payload(
             "width": manifest.width,
             "height": manifest.height,
             "is_editor_enabled": manifest.is_editor_enabled,
+            "render_engine": getattr(template, "render_engine", None),
+            "recipe": getattr(template, "recipe", None),
             "text_field_specs": [f.model_dump(mode="json") for f in manifest.text_fields],
             "shared_field_specs": [f.model_dump(mode="json") for f in manifest.shared_fields],
             "caption_rules": manifest.caption_rules.model_dump(mode="json"),
@@ -1104,6 +1130,109 @@ def api_approve_job(
     )
 
 
+def _run_single_job_visual_qa(
+    conn: sqlite3.Connection,
+    ctx: AppContext,
+    job_id: int,
+    mode: Literal["pixel", "vision"],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Tek iş için görsel QA (pixel veya vision) çalıştırır, DB'ye yazar ve (serialized_job, report) döner."""
+    row = conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="İş bulunamadı.")
+    job = ContentJob.from_row(row)
+    batch, template, manifest = _load_batch_and_manifest(conn, job.batch_id)
+    media_path = (job.output_media_path or "").strip()
+    if not media_path:
+        raise HTTPException(
+            status_code=409, detail="İş henüz render edilmedi; görsel QA çalıştırılamaz."
+        )
+    media_type = manifest.media_type.value
+    variant = None
+    overrides_obj: dict[str, Any] = {}
+    try:
+        loaded_ov = json.loads(job.layout_overrides_json or "{}")
+        if isinstance(loaded_ov, dict):
+            overrides_obj = loaded_ov
+            variant = loaded_ov.get("designVariant")
+    except (json.JSONDecodeError, AttributeError):
+        variant = None
+
+    base_shared = (
+        job.generated_props.get("shared_params")
+        if isinstance(job.generated_props.get("shared_params"), dict)
+        else batch.shared_params
+    )
+    effective_shared = _merge_recipe_defaults_into_shared_params(
+        base_shared,
+        getattr(template, "recipe", None),
+        render_engine=getattr(template, "render_engine", None),
+        media_type=getattr(template, "media_type", None),
+    )
+    agency_mode = None
+    engine_mode = None
+    effective_bg_path = job.background_image_path
+    free_layout = (
+        overrides_obj.get("freeLayout")
+        if isinstance(overrides_obj.get("freeLayout"), dict)
+        else None
+    )
+    if is_agency_poster_template(batch.concept_code, manifest, template):
+        engine_mode, agency_mode = resolve_agency_modes(
+            effective_shared,
+            overrides_obj,
+            recipe=getattr(template, "recipe", None),
+        )
+        if not (effective_bg_path or "").strip():
+            effective_bg_path = extract_manual_background_value(
+                effective_shared, job.generated_props
+            )
+
+    if media_type != "POST":
+        report = visual_qa_service.check_job_media(
+            media_path,
+            media_type,
+            variant,
+            base_dir=ctx.base_dir,
+        )
+    elif mode == "vision":
+        try:
+            report = visual_qa_service.run_vision_check(
+                media_path,
+                variant,
+                agency_mode=agency_mode,
+                expected_headline=(
+                    str(
+                        job.text_fields.get("headline")
+                        or effective_shared.get("shared_headline")
+                        or ""
+                    )
+                    or None
+                ),
+                settings=ctx.settings,
+            )
+        except visual_qa_service.VisualQAVisionError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+    else:
+        report = visual_qa_service.check_job_media(
+            media_path,
+            media_type,
+            variant,
+            background_path=effective_bg_path,
+            agency_mode=agency_mode,
+            free_layout=free_layout,
+            require_background=(engine_mode in ("ai_full_art", "vision_layout")),
+            engine_mode=engine_mode,
+            base_dir=ctx.base_dir,
+        )
+    visual_qa_service.persist_report(conn, job_id, report)
+
+    job_items = _load_batch_jobs(conn, job.batch_id)
+    item = next(i for i in job_items if i["job"].id == job_id)
+    serialized = _serialize_batch_job(item["job"], item["branch"], manifest, batch, ctx)
+    return serialized, report
+
+
 @router.post("/jobs/{job_id}/visual-qa")
 def api_run_job_visual_qa(
     job_id: int,
@@ -1112,71 +1241,7 @@ def api_run_job_visual_qa(
 ) -> JSONResponse:
     """Görsel QA'yı yeniden çalıştırır (pixel: ücretsiz Pillow, vision: Gemini/mock) ve DB'yi günceller."""
     with open_db(ctx) as conn:
-        row = conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job_id,)).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="İş bulunamadı.")
-        job = ContentJob.from_row(row)
-        batch, _template, manifest = _load_batch_and_manifest(conn, job.batch_id)
-        media_path = (job.output_media_path or "").strip()
-        if not media_path:
-            raise HTTPException(
-                status_code=409, detail="İş henüz render edilmedi; görsel QA çalıştırılamaz."
-            )
-        media_type = manifest.media_type.value
-        variant = None
-        overrides_obj: dict[str, Any] = {}
-        try:
-            loaded_ov = json.loads(job.layout_overrides_json or "{}")
-            if isinstance(loaded_ov, dict):
-                overrides_obj = loaded_ov
-                variant = loaded_ov.get("designVariant")
-        except (json.JSONDecodeError, AttributeError):
-            variant = None
-
-        effective_shared = (
-            job.generated_props.get("shared_params")
-            if isinstance(job.generated_props.get("shared_params"), dict)
-            else batch.shared_params
-        )
-        agency_mode = None
-        free_layout = overrides_obj.get("freeLayout") if isinstance(overrides_obj.get("freeLayout"), dict) else None
-        if (
-            batch.concept_code == "agency_poster_post"
-            or manifest.renderer_composition_id == "AgencyPosterPost"
-        ):
-            raw_mode = overrides_obj.get("agencyMode") or effective_shared.get("agency_mode") or "vision_layout"
-            agency_mode = raw_mode if raw_mode in ("vision_layout", "ai_full_art") else "vision_layout"
-
-        if media_type != "POST":
-            report = visual_qa_service.check_job_media(media_path, media_type, variant)
-        elif mode == "vision":
-            try:
-                report = visual_qa_service.run_vision_check(
-                    media_path,
-                    variant,
-                    agency_mode=agency_mode,
-                    expected_headline=(
-                        str(job.text_fields.get("headline") or effective_shared.get("shared_headline") or "")
-                        or None
-                    ),
-                    settings=ctx.settings,
-                )
-            except visual_qa_service.VisualQAVisionError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
-        else:
-            report = visual_qa_service.check_job_media(
-                media_path,
-                media_type,
-                variant,
-                background_path=job.background_image_path,
-                agency_mode=agency_mode,
-                free_layout=free_layout,
-            )
-        visual_qa_service.persist_report(conn, job_id, report)
-
-        job_items = _load_batch_jobs(conn, job.batch_id)
-        item = next(i for i in job_items if i["job"].id == job_id)
-        serialized = _serialize_batch_job(item["job"], item["branch"], manifest, batch, ctx)
+        serialized, report = _run_single_job_visual_qa(conn, ctx, job_id, mode)
     return JSONResponse(content={"ok": True, "mode": mode, "job": serialized, "report": report})
 
 
@@ -1490,6 +1555,7 @@ def api_preview_template_draft(
                 revision_note=payload.revision_note,
                 conn=conn,
                 settings=ctx.settings,
+                renderer=ctx.render_worker.renderer,
                 custom_previews_dir=ctx.custom_template_previews_dir,
                 ai_drafts_dir=_resolve_ai_drafts_dir(ctx),
                 style_references_dir=ctx.style_references_dir,
@@ -1518,6 +1584,7 @@ def api_edit_template_preview(
                 sample_values=payload.sample_values,
                 conn=conn,
                 settings=ctx.settings,
+                renderer=ctx.render_worker.renderer,
                 custom_previews_dir=ctx.custom_template_previews_dir,
                 base_dir=ctx.base_dir,
             )
@@ -1543,6 +1610,8 @@ def api_reframe_template_preview(
                 name=payload.name,
                 sample_values=payload.sample_values,
                 conn=conn,
+                settings=ctx.settings,
+                renderer=ctx.render_worker.renderer,
                 custom_previews_dir=ctx.custom_template_previews_dir,
                 base_dir=ctx.base_dir,
             )
@@ -2265,6 +2334,7 @@ def api_list_batches(
             SELECT cb.id,
                    cb.concept_code,
                    cb.target_date,
+                   cb.branch_mode,
                    cb.created_at,
                    ct.name AS concept_name,
                    ct.media_type AS media_type,
@@ -2299,6 +2369,11 @@ def api_list_batches(
             "concept_name": row["concept_name"],
             "media_type": row["media_type"],
             "target_date": str(row["target_date"]),
+            "branch_mode": (
+                "logo_only"
+                if "branch_mode" in row.keys() and str(row["branch_mode"] or "").strip() == "logo_only"
+                else "branch_varied"
+            ),
             "created_at": row["created_at"],
             "total_jobs": int(row["total_jobs"] or 0),
             "completed_jobs": int(row["completed_jobs"] or 0),
@@ -2400,6 +2475,18 @@ async def api_create_batch(
         except (BranchServiceError, UploadValidationError, ValueError) as exc:
             field_errors["branch_ids"] = str(exc)
 
+    raw_branch_mode = str(form.get("branch_mode") or "").strip().lower()
+    if not raw_branch_mode:
+        branch_mode: BranchMode = "logo_only"
+    elif raw_branch_mode in VALID_BRANCH_MODES:
+        branch_mode = "logo_only" if raw_branch_mode == "logo_only" else "branch_varied"
+    else:
+        branch_mode = "logo_only"
+        field_errors["branch_mode"] = (
+            f"Geçersiz branch_mode değeri: '{raw_branch_mode}'. "
+            "Geçerli değerler: 'logo_only', 'branch_varied'."
+        )
+
     if field_errors or manifest is None:
         first_msg = next(iter(field_errors.values()), "Kampanya partisi oluşturulamadı.")
         return JSONResponse(
@@ -2410,6 +2497,10 @@ async def api_create_batch(
             },
         )
 
+    auto_render_raw = str(form.get("auto_render") or "").strip().lower()
+    auto_render = auto_render_raw in ("true", "1", "yes", "on")
+
+    auto_enqueued_job_ids: list[int] = []
     with open_db(ctx) as conn:
         batch_id = create_batch_and_generate(
             conn,
@@ -2418,13 +2509,18 @@ async def api_create_batch(
             target_date=target_date,
             shared_params=shared_params,
             selected_ids=selected_ids,
+            branch_mode=branch_mode,
         )
+        if auto_render:
+            auto_enqueued_job_ids = perform_enqueue_batch_jobs(conn, ctx, batch_id)
         payload = _build_batch_detail_payload(conn, ctx, batch_id)
 
     return JSONResponse(
         status_code=201,
         content={
             "batch_id": batch_id,
+            "auto_render": auto_render,
+            "auto_enqueued_job_ids": auto_enqueued_job_ids,
             **payload,
         },
     )
@@ -2512,6 +2608,108 @@ def api_approve_all_batch_jobs(
             "batch_id": batch_id,
             "approved_count": approved_count,
             "skipped_qa_failed_job_ids": skipped_qa_failed,
+            **payload,
+        }
+    )
+
+
+@router.post("/batches/{batch_id}/visual-qa")
+def api_run_batch_visual_qa(
+    batch_id: int,
+    mode: Literal["pixel", "vision"] = Query(default="vision"),
+    ctx: AppContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Partideki render edilmiş tüm işler üzerinde sıralı görsel/Vision QA denetimi çalıştırır."""
+    checked_count = 0
+    pass_count = 0
+    warn_count = 0
+    fail_count = 0
+    skipped_count = 0
+    errors: list[dict[str, Any]] = []
+
+    with open_db(ctx) as conn:
+        batch, _template, manifest = _load_batch_and_manifest(conn, batch_id)
+        job_items = _load_batch_jobs(conn, batch_id)
+        vision_cache_by_bg: dict[str, tuple[int, dict[str, Any]]] = {}
+
+        for item in job_items:
+            job: ContentJob = item["job"]
+            branch: BranchAccount = item["branch"]
+            if job.id is None:
+                continue
+            if job.status == JobStatus.RENDER_KUYRUKTA or not (job.output_media_path or "").strip():
+                skipped_count += 1
+                continue
+            try:
+                bg_key = str(job.background_image_path or "").strip().replace("\\", "/")
+                if (
+                    mode == "vision"
+                    and batch.branch_mode == "logo_only"
+                    and manifest.media_type == MediaType.POST
+                    and bg_key
+                    and bg_key in vision_cache_by_bg
+                ):
+                    _px_serialized, pixel_report = _run_single_job_visual_qa(
+                        conn, ctx, job.id, "pixel"
+                    )
+                    src_job_id, cached_report = vision_cache_by_bg[bg_key]
+                    report = visual_qa_service.build_reused_vision_report(
+                        cached_report,
+                        pixel_report,
+                        source_job_id=src_job_id,
+                    )
+                    visual_qa_service.persist_report(conn, job.id, report)
+                else:
+                    _serialized, report = _run_single_job_visual_qa(conn, ctx, job.id, mode)
+                    if (
+                        mode == "vision"
+                        and batch.branch_mode == "logo_only"
+                        and manifest.media_type == MediaType.POST
+                        and bg_key
+                        and report.get("source") == visual_qa_service.REPORT_SOURCE_VISION
+                    ):
+                        vision_cache_by_bg[bg_key] = (job.id, report)
+                checked_count += 1
+                qa_status = str(report.get("status") or "").upper()
+                if qa_status == "PASS":
+                    pass_count += 1
+                elif qa_status == "WARN":
+                    warn_count += 1
+                elif qa_status == "FAIL":
+                    fail_count += 1
+                else:
+                    skipped_count += 1
+            except HTTPException as exc:
+                errors.append(
+                    {
+                        "job_id": job.id,
+                        "branch_name": branch.display_name,
+                        "detail": str(exc.detail),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - tek iş hatası tüm parti denetimini durdurmamalı
+                errors.append(
+                    {
+                        "job_id": job.id,
+                        "branch_name": branch.display_name,
+                        "detail": str(exc),
+                    }
+                )
+
+        payload = _build_batch_detail_payload(conn, ctx, batch_id)
+
+    return JSONResponse(
+        content={
+            "ok": True,
+            "batch_id": batch_id,
+            "mode": mode,
+            "checked_count": checked_count,
+            "pass_count": pass_count,
+            "warn_count": warn_count,
+            "fail_count": fail_count,
+            "skipped_count": skipped_count,
+            "error_count": len(errors),
+            "errors": errors,
             **payload,
         }
     )
@@ -2674,6 +2872,7 @@ def api_save_batch_job_text(
             caption=payload.caption,
             existing_text_fields=dict(job.text_fields or {}),
             existing_caption=job.caption or "",
+            skip_duplicate_check=(batch.branch_mode == "logo_only"),
         )
         if error is not None:
             raise HTTPException(status_code=422, detail=error)
@@ -2687,6 +2886,16 @@ def api_save_batch_job_text(
             cleaned_fields=cleaned_fields,
             caption_text=caption_text,
         )
+        applied_sibling_ids: list[int] = []
+        if batch.branch_mode == "logo_only" and payload.apply_to_batch:
+            applied_sibling_ids = propagate_logo_only_text_to_batch(
+                conn,
+                batch=batch,
+                manifest=manifest,
+                source_job=updated_job,
+                cleaned_fields=cleaned_fields,
+                caption_text=caption_text,
+            )
         job_items = _load_batch_jobs(conn, batch_id)
         summary = _compute_queue_summary(job_items)
         serialized = _serialize_batch_job(updated_job, branch, manifest, batch, ctx)
@@ -2696,20 +2905,36 @@ def api_save_batch_job_text(
             "ok": True,
             "job": serialized,
             "queue_summary": summary,
+            "applied_to_batch": bool(batch.branch_mode == "logo_only" and payload.apply_to_batch),
+            "applied_sibling_job_ids": applied_sibling_ids,
         }
     )
 
 
 @router.post("/batches/{batch_id}/jobs/{job_id}/regenerate")
-def api_regenerate_batch_job(
+async def api_regenerate_batch_job(
     batch_id: int,
     job_id: int,
+    request: Request,
     ctx: AppContext = Depends(get_ctx),
 ) -> JSONResponse:
-    """Tek bir iş için metin varyasyonunu yeniden üretir."""
+    """Tek bir iş için metin varyasyonunu yeniden üretir (logo_only modunda opsiyonel tüm partiye uygular)."""
+    apply_to_batch = True
+    raw_body = await request.body()
+    if raw_body.strip():
+        try:
+            body_data = json.loads(raw_body)
+            parsed = BatchJobRegenerateRequest.model_validate(body_data)
+            apply_to_batch = bool(parsed.apply_to_batch)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Geçersiz yeniden üretim isteği gövdesi: {exc}",
+            ) from exc
+
     with open_db(ctx) as conn:
         batch, manifest, branch, job_out, card_error, saved_notice = perform_regenerate_job(
-            conn, ctx, batch_id, job_id
+            conn, ctx, batch_id, job_id, apply_to_batch=apply_to_batch
         )
         job_items = _load_batch_jobs(conn, batch_id)
         summary = _compute_queue_summary(job_items)
@@ -2722,20 +2947,46 @@ def api_regenerate_batch_job(
             "error": card_error,
             "notice": saved_notice,
             "queue_summary": summary,
+            "apply_to_batch": bool(batch.branch_mode == "logo_only" and apply_to_batch),
         }
     )
 
 
 @router.post("/batches/{batch_id}/jobs/{job_id}/retry")
-def api_retry_batch_job(
+async def api_retry_batch_job(
     batch_id: int,
     job_id: int,
+    request: Request,
+    regenerate_background: bool = Query(default=False),
+    apply_to_batch: bool = Query(default=True),
     ctx: AppContext = Depends(get_ctx),
 ) -> JSONResponse:
-    """HATA durumundaki tek işi yeniden render kuyruğuna alır."""
+    """Tek işi yeniden render kuyruğuna alır; regenerate_background=true ise AI görselini yeniler."""
+    effective_regen = bool(regenerate_background)
+    effective_apply = bool(apply_to_batch)
+    raw_body = await request.body()
+    if raw_body.strip():
+        try:
+            body_data = json.loads(raw_body)
+            parsed = BatchJobRetryRequest.model_validate(body_data)
+            effective_regen = effective_regen or bool(parsed.regenerate_background)
+            if isinstance(body_data, dict) and "apply_to_batch" in body_data:
+                effective_apply = bool(parsed.apply_to_batch)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Geçersiz tekrar render isteği gövdesi: {exc}",
+            ) from exc
+
     with open_db(ctx) as conn:
         batch, manifest, branch, updated_job = perform_retry_batch_job(
-            conn, ctx, batch_id, job_id
+            conn,
+            ctx,
+            batch_id,
+            job_id,
+            regenerate_background=effective_regen,
+            allow_rerender=True,
+            apply_to_batch=effective_apply,
         )
         job_items = _load_batch_jobs(conn, batch_id)
         summary = _compute_queue_summary(job_items)
@@ -2744,6 +2995,8 @@ def api_retry_batch_job(
     return JSONResponse(
         content={
             "ok": True,
+            "regenerate_background": effective_regen,
+            "apply_to_batch": bool(batch.branch_mode == "logo_only" and effective_apply),
             "job": serialized,
             "queue_summary": summary,
         }

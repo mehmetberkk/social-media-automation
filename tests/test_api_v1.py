@@ -501,3 +501,234 @@ def test_favicon_routes_do_not_return_404(tmp_path: Path) -> None:
         assert "image/svg+xml" in svg_resp.headers.get("content-type", "")
 
 
+def test_a12_auto_render_regenerate_background_and_batch_visual_qa(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A-12: auto_render=true, ai_full_art regenerate_background=true ve toplu batch Vision QA."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from app.config import Settings
+    from app.db.models import CampaignBatch, ContentJob, JobStatus
+    from app.services import google_ai_service
+    from app.services.branch_service import get_branch
+    from app.services.render_worker import ensure_agency_job_background
+    from app.services.template_registry import get_template, parse_template_manifest
+
+    def _png_bytes() -> bytes:
+        buf = BytesIO()
+        Image.new("RGBA", (128, 128), (0, 28, 168, 255)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    app, _ = _setup_test_app(tmp_path)
+    db_path = tmp_path / "test.db"
+
+    with TestClient(app) as client:
+        # 2 şube ekle
+        b1 = client.post(
+            "/api/v1/branches",
+            data={
+                "display_name": "Final VIP Kadıköy",
+                "handle": "@finalvipkadikoy_a12",
+                "city": "İstanbul",
+                "district": "Kadıköy",
+                "phone": "0216 555 10 10",
+                "address": "Caferağa Mah. No:10 Kadıköy",
+                "primary_color": "#001CA8",
+                "secondary_color": "#FFDE00",
+            },
+            files={"logo_file": ("logo1.png", _png_bytes(), "image/png")},
+        )
+        assert b1.status_code == 201, b1.text
+        b2 = client.post(
+            "/api/v1/branches",
+            data={
+                "display_name": "Final VIP Beşiktaş",
+                "handle": "@finalvipbesiktas_a12",
+                "city": "İstanbul",
+                "district": "Beşiktaş",
+                "phone": "0212 555 20 20",
+                "address": "Sinanpaşa Mah. No:20 Beşiktaş",
+                "primary_color": "#001CA8",
+                "secondary_color": "#FFDE00",
+            },
+            files={"logo_file": ("logo2.png", _png_bytes(), "image/png")},
+        )
+        assert b2.status_code == 201, b2.text
+        b1_id = b1.json()["branch"]["id"]
+        b2_id = b2.json()["branch"]["id"]
+
+        # Özel ai_full_art şablonu oluştur ve aktif et
+        tpl_resp = client.post(
+            "/api/v1/templates/custom",
+            json={
+                "name": "A12 Tam Sanat Afişi",
+                "brief_tr": "Elektrik mavisi zeminde kırmızı vurgulu TYT yaz kampı duyuru afişi.",
+                "activate_immediately": True,
+                "recipe": {
+                    "schema_version": 1,
+                    "format": "POST",
+                    "engine_mode": "ai_full_art",
+                    "engine_rationale_tr": "Tam sanat afişi.",
+                    "headline_highlight": "red_strip",
+                    "footer_style": "centered_emblem",
+                    "lock_brand_palette": True,
+                    "style_reference_ids": [],
+                    "art_preset": "royal_blue_doodle",
+                    "art_direction_tr": "Kraliyet mavisi stüdyo zemini ve sarı doodle vurgular.",
+                    "art_direction_en": "Royal blue studio backdrop with yellow doodle accents.",
+                    "fields": [
+                        {
+                            "name": "campaign_topic",
+                            "label": "Kampanya Konusu",
+                            "type": "text",
+                            "required": True,
+                            "max_chars": 80,
+                        }
+                    ],
+                    "sample_values": {"campaign_topic": "TYT Yaz Kampı Başlıyor"},
+                },
+            },
+        )
+        assert tpl_resp.status_code == 201, tpl_resp.text
+        concept_code = tpl_resp.json()["template"]["code"]
+
+        # 1) auto_render="true" ile parti açıldığında işler anında RENDER_KUYRUKTA olmalı
+        create_resp = client.post(
+            "/api/v1/batches",
+            data={
+                "concept_code": concept_code,
+                "target_date": "2026-12-28",
+                "auto_render": "true",
+                "branch_ids": [str(b1_id), str(b2_id)],
+                "shared__campaign_topic": "TYT Yaz Kampı Başlıyor",
+                "shared__engine_mode": "ai_full_art",
+                "shared__agency_mode": "ai_full_art",
+                "shared__art_preset": "royal_blue_doodle",
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        created = create_resp.json()
+        assert created["auto_render"] is True
+        assert len(created["auto_enqueued_job_ids"]) == 2
+        assert all(j["status"] == "RENDER_KUYRUKTA" for j in created["jobs"])
+
+        batch_id = created["batch_id"]
+        job1_id = created["jobs"][0]["id"]
+        job2_id = created["jobs"][1]["id"]
+
+        # 2) Render edilmiş sahte 1080x1350 PNG + eski AI arka plan ata
+        media1 = tmp_path / "out_job1.png"
+        media2 = tmp_path / "out_job2.png"
+        old_bg = tmp_path / "old_ai_bg.png"
+        rich = Image.new("RGB", (1080, 1350), (0, 28, 168))
+        d = ImageDraw.Draw(rich)
+        d.rectangle([120, 260, 960, 760], fill=(255, 222, 0))
+        d.rectangle([160, 320, 920, 680], fill=(227, 6, 19))
+        d.rectangle([100, 1120, 980, 1290], fill=(255, 255, 255))
+        rich.save(media1)
+        rich.save(media2)
+        rich.save(old_bg)
+
+        with sqlite3.connect(db_path) as raw:
+            raw.execute(
+                """
+                UPDATE content_jobs
+                SET status = ?, output_media_path = ?, background_image_path = ?
+                WHERE id = ?
+                """,
+                (JobStatus.RENDER_EDILDI.value, str(media1), str(old_bg), job1_id),
+            )
+            raw.execute(
+                """
+                UPDATE content_jobs
+                SET status = ?, output_media_path = ?
+                WHERE id = ?
+                """,
+                (JobStatus.RENDER_EDILDI.value, str(media2), job2_id),
+            )
+
+        # 3) Toplu batch Vision QA ($0 mock modda tüm render edilmiş işleri denetler)
+        bulk_qa = client.post(f"/api/v1/batches/{batch_id}/visual-qa", params={"mode": "vision"})
+        assert bulk_qa.status_code == 200, bulk_qa.text
+        qa_body = bulk_qa.json()
+        assert qa_body["ok"] is True
+        assert qa_body["checked_count"] == 2
+        assert qa_body["error_count"] == 0
+        assert (
+            qa_body["pass_count"] + qa_body["warn_count"] + qa_body["fail_count"]
+            == 2
+        )
+
+        # 4) Yeni metin kaydet + regenerate_background=True ile retry çağır
+        save_resp = client.post(
+            f"/api/v1/batches/{batch_id}/jobs/{job1_id}/save",
+            json={
+                "text_fields": {
+                    "headline": "YENİ METİNLE GÜÇLÜ BAŞLA",
+                    "subheadline": "Birebir koçluk ve haftalık deneme analizi",
+                },
+                "caption": "Kadıköy şubemizde TYT yaz kampı başlıyor.",
+            },
+        )
+        assert save_resp.status_code == 200, save_resp.text
+
+        regen_resp = client.post(
+            f"/api/v1/batches/{batch_id}/jobs/{job1_id}/retry",
+            json={"regenerate_background": True},
+        )
+        assert regen_resp.status_code == 200, regen_resp.text
+        regen_body = regen_resp.json()
+        assert regen_body["regenerate_background"] is True
+        assert regen_body["job"]["status"] == "RENDER_KUYRUKTA"
+        assert regen_body["job"]["background_image_path"] is None
+
+        # 5) ensure_agency_job_background eski görseli kullanmadan güncel başlıkla yeni görsel üretir
+        drafts_dir = tmp_path / "ai_drafts_a12"
+        drafts_dir.mkdir(parents=True, exist_ok=True)
+        captured_calls: list[dict] = []
+
+        def _fake_gen(**kwargs):
+            captured_calls.append(kwargs)
+            did = "draft_a12regen01"
+            rich.save(drafts_dir / f"{did}.png", format="PNG")
+            return [{"draft_id": did, "preview_url": f"/api/v1/ai/drafts/{did}"}]
+
+        monkeypatch.setattr(google_ai_service, "generate_background_candidates", _fake_gen)
+
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            batch_obj = CampaignBatch.from_row(
+                conn.execute("SELECT * FROM campaign_batches WHERE id = ?", (batch_id,)).fetchone()
+            )
+            job_obj = ContentJob.from_row(
+                conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job1_id,)).fetchone()
+            )
+            branch_obj = get_branch(conn, job_obj.branch_id)
+            tpl_obj = get_template(conn, batch_obj.concept_code)
+            manifest_obj = parse_template_manifest(tpl_obj)
+
+            new_bg = ensure_agency_job_background(
+                conn,
+                job=job_obj,
+                batch=batch_obj,
+                branch=branch_obj,
+                template=tpl_obj,
+                manifest=manifest_obj,
+                settings=Settings(_env_file=None, llm_provider="gemini", gemini_api_key="dummy"),
+                base_dir=tmp_path,
+                campaign_assets_dir=tmp_path / "campaign_assets",
+                ai_drafts_dir=drafts_dir,
+                genai_client=object(),
+            )
+            assert new_bg is not None
+            assert new_bg != str(old_bg)
+            assert len(captured_calls) == 1
+            assert captured_calls[0]["headline_tr"] == "YENİ METİNLE GÜÇLÜ BAŞLA"
+            reloaded = ContentJob.from_row(
+                conn.execute("SELECT * FROM content_jobs WHERE id = ?", (job1_id,)).fetchone()
+            )
+            assert "_force_regenerate_background" not in reloaded.generated_props
+
+
+

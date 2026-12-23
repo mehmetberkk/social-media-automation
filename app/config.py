@@ -20,6 +20,9 @@ AI_DRAFTS_DIR = DATA_DIR / "tmp" / "ai_drafts"
 CUSTOM_TEMPLATE_PREVIEWS_DIR = DATA_DIR / "tmp" / "custom_template_previews"
 DB_PATH = DATA_DIR / "studio.db"
 
+DEFAULT_GEMINI_TEXT_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"
+
 
 class Settings(BaseSettings):
     """Ortam değişkenlerinden ve .env dosyasından yüklenen uygulama ayarları."""
@@ -153,7 +156,7 @@ class Settings(BaseSettings):
         ),
     )
     gemini_text_model: str = Field(
-        default="gemini-2.5-flash",
+        default=DEFAULT_GEMINI_TEXT_MODEL,
         validation_alias=AliasChoices(
             "STUDIO_GEMINI_TEXT_MODEL",
             "GEMINI_TEXT_MODEL",
@@ -161,7 +164,7 @@ class Settings(BaseSettings):
         ),
     )
     gemini_image_model: str = Field(
-        default="gemini-2.5-flash-image",
+        default=DEFAULT_GEMINI_IMAGE_MODEL,
         validation_alias=AliasChoices(
             "STUDIO_GEMINI_IMAGE_MODEL",
             "GEMINI_IMAGE_MODEL",

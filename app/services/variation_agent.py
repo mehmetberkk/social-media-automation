@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
-from app.config import Settings, get_settings
+from app.config import DEFAULT_GEMINI_TEXT_MODEL, Settings, get_settings
 from app.db.database import record_status_transition
 from app.db.models import (
     _TR_CHAR_MAP,
@@ -131,7 +131,37 @@ _CONCEPT_WRITING_GUIDES: dict[str, str] = {
         "2) `mid_quote_text` orta sahnede okunaklı, anlamlı tam bir motivasyon/rehberlik cümlesi olmalıdır. "
         "3) `mid_quote_author` varsa kurumun resmi adını yazmadan yalnızca '<İlçe> Eğitim Kadrosu' gibi genel bir imza kullan."
     ),
+    "agency_poster_post": (
+        "`agency_poster_post` ajans afişi için Final VIP reklam yazarlığı rehberi (FEW-SHOT): "
+        "1) `headline` kuru bir broşür etiketi ('Ara Tatil Etütleri' vb.) ASLA olamaz; gerçek Final VIP ajans "
+        "afişlerindeki gibi kısa, ritmik, ikili kontrast veya aksiyon kuran 3–6 kelimelik vurucu kanca yaz "
+        "(Gerçek ajans tonu örnekleri: 'NETİ UNUT, EKSİĞİ KAPAT', 'EZBERLEME, DOĞRUSUNU KAVRA', "
+        "'DENEME BİTTİ, PEKİ YA TEŞHİS?', 'DOĞRU SİSTEM SENİ HEDEFE TAŞIR', 'AYNI MASADA İKİ AYRI YOLCULUK'). "
+        "2) `subheadline` başlığı tekrar etmeden öğrenci/veliye somut kazanım veren akıcı tek cümle olmalıdır "
+        "(örn. 'Planlı çalışma, birebir rehberlik ve doğru analizle her konuda fark yarat.'). "
+        "3) `caption_body` Instagram'da kaydırmayı durduran doğal 2–3 cümle + net aksiyon çağrısı içermelidir."
+    ),
+    "custom_template": (
+        "Özel ajans şablonları (`custom_*`) için Final VIP reklam yazarlığı rehberi (FEW-SHOT): "
+        "1) `headline` (veya `overlay_title`) kısa, vurucu ve ikili zıtlık/eylem içeren gerçek ajans kancası olmalıdır "
+        "(Örnek ton: 'NETİ UNUT, EKSİĞİ KAPAT', 'STRATEJİNİ KUR, HEDEFİNE ULAŞ', 'DOĞRU PLAN, GÜÇLÜ GELECEK', "
+        "'ZAMANINI DEĞİL, ODAĞINI YÖNET'). "
+        "2) `subheadline` kampanyanın ortak bağlamını (`campaign_shared_context`) koruyarak somut faydayı "
+        "doğal Türkçe ile tamamlar. "
+        "3) Her şube için yalnızca ilçe adını değiştirip aynı cümleyi kopyalamak YASAKTIR; verilen `messaging_angle` "
+        "açısına göre farklı bir vurgu (strateji, birebir takip, hız, kalıcı kavrama veya deneme teşhisi) kullan."
+    ),
 }
+
+_BRANCH_MESSAGING_ANGLES: tuple[str, ...] = (
+    "Strateji ve doğru sistem odağı (planlı çalışma, net hedef belirleme)",
+    "Birebir rehberlik ve eksik teşhisi odağı (kişiye özel takip, deneme analizi)",
+    "Sınav hızı ve zaman yönetimi odağı (tempo, pratik soru çözümü, yüksek odak)",
+    "Ezbersiz kavrama ve kalıcı öğrenme odağı (mantığı anlama, sağlam akademik temel)",
+    "Süreç disiplini ve yüksek motivasyon odağı (düzenli rutin, güçlü eğitim kadrosu)",
+)
+
+SIMILARITY_DUPLICATE_THRESHOLD: float = 0.75
 
 
 class VariationError(Exception):
@@ -198,6 +228,56 @@ def normalize_for_dedup(text: str) -> str:
     lowered = text.replace("İ", "i").replace("I", "ı").lower()
     without_punct = re.sub(r"[^\w\s]|_", " ", lowered)
     return re.sub(r"\s+", " ", without_punct).strip()
+
+
+def compute_text_similarity(text_a: str, text_b: str) -> float:
+    """İki metin arasındaki kelime ve 2-gram Sørensen-Dice benzerliğini (0.0..1.0) döndürür."""
+    norm_a = normalize_for_dedup(text_a)
+    norm_b = normalize_for_dedup(text_b)
+    if not norm_a or not norm_b:
+        return 0.0
+    if norm_a == norm_b:
+        return 1.0
+
+    words_a = norm_a.split()
+    words_b = norm_b.split()
+    set_a = set(words_a)
+    set_b = set(words_b)
+    if not set_a or not set_b:
+        return 0.0
+
+    word_dice = (2.0 * len(set_a & set_b)) / (len(set_a) + len(set_b))
+
+    bigram_dice = 0.0
+    if len(words_a) >= 2 and len(words_b) >= 2:
+        bg_a = {(words_a[i], words_a[i + 1]) for i in range(len(words_a) - 1)}
+        bg_b = {(words_b[i], words_b[i + 1]) for i in range(len(words_b) - 1)}
+        if bg_a and bg_b:
+            bigram_dice = (2.0 * len(bg_a & bg_b)) / (len(bg_a) + len(bg_b))
+
+    return max(word_dice, bigram_dice)
+
+
+def is_duplicate_or_near_duplicate(
+    candidate_norm: str,
+    seen_norms: Sequence[str] | set[str],
+    *,
+    threshold: float = SIMILARITY_DUPLICATE_THRESHOLD,
+) -> bool:
+    """Birebir eşitlik veya `> threshold` (varsayılan %75) kelime/n-gram benzerliğinde True döndürür."""
+    if not candidate_norm:
+        return False
+    if candidate_norm in seen_norms:
+        return True
+    for existing in seen_norms:
+        if existing and compute_text_similarity(candidate_norm, existing) > threshold:
+            return True
+    return False
+
+
+def _pick_branch_messaging_angle(branch: BranchAccount, *, attempt: int = 1) -> str:
+    idx = (int(branch.id or 0) + max(0, int(attempt) - 1)) % len(_BRANCH_MESSAGING_ANGLES)
+    return _BRANCH_MESSAGING_ANGLES[idx]
 
 
 def get_primary_text_field_name(manifest: ConceptManifest) -> str:
@@ -851,8 +931,19 @@ def build_generated_props(
     shared_params: Mapping[str, Any],
     validated_output: VariationOutput,
     caption_text: str,
+    *,
+    hashtags_override: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Render ve önizleme için birleşik generated_props yapısını oluşturur."""
+    effective_hashtags = (
+        list(hashtags_override)
+        if hashtags_override is not None
+        else merge_hashtags(
+            branch.default_hashtags,
+            validated_output.hashtags,
+            max_hashtags=manifest.caption_rules.max_hashtags,
+        )
+    )
     props: dict[str, Any] = {
         "concept_code": manifest.code,
         "concept_version": manifest.version,
@@ -862,11 +953,7 @@ def build_generated_props(
         "brand_props": build_brand_props(branch, shared_params=shared_params),
         "caption_body": validated_output.caption_body,
         "caption_text": caption_text,
-        "hashtags": merge_hashtags(
-            branch.default_hashtags,
-            validated_output.hashtags,
-            max_hashtags=manifest.caption_rules.max_hashtags,
-        ),
+        "hashtags": effective_hashtags,
     }
     cleaned_stock_query = sanitize_stock_query_en(
         validated_output.stock_query_en,
@@ -1003,6 +1090,13 @@ class MockVariationProvider(VariationProvider):
         "disiplinli konu tekrarıyla",
         "güçlü akademik kadro desteğiyle",
         "planlı soru çözüm seanslarıyla",
+        "kişiye özel eksik kapatma rotasıyla",
+        "yüksek tempolu pratik kampıyla",
+        "ölçme değerlendirme takibiyle",
+        "ezbersiz kalıcı öğrenme modeliyle",
+        "düzenli haftalık koçluk sistemiyle",
+        "sınav stratejisi ve zaman yönetimiyle",
+        "verimli etüt ve mentorluk ağıyla",
     )
 
     _BADGE_PHRASES: tuple[str, ...] = (
@@ -1011,6 +1105,56 @@ class MockVariationProvider(VariationProvider):
         "Burs Fırsatı",
         "Özel Sınav Programı",
         "Hemen Başvur",
+        "Birebir Rehberlik",
+        "Yeni Dönem Fırsatı",
+        "VIP Eğitim Grubu",
+        "Ücretsiz Bilgi Al",
+        "Hızlandırma Kampı",
+    )
+
+    _HEADLINE_ANGLES: tuple[str, ...] = (
+        "Hedefe Odaklan",
+        "Doğru Planla",
+        "Hızını Artır",
+        "Eksiği Kapat",
+        "Stratejini Kur",
+        "Fark Yarat",
+        "Zirveye Yürü",
+        "Temponu Koru",
+        "Geleceğini Tasarla",
+        "Adımını Güçlendir",
+        "Netini Yükselt",
+        "Yolunu Çiz",
+    )
+
+    _HOOK_TEMPLATES: tuple[str, ...] = (
+        "{district} şubemizde {angle} yeni döneme hazırız.",
+        "{district} öğrencileri için {angle} güçlü başlangıç zamanı.",
+        "Sınav yolculuğunda {district} farkıyla {angle} öne geç.",
+        "{district} merkezde {angle} başarı hikayeni yaz.",
+        "Hayallerine ulaşmak için {district} kampüsünde {angle} buluşalım.",
+        "{district} eğitim ekibimiz {angle} her adımda yanında.",
+        "Zamanı verimli kullan: {district} bünyesinde {angle} ilerle.",
+        "Hedefin büyükse {district} sınıflarında {angle} yerini al.",
+        "Doğru yönlendirme için {district} kadrosu {angle} bekliyor.",
+        "Kontenjan dolmadan {district} noktasında {angle} tanış.",
+        "Geleceğe hazırlıkta {district} adresinde {angle} farkı gör.",
+        "İstikrarlı yükseliş için {district} programlarında {angle} başla.",
+    )
+
+    _CAPTION_TEMPLATES: tuple[str, ...] = (
+        "{display_name} ({district}/{city}) ekibi {topic} sürecinde {angle} öğrencilerin yanında. Detaylar ve kayıt için hemen ulaşın.",
+        "{district} merkezli {display_name}, {topic} kapsamında {angle} güçlü bir hazırlık sunuyor. Kontenjan dolmadan bilgi alın.",
+        "Sınav maratonunda yalnız değilsin: {display_name} {district} şubesinde {angle} fark yaratıyoruz. {topic} başvuruları açık.",
+        "{city} {district} öğrencileri için {topic} dönemi başlıyor; {display_name} {angle} hedeflere giden yolu netleştiriyor.",
+        "Başarı tesadüf değildir: {display_name} ({district}) {angle} disiplinli bir rutin kuruyor. {topic} kaydınızı oluşturun.",
+        "{topic} hazırlığında doğru adres {display_name}! {district} şubemizde {angle} her soruda hız kazanmak için arayın.",
+        "Planlı çalışma farkı {display_name} {district} sınıflarında: {angle} eksikleri geride bırakın. {topic} kayıt fırsatını kaçırmayın.",
+        "Yüksek odak ve doğru strateji {display_name} ({district}/{city}) çatısı altında {angle} birleşiyor. {topic} için yerinizi ayırtın.",
+        "Geleceğini bugünden tasarla: {district} {display_name} kadrosu {topic} boyunca {angle} rehberlik ediyor. Hemen iletişime geçin.",
+        "Kişiye özel takip arayanlar için {display_name} {district} şubesinde {angle} yeni gruplar açıldı. {topic} detaylarını inceleyin.",
+        "{topic} yolculuğunda net artışı sağlayan {display_name} ({district}), {angle} sağlam temel atıyor. Ücretsiz görüşme randevusu alın.",
+        "{district} ve {city} genelinde güvenilen {display_name}, {topic} programı ile {angle} zirveye taşıyor. Kayıt avantajlarını sorun.",
     )
 
     def generate(
@@ -1022,17 +1166,21 @@ class MockVariationProvider(VariationProvider):
         avoid_texts: Sequence[str] = (),
         attempt: int = 1,
         retry_reason: str | None = None,
+        logo_only: bool = False,
     ) -> VariationOutput:
         district = branch.district.strip()
         city = branch.city.strip()
-        tone = branch.tone_notes.strip() or "samimi ve motive edici"
-        variant_idx = (branch.id + attempt + len(avoid_texts)) % len(self._ANGLE_PHRASES)
+        variant_idx = (
+            (attempt + len(avoid_texts)) % len(self._ANGLE_PHRASES)
+            if logo_only
+            else (branch.id + attempt + len(avoid_texts)) % len(self._ANGLE_PHRASES)
+        )
         angle = self._ANGLE_PHRASES[variant_idx]
+        headline_angle = self._HEADLINE_ANGLES[variant_idx % len(self._HEADLINE_ANGLES)]
         retry_tag = f" [V{attempt}.{len(avoid_texts) + 1}]" if attempt > 1 or avoid_texts else ""
         active_year = date.today().year
 
         custom_raw_values = _extract_custom_raw_values(shared_params)
-        custom_context = _extract_custom_campaign_context(manifest, shared_params)
         is_custom = manifest.code.startswith("custom_")
         fallback_custom_topic = ""
         if is_custom and custom_raw_values:
@@ -1062,10 +1210,41 @@ class MockVariationProvider(VariationProvider):
         for spec in manifest.text_fields:
             if spec.name in FACTUAL_LOCKABLE_TEXT_FIELDS:
                 candidate = locked_factual.get(spec.name) or factual_defaults[spec.name]
+            elif logo_only:
+                if spec.name in ("headline", "intro_banner_text", "overlay_title"):
+                    candidate = f"{headline_angle} — {topic}{retry_tag}"
+                    if len(candidate) > spec.max_chars:
+                        candidate = f"{headline_angle}: {topic}{retry_tag}"
+                    if len(candidate) > spec.max_chars:
+                        candidate = f"{headline_angle}{retry_tag}"
+                elif spec.name == "caption_hook":
+                    candidate = f"Yeni dönemde {angle} hedeflerine emin adımlarla ilerle.{retry_tag}"
+                elif spec.name == "badge_text":
+                    badge_phrase = self._BADGE_PHRASES[variant_idx % len(self._BADGE_PHRASES)]
+                    candidate = f"{badge_phrase}{retry_tag}"
+                elif spec.name == "subheadline":
+                    candidate = f"Planlı çalışma ve {angle} her adımda yanında.{retry_tag}"
+                elif spec.name in ("body_or_quote", "mid_quote_text"):
+                    candidate = (
+                        f"Disiplinli program ve {angle} sınav hedeflerine güvenle ulaş.{retry_tag}"
+                    )
+                elif spec.name in ("quote_author", "mid_quote_author"):
+                    candidate = "Eğitim Kadromuz"
+                elif spec.name == "pill_tags":
+                    candidate = "PLANLA • PEKİŞTİR • ÇÖZÜMLE"
+                elif spec.name == "footer_tagline":
+                    candidate = "Detaylı bilgi ve kayıt için bize ulaşın."
+                else:
+                    candidate = f"{topic} — {spec.label}{retry_tag}"
             elif spec.name in ("headline", "intro_banner_text", "overlay_title"):
-                candidate = f"{district}: {topic}{retry_tag}"
+                candidate = f"{district}: {headline_angle} — {topic}{retry_tag}"
+                if len(candidate) > spec.max_chars:
+                    candidate = f"{district} {headline_angle}: {topic}{retry_tag}"
+                if len(candidate) > spec.max_chars:
+                    candidate = f"{district} {headline_angle}{retry_tag}"
             elif spec.name == "caption_hook":
-                candidate = f"{district} şubemizde {angle} yeni döneme hazırız.{retry_tag}"
+                hook_tpl = self._HOOK_TEMPLATES[variant_idx % len(self._HOOK_TEMPLATES)]
+                candidate = hook_tpl.format(district=district, angle=angle) + retry_tag
             elif spec.name == "badge_text":
                 badge_phrase = self._BADGE_PHRASES[variant_idx % len(self._BADGE_PHRASES)]
                 candidate = f"{district} {badge_phrase}{retry_tag}"
@@ -1073,7 +1252,7 @@ class MockVariationProvider(VariationProvider):
                 if is_custom:
                     candidate = f"{branch.display_name} ile {angle}{retry_tag}"
                 else:
-                    candidate = f"{city} / {district} öğrencileri için özel program"
+                    candidate = f"{city} / {district} öğrencileri için {angle}"
             elif spec.name in ("body_or_quote", "mid_quote_text"):
                 candidate = (
                     f"{branch.display_name} ile {district} merkezde {angle} "
@@ -1090,19 +1269,26 @@ class MockVariationProvider(VariationProvider):
 
             text_fields[spec.name] = _fit_text(candidate, spec.max_chars)
 
-        context_clause = ""
-        if is_custom and custom_context:
-            joined_ctx = "; ".join(custom_context.values())
-            if len(joined_ctx) > 180:
-                joined_ctx = joined_ctx[:177].rstrip() + "..."
-            context_clause = f" Kampanya detayları: {joined_ctx}."
-        caption_body = (
-            f"{branch.display_name} ({district}/{city}) olarak {topic} kapsamında "
-            f"{angle} yanınızdayız.{context_clause} İletişim tonu: {tone}.{retry_tag}"
-        )
-
-        district_tag = re.sub(r"[^a-z0-9]", "", branch.slug.split("-")[0]) or "sube"
-        hashtags = [f"#{district_tag}egitim", f"#yks{active_year}", "#basari"]
+        if logo_only:
+            caption_body = (
+                f"{topic[:60]} sürecinde {angle} öğrencilerin yanındayız. "
+                f"Detaylar ve kayıt için hemen ulaşın.{retry_tag}"
+            )
+            hashtags = ["#egitim", f"#yks{active_year}", "#basari"]
+        else:
+            cap_tpl = self._CAPTION_TEMPLATES[variant_idx % len(self._CAPTION_TEMPLATES)]
+            caption_body = (
+                cap_tpl.format(
+                    display_name=branch.display_name,
+                    district=district,
+                    city=city,
+                    topic=topic[:60],
+                    angle=angle,
+                )
+                + retry_tag
+            )
+            district_tag = re.sub(r"[^a-z0-9]", "", branch.slug.split("-")[0]) or "sube"
+            hashtags = [f"#{district_tag}egitim", f"#yks{active_year}", "#basari"]
 
         return VariationOutput(
             text_fields=text_fields,
@@ -1141,6 +1327,7 @@ class HttpLLMVariationProvider(VariationProvider):
         shared_params: Mapping[str, Any],
         avoid_texts: Sequence[str],
         attempt: int,
+        logo_only: bool = False,
     ) -> tuple[str, str]:
         system_prompt = (
             "Sen bir eğitim kurumu (dershane) sosyal medya metin yazarısın. "
@@ -1152,6 +1339,11 @@ class HttpLLMVariationProvider(VariationProvider):
             "stock_query_en (opsiyonel 2-5 kelimelik İngilizce stok fotoğraf arama terimi, marka verisi içermez; "
             "her zaman eğitim/öğrenci/çalışma/okul/sınav temalı temiz İngilizce kelimeler üret, moda/kıyafet vb. alakasız konular yasak)."
         )
+        if logo_only:
+            system_prompt += (
+                " MARKA GENELİ TEK ANA METİN MODU: Şube adı, şehir, ilçe veya @kullanıcı adı YAZMA; "
+                "tüm şubelerde birebir aynı kullanılacak marka genelinde temiz Türkçe metin üret."
+            )
         fields_desc = [
             {
                 "name": f.name,
@@ -1164,16 +1356,19 @@ class HttpLLMVariationProvider(VariationProvider):
         user_payload: dict[str, Any] = {
             "concept_code": manifest.code,
             "concept_name": manifest.name,
-            "branch_context": {
-                "city": branch.city,
-                "district": branch.district,
-                "tone_notes": branch.tone_notes,
-            },
             "shared_params": dict(shared_params),
             "required_text_fields": fields_desc,
             "max_hashtags": manifest.caption_rules.max_hashtags,
             "attempt": attempt,
         }
+        if not logo_only:
+            user_payload["branch_context"] = {
+                "city": branch.city,
+                "district": branch.district,
+                "tone_notes": branch.tone_notes,
+            }
+        else:
+            user_payload["scope"] = "brand_wide_logo_only"
         if avoid_texts:
             user_payload["avoid_exact_texts"] = list(avoid_texts)
         return system_prompt, json.dumps(user_payload, ensure_ascii=False)
@@ -1216,6 +1411,7 @@ class HttpLLMVariationProvider(VariationProvider):
         avoid_texts: Sequence[str] = (),
         attempt: int = 1,
         retry_reason: str | None = None,
+        logo_only: bool = False,
     ) -> VariationOutput:
         system_prompt, user_prompt = self._build_prompts(
             branch=branch,
@@ -1223,11 +1419,12 @@ class HttpLLMVariationProvider(VariationProvider):
             shared_params=shared_params,
             avoid_texts=avoid_texts,
             attempt=attempt,
+            logo_only=logo_only,
         )
 
         if self.provider == "gemini":
             base = self.base_url or "https://generativelanguage.googleapis.com"
-            model = self.model or "gemini-2.0-flash"
+            model = self.model or DEFAULT_GEMINI_TEXT_MODEL
             url = f"{base}/v1beta/models/{model}:generateContent?key={self.api_key}"
             headers = {"Content-Type": "application/json"}
             payload: dict[str, Any] = {
@@ -1298,29 +1495,35 @@ def _build_structured_variation_prompts(
     attempt: int,
     retry_reason: str | None,
     today: date | None = None,
+    logo_only: bool = False,
 ) -> tuple[str, str]:
     active_date = today or date.today()
     active_year = active_date.year
     locked_factual = extract_factual_shared_fields(shared_params)
     custom_context = _extract_custom_campaign_context(manifest, shared_params)
+    branch_angle = "" if logo_only else _pick_branch_messaging_angle(branch, attempt=attempt)
     one_shot_example = json.dumps(
         {
             "text_fields": {
-                "headline": "Bakırköy'de Ara Tatil Etütleri",
-                "subheadline": "Eksik konular için planlı çalışma fırsatı",
+                "headline": "NETİ UNUT, EKSİĞİ KAPAT",
+                "subheadline": "Birebir rehberlik ve doğru analizle her soruda öne geç.",
                 "body_or_quote": (
-                    "Düzenli deneme analizi ve birebir soru çözüm dersleriyle "
-                    "sınav hedeflerinize emin adımlarla hazırlanın."
+                    "Düzenli deneme teşhisi ve planlı soru çözüm seanslarıyla "
+                    "sınav hedeflerine emin adımlarla ilerle."
                 ),
-                "quote_author": "Bakırköy Rehberlik Birimi",
-                "pill_tags": "Etüt • Deneme • Rehberlik",
+                "quote_author": "Eğitim Kadromuz" if logo_only else "Bakırköy Rehberlik Birimi",
+                "pill_tags": "NOT AL • PEKİŞTİR • ÇÖZÜMLE",
             },
             "caption_body": (
-                "Bakırköy şubemizde ara tatil hızlandırma ve soru çözüm grupları "
-                "için erken kayıt dönemi başladı. Sınırlı kontenjan fırsatlarından "
-                "yararlanmak için şubemizden bilgi alın ve hemen kayıt olun."
+                "Sadece çok çalışmak değil, eksiği doğru teşhis etmek fark yaratır. "
+                "Birebir rehberlik ve yeni dönem programlarımız hakkında "
+                "detaylı bilgi almak için hemen bize ulaşın."
+                if logo_only
+                else "Sadece çok çalışmak değil, eksiği doğru teşhis etmek fark yaratır. "
+                "Bakırköy şubemizde birebir rehberlik ve yeni dönem programlarımız hakkında "
+                "detaylı bilgi almak için hemen bize ulaşın."
             ),
-            "hashtags": ["#erkenkayit", "#dershane", f"#yks{active_year}"],
+            "hashtags": ["#birebirrehberlik", "#finalvip", f"#yks{active_year}"],
             "stock_query_en": "students studying classroom desk",
         },
         ensure_ascii=False,
@@ -1345,9 +1548,11 @@ def _build_structured_variation_prompts(
         "KURALLAR:",
         "1) Alan etiketlerini ve yer tutucuları ('Ana Başlık', 'Alt Başlık', 'Kanca', "
         "'Alıntı veya Gövde Metni', 'Caption', 'Etiketler' veya 'headline' gibi alan adlarını) "
-        "AYNEN ÇIKTI OLARAK YAZMA. Her alana kampanya konusuna ve şube ilçesine uygun özgün "
-        "bir Türkçe metin yaz.",
-        "2) `branch_context.tone_notes` içindeki iletişim tonu sıfatlarını ('Akademik, Dinamik', "
+        "AYNEN ÇIKTI OLARAK YAZMA. Her alana kampanya konusuna uygun özgün bir Türkçe metin yaz.",
+        "2) İletişim tonu sıfatlarını ('Akademik, Dinamik', 'Samimi', 'Disiplinli' gibi) "
+        "kelimesi kelimesine başlığa veya gövde metnine kopyalama."
+        if logo_only
+        else "2) `branch_context.tone_notes` içindeki iletişim tonu sıfatlarını ('Akademik, Dinamik', "
         "'Samimi', 'Disiplinli' gibi) kelimesi kelimesine başlığa veya gövde metnine kopyalama; "
         "bunları yalnızca yazım üslubunu belirleyen bir rehber olarak kullan.",
         "3) Yalnızca ham kampanya adını/konusunu tek başına başlık ya da caption olarak AYNEN "
@@ -1360,6 +1565,11 @@ def _build_structured_variation_prompts(
         "'kayıt olun', 'bilgi alın', 'kontenjan', 'erken kayıt', 'birebir rehberlik', "
         "'deneme analizi' gibi doğal ifadeler tercih et.",
         "5) `caption_body` en az 2 anlamlı ve eksiksiz Türkçe cümle içermelidir "
+        "(1. cümle: kampanya faydası ve bilgilendirme; 2. cümle: harekete geçirici çağrı) "
+        "ve kampanya başlığının veya kanca cümlenin birebir kopyası olmamalıdır. "
+        "Metin içinde ham telefon, URL veya `@handle` yazma."
+        if logo_only
+        else "5) `caption_body` en az 2 anlamlı ve eksiksiz Türkçe cümle içermelidir "
         "(1. cümle: şube ilçe bağlamına uygun bilgilendirme; 2. cümle: harekete geçirici çağrı) "
         "ve kampanya başlığının veya kanca cümlenin birebir kopyası olmamalıdır. "
         "`caption_rules.include_contact_block` veya `include_address` doğruysa telefon/adres "
@@ -1368,13 +1578,19 @@ def _build_structured_variation_prompts(
         f"(örn. '#erkenkayit', '#dershane', '#yks{active_year}'); harf hatası veya bitişik anlamsız kelimeler üretme.",
         "7) Her alan için manifestteki `max_chars` maksimum karakter sınırına (boşluklar "
         "ve noktalama işaretleri dahil) kesinlikle uy ve sonuna '...' koyarak kelime kesme.",
-        "8) ŞUBE ÖZGÜNLÜĞÜ VE OLGUSAL SABİTLİK: `headline`, `caption_hook`, `caption_body` ve "
+        "8) TEK ANA TASARIM (LOGO_ONLY) KURALI: Partideki tüm şubelerde BİREBİR AYNI "
+        "metin seti kullanılacak, şubeler arasında yalnızca logo/imza değişecektir. "
+        "Bu nedenle başlık, alt başlık, rozet, CTA, açıklama/caption ve hashtag'lerde "
+        "ASLA şube adı, ilçe adı, şehir adı veya '@kullanici' geçirme; tüm şubelere uyan "
+        "marka genelinde temiz ve vurucu Türkçe metin üret."
+        if logo_only
+        else "8) ŞUBE ÖZGÜNLÜĞÜ VE OLGUSAL SABİTLİK: `headline`, `caption_hook`, `caption_body` ve "
         "`badge_text` alanlarını şubenin `branch_context.district` ilçesine ve `branch_context.tone_notes` "
         "üslubuna göre her şube için doğal ve özgün biçimde farklılaştır. Buna karşın kampanya formundan "
         "gelen ortak olgusal/yapısal alanlar (`exam_date`, `exam_days`, `target_grades`, `cta_text`, "
         "ortak kampanya konusu) tüm şubelerde BİREBİR AYNI kalmalıdır; şubeye göre farklı sınav ayı, "
         "farklı gün veya farklı sınıf seviyesi ASLA uydurma.",
-        f"ÖRNEK ÇIKTI STİLİ (buradaki ilçe ve kampanya adını kopyalama; yalnızca mevcut "
+        f"ÖRNEK ÇIKTI STİLİ (buradaki kampanya adını kopyalama; yalnızca mevcut "
         f"şemada istenen `text_fields` anahtarlarını doldur): {one_shot_example}",
         "Yalnızca verilen JSON şemasına birebir uyan geçerli JSON döndür; açıklama "
         "veya markdown kod çiti ekleme.",
@@ -1389,13 +1605,25 @@ def _build_structured_variation_prompts(
     if custom_context or manifest.code.startswith("custom_"):
         system_parts.append(
             "KAMPANYA DÜZEYİNDE ORTAK BAĞLAM (Q1→A): `campaign_shared_context` içindeki dinamik "
+            "alan girdileri tüm şubeler için ortak kampanya bağlamıdır; bu veriyi koruyarak "
+            "şube veya ilçe adı geçirmeyen marka genelinde tek bir ana metin seti üret."
+            if logo_only
+            else "KAMPANYA DÜZEYİNDE ORTAK BAĞLAM (Q1→A): `campaign_shared_context` içindeki dinamik "
             "alan girdileri tüm şubeler için ortak olgusal/kampanya bağlamıdır; bu veriyi koruyarak "
             "her şube için `headline` / `overlay_title`, `subheadline`, `badge_text` ve `caption_body` "
             "metinlerini şubenin ilçesine ve iletişim tonuna göre özgün çeşitlendir."
         )
     concept_guide = _CONCEPT_WRITING_GUIDES.get(manifest.code)
+    if not concept_guide and manifest.code.startswith("custom_"):
+        concept_guide = _CONCEPT_WRITING_GUIDES.get("custom_template")
     if concept_guide:
         system_parts.append(concept_guide)
+    if not logo_only and branch_angle:
+        system_parts.append(
+            f"BU ŞUBE İÇİN ÖNERİLEN MESAJ AÇISI: {branch_angle}. "
+            "Diğer şubelerle aynı cümle iskeletini yalnızca ilçe adını değiştirerek tekrarlama; "
+            "bu açıya özel özgün bir kanca ve fayda kurgusu yaz."
+        )
     if retry_reason or avoid_texts:
         system_parts.append(
             "YENİDEN DENEME KURALI: Verilen `retry_reason` sorununu mutlaka düzelt; "
@@ -1422,27 +1650,31 @@ def _build_structured_variation_prompts(
         "current_year": active_year,
         "concept_code": manifest.code,
         "concept_name": manifest.name,
-        "branch_context": {
-            "city": branch.city,
-            "district": branch.district,
-            "handle": branch.handle,
-            "has_phone": bool(primary_phone),
-            "has_address": bool(branch.address.strip()),
-            "tone_notes": branch.tone_notes,
-        },
         "shared_params": dict(shared_params),
         **({"campaign_shared_context": custom_context} if custom_context else {}),
         **({"locked_factual_fields": locked_factual} if locked_factual else {}),
         "text_fields": fields_desc,
         "caption_rules": {
             "required": manifest.caption_rules.required,
-            "include_contact_block": manifest.caption_rules.include_contact_block,
-            "include_address": manifest.caption_rules.include_address,
-            "include_brand_tagline": manifest.caption_rules.include_brand_tagline,
+            "include_contact_block": False if logo_only else manifest.caption_rules.include_contact_block,
+            "include_address": False if logo_only else manifest.caption_rules.include_address,
+            "include_brand_tagline": False if logo_only else manifest.caption_rules.include_brand_tagline,
             "max_hashtags": manifest.caption_rules.max_hashtags,
         },
         "attempt": attempt,
     }
+    if logo_only:
+        user_payload["scope"] = "brand_wide_logo_only"
+    else:
+        user_payload["branch_context"] = {
+            "city": branch.city,
+            "district": branch.district,
+            "handle": branch.handle,
+            "has_phone": bool(primary_phone),
+            "has_address": bool(branch.address.strip()),
+            "tone_notes": branch.tone_notes,
+            "messaging_angle": branch_angle,
+        }
     if avoid_texts:
         user_payload["forbidden_texts"] = list(avoid_texts)
         user_payload["instruction"] = (
@@ -1489,6 +1721,7 @@ class OllamaVariationProvider(VariationProvider):
         avoid_texts: Sequence[str],
         attempt: int,
         retry_reason: str | None,
+        logo_only: bool = False,
     ) -> tuple[str, str]:
         return _build_structured_variation_prompts(
             branch=branch,
@@ -1497,6 +1730,7 @@ class OllamaVariationProvider(VariationProvider):
             avoid_texts=avoid_texts,
             attempt=attempt,
             retry_reason=retry_reason,
+            logo_only=logo_only,
         )
 
     def _post_chat(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1576,6 +1810,7 @@ class OllamaVariationProvider(VariationProvider):
         avoid_texts: Sequence[str] = (),
         attempt: int = 1,
         retry_reason: str | None = None,
+        logo_only: bool = False,
     ) -> VariationOutput:
         system_prompt, user_prompt = self._build_prompts(
             branch=branch,
@@ -1584,6 +1819,7 @@ class OllamaVariationProvider(VariationProvider):
             avoid_texts=avoid_texts,
             attempt=attempt,
             retry_reason=retry_reason,
+            logo_only=logo_only,
         )
         url = f"{self.base_url}/api/chat"
         payload: dict[str, Any] = {
@@ -1634,7 +1870,7 @@ class OllamaVariationProvider(VariationProvider):
             output,
             manifest,
             shared_params=shared_params,
-            branch=branch,
+            branch=None if logo_only else branch,
         )
 
 
@@ -1709,7 +1945,7 @@ def _sanitize_gemini_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
 class GeminiVariationProvider(VariationProvider):
     """Resmi `google-genai` SDK'sı ile Gemini metin varyasyonu üreten sağlayıcı."""
 
-    DEFAULT_MODEL = "gemini-2.5-flash"
+    DEFAULT_MODEL = DEFAULT_GEMINI_TEXT_MODEL
 
     def __init__(
         self,
@@ -1860,6 +2096,7 @@ class GeminiVariationProvider(VariationProvider):
         avoid_texts: Sequence[str] = (),
         attempt: int = 1,
         retry_reason: str | None = None,
+        logo_only: bool = False,
     ) -> VariationOutput:
         from app.services.google_ai_service import GoogleAIError, create_genai_client
 
@@ -1870,6 +2107,7 @@ class GeminiVariationProvider(VariationProvider):
             avoid_texts=avoid_texts,
             attempt=attempt,
             retry_reason=retry_reason,
+            logo_only=logo_only,
         )
         raw_schema = build_variation_response_model(manifest).model_json_schema()
         response_schema = _sanitize_gemini_schema(raw_schema)
@@ -1879,6 +2117,7 @@ class GeminiVariationProvider(VariationProvider):
         except GoogleAIError as exc:
             raise VariationProviderError(str(exc)) from exc
 
+        validation_branch = None if logo_only else branch
         raw_text = self._call_gemini(
             active_client,
             system_prompt=system_prompt,
@@ -1890,7 +2129,7 @@ class GeminiVariationProvider(VariationProvider):
                 raw_text,
                 manifest=manifest,
                 shared_params=shared_params,
-                branch=branch,
+                branch=validation_branch,
             )
         except VariationSchemaError as first_exc:
             repaired_raw = self._repair_variation_output(
@@ -1905,7 +2144,7 @@ class GeminiVariationProvider(VariationProvider):
                 repaired_raw,
                 manifest=manifest,
                 shared_params=shared_params,
-                branch=branch,
+                branch=validation_branch,
             )
 
 
@@ -1954,6 +2193,7 @@ def _invoke_provider_generate(
     avoid_texts: Sequence[str],
     attempt: int,
     retry_reason: str | None,
+    logo_only: bool = False,
 ) -> VariationOutput:
     kwargs: dict[str, Any] = {
         "branch": branch,
@@ -1964,13 +2204,84 @@ def _invoke_provider_generate(
     }
     try:
         sig = inspect.signature(provider.generate)
-        if "retry_reason" in sig.parameters or any(
+        has_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        ):
+        )
+        if "retry_reason" in sig.parameters or has_var_kw:
             kwargs["retry_reason"] = retry_reason
+        if logo_only and ("logo_only" in sig.parameters or has_var_kw):
+            kwargs["logo_only"] = True
     except (TypeError, ValueError):
         pass
     return provider.generate(**kwargs)
+
+
+def compose_logo_only_caption(
+    caption_body: str,
+    final_hashtags: Sequence[str],
+    caption_rules: CaptionRules,
+) -> str:
+    """logo_only modunda şube adı/telefonu/adresi içermeyen ortak caption metni üretir."""
+    blocks: list[str] = []
+    body = caption_body.strip()
+    if body:
+        blocks.append(body)
+    if caption_rules.max_hashtags > 0 and final_hashtags:
+        blocks.append(" ".join(final_hashtags))
+    return "\n\n".join(blocks)
+
+
+def _apply_logo_only_copy_to_job(
+    conn: sqlite3.Connection,
+    *,
+    job: ContentJob,
+    branch: BranchAccount,
+    batch: CampaignBatch,
+    manifest: ConceptManifest,
+    validated: VariationOutput,
+    final_hashtags: list[str],
+    caption_text: str,
+    transition_note: str,
+    actor: str,
+    timestamp: datetime,
+) -> ContentJob:
+    generated_props = build_generated_props(
+        branch,
+        manifest,
+        batch.shared_params,
+        validated,
+        caption_text,
+        hashtags_override=final_hashtags,
+    )
+    if can_transition(job.status, JobStatus.METIN_HAZIR):
+        updated_job = job.transition_to(
+            JobStatus.METIN_HAZIR,
+            note=transition_note,
+            now=timestamp,
+        )
+        from_status: JobStatus | None = job.status
+    else:
+        updated_job = job.model_copy(update={"updated_at": timestamp})
+        from_status = None
+
+    updated_job = updated_job.model_copy(
+        update={
+            "text_fields": dict(validated.text_fields),
+            "caption": caption_text,
+            "hashtags": list(final_hashtags),
+            "generated_props": generated_props,
+            "error_message": None,
+            "error_log": None,
+        }
+    )
+    _persist_job_update(
+        conn,
+        updated_job,
+        from_status=from_status,
+        actor=actor,
+        note=transition_note if from_status is not None else None,
+    )
+    return updated_job
 
 
 class VariationService:
@@ -2012,6 +2323,22 @@ class VariationService:
         ).fetchall()
         jobs = [ContentJob.from_row(row) for row in job_rows]
 
+        target_statuses = {
+            JobStatus.TASLAK,
+            JobStatus.REVIZE_GEREKLI,
+            JobStatus.HATA,
+        }
+
+        if batch.branch_mode == "logo_only":
+            return self._generate_logo_only_for_batch(
+                conn,
+                batch=batch,
+                manifest=manifest,
+                jobs=jobs,
+                target_statuses=target_statuses,
+                now=now,
+            )
+
         seen_fields: dict[str, set[str]] = {
             spec.name: set()
             for spec in manifest.text_fields
@@ -2021,11 +2348,6 @@ class VariationService:
         locked_factual_fields: dict[str, str] = extract_factual_shared_fields(
             batch.shared_params
         )
-        target_statuses = {
-            JobStatus.TASLAK,
-            JobStatus.REVIZE_GEREKLI,
-            JobStatus.HATA,
-        }
 
         for existing_job in jobs:
             if existing_job.status not in target_statuses:
@@ -2066,12 +2388,184 @@ class VariationService:
 
         return BatchVariationResult(batch_id=batch_id, results=results)
 
+    def _generate_master_logo_only_output(
+        self,
+        *,
+        branch: BranchAccount,
+        batch: CampaignBatch,
+        manifest: ConceptManifest,
+        initial_avoid_texts: Sequence[str] = (),
+    ) -> tuple[VariationOutput, list[str], str, int]:
+        """logo_only modu için tek bir marka geneli ana metin seti üretir (kopya/açı yok)."""
+        avoid_texts = list(initial_avoid_texts)
+        attempt = 0
+        schema_retries_used = 0
+        retry_reason: str | None = None
+        effective_shared_params = dict(batch.shared_params)
+        locked_factual = extract_factual_shared_fields(batch.shared_params)
+        for fkey, fval in locked_factual.items():
+            if fval and not str(effective_shared_params.get(fkey) or "").strip():
+                effective_shared_params[fkey] = fval
+
+        while True:
+            attempt += 1
+            try:
+                raw_output = _invoke_provider_generate(
+                    self.provider,
+                    branch=branch,
+                    manifest=manifest,
+                    shared_params=effective_shared_params,
+                    avoid_texts=tuple(avoid_texts),
+                    attempt=attempt,
+                    retry_reason=retry_reason,
+                    logo_only=True,
+                )
+                validated = validate_variation_output(
+                    raw_output,
+                    manifest,
+                    shared_params=effective_shared_params,
+                    branch=None,
+                )
+            except VariationSchemaError as exc:
+                if schema_retries_used < self.max_schema_retries:
+                    schema_retries_used += 1
+                    retry_reason = (
+                        f"Önceki çıktı doğrulama veya karakter sınırı kuralını ihlal etti: {exc} "
+                        "Şube veya ilçe adı geçirmeyen, marka genelinde temiz Türkçe ana metin üret."
+                    )
+                    continue
+                raise
+
+            final_hashtags = merge_hashtags(
+                (),
+                validated.hashtags,
+                max_hashtags=manifest.caption_rules.max_hashtags,
+            )
+            caption_text = compose_logo_only_caption(
+                validated.caption_body,
+                final_hashtags,
+                manifest.caption_rules,
+            )
+            return validated, final_hashtags, caption_text, attempt
+
+    def _generate_logo_only_for_batch(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        batch: CampaignBatch,
+        manifest: ConceptManifest,
+        jobs: list[ContentJob],
+        target_statuses: set[JobStatus],
+        now: datetime | None,
+    ) -> BatchVariationResult:
+        """logo_only partisi için LLM'i yalnızca 1 kez çağırır ve çıktıyı tüm şube işlerine kopyalar."""
+        pending_jobs = [job for job in jobs if job.status in target_statuses]
+        if not pending_jobs:
+            return BatchVariationResult(batch_id=batch.id or 0, results=[])
+
+        timestamp = now or datetime.now(timezone.utc)
+        existing_master = next(
+            (
+                job
+                for job in jobs
+                if job.status not in target_statuses and (job.text_fields or job.caption)
+            ),
+            None,
+        )
+
+        attempt = 0
+        if existing_master is not None:
+            caption_body = str(
+                existing_master.generated_props.get("caption_body")
+                or existing_master.caption
+                or ""
+            ).strip()
+            validated = VariationOutput(
+                text_fields=dict(existing_master.text_fields or {}),
+                caption_body=caption_body,
+                hashtags=list(existing_master.hashtags or []),
+                stock_query_en=str(
+                    existing_master.generated_props.get("stock_query_en") or ""
+                ),
+            )
+            final_hashtags = list(existing_master.hashtags or [])
+            caption_text = existing_master.caption or ""
+            transition_note = "Mevcut ana metin yeni/bekleyen şube işlerine kopyalandı."
+        else:
+            first_branch = get_branch(conn, pending_jobs[0].branch_id)
+            try:
+                (
+                    validated,
+                    final_hashtags,
+                    caption_text,
+                    attempt,
+                ) = self._generate_master_logo_only_output(
+                    branch=first_branch,
+                    batch=batch,
+                    manifest=manifest,
+                )
+            except VariationError as exc:
+                err_msg = str(exc)
+                err_results: list[BranchVariationResult] = []
+                for job in pending_jobs:
+                    branch = get_branch(conn, job.branch_id)
+                    updated_job = _mark_job_error(
+                        conn,
+                        job,
+                        error_msg=err_msg,
+                        now=timestamp,
+                    )
+                    err_results.append(
+                        BranchVariationResult(
+                            job=updated_job,
+                            branch_id=branch.id,
+                            branch_slug=branch.slug,
+                            attempts=max(1, attempt or (1 + self.max_schema_retries)),
+                            succeeded=False,
+                            duplicate_detected=False,
+                            error=err_msg,
+                        )
+                    )
+                return BatchVariationResult(batch_id=batch.id or 0, results=err_results)
+            transition_note = (
+                f"Tek ana metin üretildi ve tüm şubelere uygulandı (deneme {attempt})."
+            )
+
+        results: list[BranchVariationResult] = []
+        for job in pending_jobs:
+            branch = get_branch(conn, job.branch_id)
+            updated_job = _apply_logo_only_copy_to_job(
+                conn,
+                job=job,
+                branch=branch,
+                batch=batch,
+                manifest=manifest,
+                validated=validated,
+                final_hashtags=final_hashtags,
+                caption_text=caption_text,
+                transition_note=transition_note,
+                actor="system",
+                timestamp=timestamp,
+            )
+            results.append(
+                BranchVariationResult(
+                    job=updated_job,
+                    branch_id=branch.id,
+                    branch_slug=branch.slug,
+                    attempts=max(1, attempt),
+                    succeeded=True,
+                    duplicate_detected=False,
+                )
+            )
+        return BatchVariationResult(batch_id=batch.id or 0, results=results)
+
     def generate_for_job(
         self,
         conn: sqlite3.Connection,
         job_id: int,
         *,
         now: datetime | None = None,
+        apply_to_batch: bool = True,
     ) -> BranchVariationResult:
         """Tek bir şube işi için kopya-korumalı metin yeniden üretimi yapar."""
         row = conn.execute(
@@ -2098,6 +2592,108 @@ class VariationService:
         manifest = get_template_manifest(conn, batch.concept_code)
         primary_field = get_primary_text_field_name(manifest)
         timestamp = now or datetime.now(timezone.utc)
+
+        if batch.branch_mode == "logo_only":
+            target_branch = get_branch(conn, job.branch_id)
+            initial_avoid: list[str] = []
+            old_primary = job.text_fields.get(primary_field, "").strip()
+            if old_primary:
+                initial_avoid.append(old_primary)
+            try:
+                (
+                    validated,
+                    final_hashtags,
+                    caption_text,
+                    attempt,
+                ) = self._generate_master_logo_only_output(
+                    branch=target_branch,
+                    batch=batch,
+                    manifest=manifest,
+                    initial_avoid_texts=initial_avoid,
+                )
+            except VariationError as exc:
+                err_msg = str(exc)
+                updated_job = _mark_job_error(conn, job, error_msg=err_msg, now=timestamp)
+                return BranchVariationResult(
+                    job=updated_job,
+                    branch_id=target_branch.id,
+                    branch_slug=target_branch.slug,
+                    attempts=1,
+                    succeeded=False,
+                    duplicate_detected=False,
+                    error=err_msg,
+                )
+
+            target_jobs: list[ContentJob] = [job]
+            if apply_to_batch:
+                sib_rows = conn.execute(
+                    "SELECT * FROM content_jobs WHERE batch_id = ? AND id != ? ORDER BY id ASC",
+                    (batch.id, job_id),
+                ).fetchall()
+                for srow in sib_rows:
+                    sib = ContentJob.from_row(srow)
+                    if sib.status not in (JobStatus.RENDER_KUYRUKTA, JobStatus.PAYLASILDI):
+                        target_jobs.append(sib)
+
+            note_text = (
+                "Ana metin yeniden üretildi ve tüm şubelere uygulandı."
+                if apply_to_batch and len(target_jobs) > 1
+                else "Ana metin yeniden üretildi."
+            )
+            primary_updated: ContentJob | None = None
+            for tjob in target_jobs:
+                working = tjob
+                if working.status == JobStatus.METIN_HAZIR:
+                    prev_st = working.status
+                    working = working.transition_to(
+                        JobStatus.REVIZE_GEREKLI,
+                        note=note_text,
+                        now=timestamp,
+                    )
+                    _persist_job_update(
+                        conn, working, from_status=prev_st, actor="operator", note=note_text
+                    )
+                elif working.status in (
+                    JobStatus.RENDER_EDILDI,
+                    JobStatus.ONAYLANDI,
+                    JobStatus.PAYLASILDI,
+                ):
+                    prev_st = working.status
+                    working = working.transition_to(
+                        JobStatus.REVIZE_GEREKLI,
+                        by_operator=True,
+                        note=note_text,
+                        now=timestamp,
+                    )
+                    _persist_job_update(
+                        conn, working, from_status=prev_st, actor="operator", note=note_text
+                    )
+                tbranch = get_branch(conn, working.branch_id)
+                updated_tjob = _apply_logo_only_copy_to_job(
+                    conn,
+                    job=working,
+                    branch=tbranch,
+                    batch=batch,
+                    manifest=manifest,
+                    validated=validated,
+                    final_hashtags=final_hashtags,
+                    caption_text=caption_text,
+                    transition_note=note_text,
+                    actor="operator",
+                    timestamp=timestamp,
+                )
+                if tjob.id == job_id:
+                    primary_updated = updated_tjob
+
+            assert primary_updated is not None
+            return BranchVariationResult(
+                job=primary_updated,
+                branch_id=target_branch.id,
+                branch_slug=target_branch.slug,
+                attempts=attempt,
+                succeeded=True,
+                duplicate_detected=False,
+            )
 
         initial_avoid_texts: list[str] = []
         old_primary = job.text_fields.get(primary_field, "").strip()
@@ -2279,11 +2875,13 @@ class VariationService:
             for fname, seen_set in seen_fields.items():
                 f_val = validated.text_fields.get(fname, "")
                 norm_f = normalize_for_dedup(f_val)
-                if norm_f and norm_f in seen_set:
+                if norm_f and is_duplicate_or_near_duplicate(norm_f, seen_set):
                     colliding_fields.append(fname)
 
             norm_caption = normalize_for_dedup(validated.caption_body)
-            is_caption_dup = bool(norm_caption) and norm_caption in seen_captions
+            is_caption_dup = bool(norm_caption) and is_duplicate_or_near_duplicate(
+                norm_caption, seen_captions
+            )
             if is_caption_dup:
                 colliding_fields.append("caption_body")
 

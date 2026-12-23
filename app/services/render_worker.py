@@ -23,7 +23,18 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ValidationError
 
-from app.config import BASE_DIR, EXPORTS_DIR, RENDERER_DIR, get_settings
+from app.config import (
+    AI_DRAFTS_DIR,
+    BASE_DIR,
+    BACKGROUNDS_DIR,
+    DATA_DIR,
+    EXPORTS_DIR,
+    RENDERER_DIR,
+    STYLE_REFERENCES_DIR,
+    TEMPLATES_DIR,
+    Settings,
+    get_settings,
+)
 from app.db.database import get_connection, record_status_transition
 from app.db.models import (
     BranchAccount,
@@ -40,6 +51,7 @@ from app.db.models import (
 import logging
 
 from app.services.background_pool import (
+    _MANUAL_BACKGROUND_KEYS,
     _extract_explicit_design_variant,
     assign_background_for_job,
     is_background_compatible_with_variant,
@@ -52,7 +64,14 @@ from app.services.media_probe import (
     find_ffprobe_bin,
     probe_video_metadata,
 )
-from app.services.visual_qa_service import check_job_media, persist_report
+from app.services import google_ai_service, style_reference_service, vision_layout_service
+from app.services.visual_qa_service import (
+    build_reused_vision_report,
+    check_job_media,
+    find_cached_batch_vision_report,
+    persist_report,
+    run_vision_check,
+)
 from app.services.branch_service import get_branch
 from app.services.publisher import LocalPanelPublisher, build_job_export_dir
 from app.services.template_registry import (
@@ -65,9 +84,923 @@ from app.services.variation_agent import build_brand_props
 
 logger = logging.getLogger(__name__)
 
+_BATCH_BG_LOCKS_GUARD = threading.Lock()
+_BATCH_BG_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _get_batch_bg_lock(batch_id: int) -> threading.Lock:
+    """Aynı parti için paralel worker kaynaklı mükerrer AI görsel üretimini önler."""
+    with _BATCH_BG_LOCKS_GUARD:
+        lock = _BATCH_BG_LOCKS.get(batch_id)
+        if lock is None:
+            lock = threading.Lock()
+            _BATCH_BG_LOCKS[batch_id] = lock
+        return lock
+
+
+def _find_shared_batch_background(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: int,
+    exclude_job_id: int,
+    base_dir: Path,
+) -> tuple[str, dict[str, Any] | None] | None:
+    """logo_only partisinde kardeş işlerden geçerli ana arka planı (ve varsa freeLayout'u) bulur."""
+    rows = conn.execute(
+        """
+        SELECT id, background_image_path, layout_overrides_json
+        FROM content_jobs
+        WHERE batch_id = ? AND id != ?
+          AND background_image_path IS NOT NULL
+          AND TRIM(background_image_path) != ''
+        ORDER BY id ASC
+        """,
+        (batch_id, exclude_job_id),
+    ).fetchall()
+    for row in rows:
+        candidate = str(row["background_image_path"] or "").strip()
+        if candidate and _is_valid_background_ref(candidate, base_dir=base_dir):
+            free_layout: dict[str, Any] | None = None
+            raw_ov = row["layout_overrides_json"]
+            if isinstance(raw_ov, str) and raw_ov.strip():
+                try:
+                    loaded_ov = json.loads(raw_ov)
+                    if isinstance(loaded_ov, dict) and isinstance(
+                        loaded_ov.get("freeLayout"), dict
+                    ):
+                        free_layout = loaded_ov["freeLayout"]
+                except json.JSONDecodeError:
+                    free_layout = None
+            return candidate, free_layout
+    return None
+
+
+def _merge_shared_free_layout(
+    existing_overrides_json: str | None,
+    *,
+    free_layout: dict[str, Any] | None,
+    agency_mode: str,
+    art_preset: str | None = None,
+    footer_style: str | None = None,
+) -> str:
+    if not isinstance(free_layout, dict):
+        return existing_overrides_json or "{}"
+    ov_obj: dict[str, Any] = {}
+    if isinstance(existing_overrides_json, str) and existing_overrides_json.strip():
+        try:
+            loaded = json.loads(existing_overrides_json)
+            if isinstance(loaded, dict):
+                ov_obj = dict(loaded)
+        except json.JSONDecodeError:
+            ov_obj = {}
+    ov_obj["version"] = 1
+    ov_obj.setdefault("agencyMode", agency_mode)
+    if art_preset:
+        ov_obj.setdefault("artPreset", art_preset)
+    if footer_style:
+        ov_obj.setdefault("footerStyle", footer_style)
+    ov_obj["freeLayout"] = free_layout
+    try:
+        validated = parse_layout_overrides(ov_obj)
+        return json.dumps(
+            validated.model_dump(mode="json", exclude_none=True)
+            if validated is not None
+            else ov_obj,
+            ensure_ascii=False,
+        )
+    except (ValueError, ValidationError):
+        return json.dumps(ov_obj, ensure_ascii=False)
+
+
+def _share_background_with_batch_siblings(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: int,
+    source_job_id: int,
+    background_path: str,
+    free_layout: dict[str, Any] | None = None,
+    agency_mode: str = "vision_layout",
+    art_preset: str | None = None,
+    footer_style: str | None = None,
+    overwrite_existing: bool = False,
+    base_dir: Path,
+) -> int:
+    """Üretilen/seçilen ana arka planı logo_only partisindeki kardeş işlere paylaşır."""
+    rows = conn.execute(
+        """
+        SELECT id, status, background_image_path, layout_overrides_json, generated_props_json
+        FROM content_jobs
+        WHERE batch_id = ? AND id != ?
+        ORDER BY id ASC
+        """,
+        (batch_id, source_job_id),
+    ).fetchall()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updated_count = 0
+    with conn:
+        for row in rows:
+            status_val = str(row["status"] or "")
+            if status_val == JobStatus.PAYLASILDI.value:
+                continue
+            existing_bg = str(row["background_image_path"] or "").strip()
+            has_valid_existing = bool(
+                existing_bg and _is_valid_background_ref(existing_bg, base_dir=base_dir)
+            )
+            if has_valid_existing and not overwrite_existing:
+                continue
+            try:
+                sib_props = json.loads(row["generated_props_json"] or "{}")
+                if not isinstance(sib_props, dict):
+                    sib_props = {}
+            except json.JSONDecodeError:
+                sib_props = {}
+            if sib_props.get("_skip_batch_bg_sync"):
+                continue
+            sib_props.pop("_force_regenerate_background", None)
+            new_ov_json = (
+                _merge_shared_free_layout(
+                    row["layout_overrides_json"],
+                    free_layout=free_layout,
+                    agency_mode=agency_mode,
+                    art_preset=art_preset,
+                    footer_style=footer_style,
+                )
+                if isinstance(free_layout, dict)
+                else (row["layout_overrides_json"] or "{}")
+            )
+            conn.execute(
+                """
+                UPDATE content_jobs
+                SET background_image_path = ?,
+                    layout_overrides_json = ?,
+                    generated_props_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    background_path,
+                    new_ov_json,
+                    json.dumps(sib_props, ensure_ascii=False),
+                    now_iso,
+                    int(row["id"]),
+                ),
+            )
+            updated_count += 1
+    return updated_count
+
 
 class RenderError(Exception):
     """Medya render işlemi sırasında oluşan hata."""
+
+
+_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+_LIGHT_ART_PRESETS: frozenset[str] = frozenset({"white_notebook_collage", "special_day"})
+
+
+def is_agency_poster_template(
+    concept_code: str | None,
+    manifest: Any | None = None,
+    template: Any | None = None,
+) -> bool:
+    """Şablonun `AgencyPosterPost` motorunu (yerleşik veya özel) kullanıp kullanmadığını döndürür."""
+    return (
+        concept_code == "agency_poster_post"
+        or getattr(manifest, "renderer_composition_id", None) == "AgencyPosterPost"
+        or getattr(template, "render_engine", None) == "AgencyPosterPost"
+    )
+
+
+def resolve_agency_modes(
+    shared_params: Mapping[str, Any] | None,
+    layout_overrides_json: str | Mapping[str, Any] | None = None,
+    recipe: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
+    """`(engine_mode, agency_mode)` ikilisini override > shared_params > recipe önceliğiyle çözer."""
+    ov_obj: Mapping[str, Any] = {}
+    if isinstance(layout_overrides_json, Mapping):
+        ov_obj = layout_overrides_json
+    elif isinstance(layout_overrides_json, str) and layout_overrides_json.strip():
+        try:
+            loaded = json.loads(layout_overrides_json)
+            if isinstance(loaded, Mapping):
+                ov_obj = loaded
+        except json.JSONDecodeError:
+            ov_obj = {}
+
+    sp = shared_params if isinstance(shared_params, Mapping) else {}
+    rec = recipe if isinstance(recipe, Mapping) else {}
+
+    valid_engine = ("ai_full_art", "vision_layout", "structured_card")
+    ov_engine = ov_obj.get("engineMode")
+    ov_agency = ov_obj.get("agencyMode")
+    sp_engine = sp.get("engine_mode")
+    sp_agency = sp.get("agency_mode")
+    rec_engine = rec.get("engine_mode")
+
+    if ov_engine in valid_engine:
+        engine_mode = str(ov_engine)
+    elif ov_agency == "ai_full_art":
+        engine_mode = "ai_full_art"
+    elif ov_agency == "vision_layout" and sp_engine != "structured_card":
+        engine_mode = "vision_layout"
+    elif sp_engine in valid_engine:
+        engine_mode = str(sp_engine)
+    elif sp_agency == "ai_full_art":
+        engine_mode = "ai_full_art"
+    elif rec_engine in valid_engine:
+        engine_mode = str(rec_engine)
+    else:
+        engine_mode = "vision_layout"
+
+    agency_mode = "ai_full_art" if engine_mode == "ai_full_art" else "vision_layout"
+    return engine_mode, agency_mode
+
+
+def extract_manual_background_value(
+    shared_params: Mapping[str, Any] | None = None,
+    generated_props: Mapping[str, Any] | None = None,
+) -> str | None:
+    """`shared_params` veya `generated_props` içindeki ilk boş olmayan manuel arka plan değerini döndürür."""
+    candidates: list[Mapping[str, Any]] = []
+    if isinstance(shared_params, Mapping):
+        candidates.append(shared_params)
+    if isinstance(generated_props, Mapping):
+        candidates.append(generated_props)
+        nested = generated_props.get("shared_params")
+        if isinstance(nested, Mapping):
+            candidates.append(nested)
+    for mapping in candidates:
+        for key in _MANUAL_BACKGROUND_KEYS:
+            val = mapping.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _resolve_readable_local_image(raw_path: str, *, base_dir: Path) -> Path | None:
+    trimmed = raw_path.strip()
+    if not trimmed:
+        return None
+    candidate = Path(trimmed)
+    if not candidate.is_absolute():
+        candidate = Path(base_dir) / candidate
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError):
+        return None
+    if not resolved.is_file() or resolved.stat().st_size == 0:
+        return None
+    if resolved.suffix.lower() not in _IMAGE_EXTS:
+        return None
+    return resolved
+
+
+def _is_valid_background_ref(raw_path: str | None, *, base_dir: Path) -> bool:
+    if not isinstance(raw_path, str):
+        return False
+    trimmed = raw_path.strip()
+    if not trimmed:
+        return False
+    if trimmed.lower().startswith(("http://", "https://", "data:")):
+        return True
+    return _resolve_readable_local_image(trimmed, base_dir=base_dir) is not None
+
+
+def _normalize_style_ref_id_list(raw_refs: Any) -> list[str]:
+    if isinstance(raw_refs, (list, tuple)):
+        return [str(item).strip() for item in raw_refs if str(item).strip()][:3]
+    if isinstance(raw_refs, str) and raw_refs.strip():
+        return [part.strip() for part in raw_refs.split(",") if part.strip()][:3]
+    return []
+
+
+def _load_valid_style_ref_items(
+    ref_ids: list[str],
+    *,
+    style_references_dir: Path | None,
+) -> list[dict[str, Any]]:
+    if not ref_ids:
+        return []
+    root = style_reference_service._resolve_root(style_references_dir)
+    if not root.is_dir():
+        return []
+    manifest = style_reference_service._load_manifest(root)
+    by_name = style_reference_service._manifest_by_filename(manifest)
+    items: list[dict[str, Any]] = []
+    for rid in ref_ids[:3]:
+        try:
+            ref_path = style_reference_service.resolve_style_reference_path(
+                rid, style_refs_dir=root, must_exist=True
+            )
+            item = style_reference_service._serialize_item(ref_path, by_name.get(ref_path.name))
+            item["bytes"] = ref_path.read_bytes()
+            items.append(item)
+        except Exception:
+            continue
+    return items
+
+
+_NON_CONTENT_AGENCY_SHARED_KEYS: frozenset[str] = frozenset(
+    {
+        "engine_mode",
+        "agency_mode",
+        "headline_highlight",
+        "footer_style",
+        "lock_brand_palette",
+        "art_preset",
+        "style_reference_ids",
+        "use_style_references",
+        "base_image_path",
+        "background_image",
+        "background_asset_path",
+        "background_tone",
+        "overlay_defaults",
+        "source_video_path",
+        "audio_path",
+        "overlay_style",
+        "include_outro",
+        "keep_original_audio",
+        "auto_hide_top_title",
+        "theme_variant",
+        "source_video_duration_seconds",
+        "source_video_fps",
+        "source_video_width",
+        "source_video_height",
+        "source_video_has_audio",
+        "main_duration_frames",
+        "outro_duration_frames",
+        "duration_frames",
+    }
+)
+
+
+def _extract_custom_campaign_content(
+    template: Any,
+    manifest: Any,
+    shared_params: Mapping[str, Any],
+) -> tuple[list[tuple[str, str, str]], str | None, str | None]:
+    """Kampanyada doldurulan özel `shared_params` alanlarını etiketleriyle ve kopya ipuçlarıyla çıkarır."""
+    if not isinstance(shared_params, Mapping):
+        return [], None, None
+
+    label_by_name: dict[str, str] = {}
+    type_by_name: dict[str, str] = {}
+    ordered_keys: list[str] = []
+
+    recipe = getattr(template, "recipe", None)
+    if isinstance(recipe, Mapping):
+        for rf in recipe.get("fields") or []:
+            if not isinstance(rf, Mapping):
+                continue
+            fname = str(rf.get("name") or "").strip()
+            if not fname:
+                continue
+            flabel = str(rf.get("label") or fname).strip()
+            ftype = str(rf.get("type") or "text").strip()
+            for candidate_name in (fname, f"shared_{fname}"):
+                label_by_name.setdefault(candidate_name, flabel)
+                type_by_name.setdefault(candidate_name, ftype)
+                if candidate_name in shared_params and candidate_name not in ordered_keys:
+                    ordered_keys.append(candidate_name)
+
+    for sf in getattr(manifest, "shared_fields", None) or []:
+        sname = str(getattr(sf, "name", "") or "").strip()
+        if not sname:
+            continue
+        label_by_name.setdefault(sname, str(getattr(sf, "label", sname) or sname).strip())
+        type_by_name.setdefault(sname, str(getattr(sf, "type", "text") or "text").strip())
+        if sname in shared_params and sname not in ordered_keys:
+            ordered_keys.append(sname)
+
+    for key in shared_params.keys():
+        if key not in ordered_keys:
+            ordered_keys.append(key)
+
+    entries: list[tuple[str, str, str]] = []
+    for key in ordered_keys:
+        if key in _NON_CONTENT_AGENCY_SHARED_KEYS:
+            continue
+        raw_val = shared_params.get(key)
+        if raw_val is None or isinstance(raw_val, (bool, Mapping)):
+            continue
+        if isinstance(raw_val, list):
+            cleaned = ", ".join(
+                re.sub(r"\s+", " ", str(item)).strip()
+                for item in raw_val
+                if str(item).strip()
+            )
+        else:
+            cleaned = re.sub(r"\s+", " ", str(raw_val)).strip()
+        if not cleaned:
+            continue
+        entries.append((key, label_by_name.get(key, key), cleaned))
+
+    headline_parts: list[str] = []
+    subtext_candidate: str | None = None
+    first_text_candidate: str | None = None
+
+    for key, _label, val in entries:
+        ftype = type_by_name.get(key, "text")
+        lowered = key.lower()
+        if lowered in ("shared_headline", "campaign_topic", "campaign_title") and not headline_parts:
+            headline_parts.append(val)
+        elif "headline" in lowered and ftype == "text":
+            headline_parts.append(val)
+        elif lowered in ("shared_subtext", "campaign_detail", "cloud_text") and not subtext_candidate:
+            subtext_candidate = val
+        elif ftype == "textarea" and not subtext_candidate:
+            subtext_candidate = val
+        elif ftype == "text" and first_text_candidate is None:
+            first_text_candidate = val
+
+    headline_hint = " ".join(headline_parts).strip() if headline_parts else first_text_candidate
+    if subtext_candidate and headline_hint and subtext_candidate == headline_hint:
+        subtext_candidate = None
+    return entries, headline_hint, subtext_candidate
+
+
+def _build_agency_generation_brief(
+    template: Any,
+    manifest: Any,
+    shared_params: Mapping[str, Any],
+) -> str:
+    recipe = getattr(template, "recipe", None)
+    style_parts: list[str] = []
+    if isinstance(recipe, Mapping):
+        art_dir_tr = str(recipe.get("art_direction_tr") or "").strip()
+        if art_dir_tr:
+            style_parts.append(art_dir_tr)
+    if not style_parts:
+        for candidate in (
+            getattr(template, "brief_tr", None),
+            getattr(manifest, "description", None),
+        ):
+            text = str(candidate or "").strip()
+            if text and text not in style_parts:
+                style_parts.append(text)
+
+    custom_entries, _headline_hint, _subtext_hint = _extract_custom_campaign_content(
+        template, manifest, shared_params
+    )
+    base_style = " — ".join(style_parts)
+    campaign_parts: list[str] = []
+    for _key, label, value in custom_entries:
+        if value not in base_style:
+            campaign_parts.append(f"{label}: {value}")
+
+    if base_style and campaign_parts:
+        return f"{base_style} | Kampanya İçeriği: {' · '.join(campaign_parts)}"
+    if campaign_parts:
+        return f"Kampanya İçeriği: {' · '.join(campaign_parts)}"
+    return base_style or str(getattr(manifest, "name", None) or "Modern eğitim kampanyası")
+
+
+def ensure_agency_job_background(
+    conn: sqlite3.Connection,
+    *,
+    job: ContentJob,
+    batch: CampaignBatch,
+    branch: BranchAccount,
+    template: ConceptTemplateRecord,
+    manifest: Any,
+    settings: Settings | None = None,
+    base_dir: Path = BASE_DIR,
+    campaign_assets_dir: Path | None = None,
+    backgrounds_dir: Path | None = None,
+    style_references_dir: Path | None = STYLE_REFERENCES_DIR,
+    templates_dir: Path | None = TEMPLATES_DIR,
+    ai_drafts_dir: Path | None = None,
+    genai_client: Any | None = None,
+) -> str | None:
+    """`AgencyPosterPost` (`ai_full_art`/`vision_layout`) işi için arka plan/afiş görselini güvenceye alır.
+
+    Öncelik: mevcut `job.background_image_path` → manuel `base_image_path` → havuz → canlı AI üretimi (Gemini).
+    `structured_card` modunda ve görsel gerektirmeyen şablonlarda `None` döndürür.
+    """
+    if not is_agency_poster_template(batch.concept_code, manifest, template):
+        return job.background_image_path
+
+    recipe = getattr(template, "recipe", None)
+    base_shared = (
+        job.generated_props.get("shared_params")
+        if isinstance(job.generated_props.get("shared_params"), Mapping)
+        else batch.shared_params
+    )
+    effective_shared = _merge_recipe_defaults_into_shared_params(
+        base_shared,
+        recipe,
+        render_engine=getattr(template, "render_engine", None),
+        media_type=getattr(template, "media_type", None),
+    )
+    engine_mode, agency_mode = resolve_agency_modes(
+        effective_shared,
+        job.layout_overrides_json,
+        recipe=recipe,
+    )
+    if engine_mode == "structured_card":
+        return job.background_image_path
+
+    is_logo_only = getattr(batch, "branch_mode", "branch_varied") == "logo_only"
+    batch_id_val = batch.id or job.batch_id
+    if is_logo_only and batch_id_val:
+        with _get_batch_bg_lock(int(batch_id_val)):
+            return _ensure_agency_job_background_locked(
+                conn,
+                job=job,
+                batch=batch,
+                branch=branch,
+                template=template,
+                manifest=manifest,
+                effective_shared=effective_shared,
+                engine_mode=engine_mode,
+                agency_mode=agency_mode,
+                is_logo_only=True,
+                settings=settings,
+                base_dir=base_dir,
+                campaign_assets_dir=campaign_assets_dir,
+                backgrounds_dir=backgrounds_dir,
+                style_references_dir=style_references_dir,
+                templates_dir=templates_dir,
+                ai_drafts_dir=ai_drafts_dir,
+                genai_client=genai_client,
+            )
+
+    return _ensure_agency_job_background_locked(
+        conn,
+        job=job,
+        batch=batch,
+        branch=branch,
+        template=template,
+        manifest=manifest,
+        effective_shared=effective_shared,
+        engine_mode=engine_mode,
+        agency_mode=agency_mode,
+        is_logo_only=False,
+        settings=settings,
+        base_dir=base_dir,
+        campaign_assets_dir=campaign_assets_dir,
+        backgrounds_dir=backgrounds_dir,
+        style_references_dir=style_references_dir,
+        templates_dir=templates_dir,
+        ai_drafts_dir=ai_drafts_dir,
+        genai_client=genai_client,
+    )
+
+
+def _ensure_agency_job_background_locked(
+    conn: sqlite3.Connection,
+    *,
+    job: ContentJob,
+    batch: CampaignBatch,
+    branch: BranchAccount,
+    template: ConceptTemplateRecord,
+    manifest: Any,
+    effective_shared: Mapping[str, Any],
+    engine_mode: str,
+    agency_mode: str,
+    is_logo_only: bool,
+    settings: Settings | None = None,
+    base_dir: Path = BASE_DIR,
+    campaign_assets_dir: Path | None = None,
+    backgrounds_dir: Path | None = None,
+    style_references_dir: Path | None = STYLE_REFERENCES_DIR,
+    templates_dir: Path | None = TEMPLATES_DIR,
+    ai_drafts_dir: Path | None = None,
+    genai_client: Any | None = None,
+) -> str | None:
+    job_id = job.id or 0
+    resolved_base = Path(base_dir).resolve()
+
+    # Paralel worker sonrası DB yeniden kontrolü (logo_only modunda)
+    if is_logo_only and job_id:
+        fresh_row = conn.execute(
+            "SELECT * FROM content_jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+        if fresh_row is not None:
+            job = ContentJob.from_row(fresh_row)
+
+    force_regenerate = bool(job.generated_props.get("_force_regenerate_background"))
+    skip_batch_bg_sync = bool(job.generated_props.get("_skip_batch_bg_sync"))
+    art_preset_default = str(effective_shared.get("art_preset") or "royal_blue_doodle").strip()
+    footer_style_default = (
+        str(effective_shared["footer_style"])
+        if effective_shared.get("footer_style")
+        else None
+    )
+
+    if not force_regenerate:
+        # 1) İş üzerinde zaten geçerli bir görsel varsa koru (ek AI maliyeti yok)
+        existing_bg = (job.background_image_path or "").strip()
+        if existing_bg and _is_valid_background_ref(existing_bg, base_dir=resolved_base):
+            return existing_bg
+
+        # 1b) logo_only modunda kardeş işlerden biri ana görseli ürettiyse/seçtiyse onu paylaş
+        if is_logo_only and batch.id:
+            shared_hit = _find_shared_batch_background(
+                conn,
+                batch_id=batch.id,
+                exclude_job_id=job_id,
+                base_dir=resolved_base,
+            )
+            if shared_hit is not None:
+                shared_bg, shared_free_layout = shared_hit
+                new_ov_json = (
+                    _merge_shared_free_layout(
+                        job.layout_overrides_json,
+                        free_layout=shared_free_layout,
+                        agency_mode=agency_mode,
+                        art_preset=art_preset_default,
+                        footer_style=footer_style_default,
+                    )
+                    if isinstance(shared_free_layout, dict)
+                    else job.layout_overrides_json
+                )
+                with conn:
+                    conn.execute(
+                        "UPDATE content_jobs SET background_image_path = ?, layout_overrides_json = ? WHERE id = ?",
+                        (shared_bg, new_ov_json, job_id),
+                    )
+                return shared_bg
+
+        # 2) Operatör manuel `base_image_path` vb. verdiyse doğrula ve bağla
+        manual_bg = extract_manual_background_value(effective_shared, job.generated_props)
+        if manual_bg:
+            if manual_bg.lower().startswith(("http://", "https://", "data:")):
+                persisted_bg = manual_bg
+            else:
+                local_img = _resolve_readable_local_image(manual_bg, base_dir=resolved_base)
+                if local_img is None:
+                    raise RenderError(
+                        f"Belirtilen hazır arka plan/afiş görseli bulunamadı veya geçersiz: '{manual_bg}'."
+                    )
+                persisted_bg = (
+                    local_img.relative_to(resolved_base).as_posix()
+                    if local_img.is_relative_to(resolved_base)
+                    else str(local_img)
+                )
+            with conn:
+                conn.execute(
+                    "UPDATE content_jobs SET background_image_path = ? WHERE id = ?",
+                    (persisted_bg, job_id),
+                )
+            if is_logo_only and batch.id and not skip_batch_bg_sync:
+                _share_background_with_batch_siblings(
+                    conn,
+                    batch_id=batch.id,
+                    source_job_id=job_id,
+                    background_path=persisted_bg,
+                    agency_mode=agency_mode,
+                    art_preset=art_preset_default,
+                    footer_style=footer_style_default,
+                    overwrite_existing=False,
+                    base_dir=resolved_base,
+                )
+            return persisted_bg
+
+        # 3) Konsept havuzunda kullanılabilir görsel varsa ata
+        pool_bg = assign_background_for_job(
+            conn,
+            job_id=job_id,
+            concept_code=batch.concept_code,
+            shared_params=effective_shared,
+            generated_props=job.generated_props,
+            backgrounds_dir=backgrounds_dir,
+        )
+        if pool_bg and _is_valid_background_ref(pool_bg, base_dir=resolved_base):
+            if is_logo_only and batch.id and not skip_batch_bg_sync:
+                _share_background_with_batch_siblings(
+                    conn,
+                    batch_id=batch.id,
+                    source_job_id=job_id,
+                    background_path=pool_bg,
+                    agency_mode=agency_mode,
+                    art_preset=art_preset_default,
+                    footer_style=footer_style_default,
+                    overwrite_existing=False,
+                    base_dir=resolved_base,
+                )
+            return pool_bg
+
+    # 4) Canlı Gemini sağlayıcısı (veya enjekte edilmiş test istemcisi) ile gerçek afiş/arka plan üret
+    if genai_client is None and (settings is None or settings.llm_provider != "gemini"):
+        if force_regenerate or skip_batch_bg_sync:
+            cleaned_props = dict(job.generated_props or {})
+            cleaned_props.pop("_force_regenerate_background", None)
+            cleaned_props.pop("_skip_batch_bg_sync", None)
+            with conn:
+                conn.execute(
+                    "UPDATE content_jobs SET generated_props_json = ? WHERE id = ?",
+                    (json.dumps(cleaned_props, ensure_ascii=False), job_id),
+                )
+        return None
+
+    active_settings = settings or get_settings()
+    resolved_campaign_dir = (
+        Path(campaign_assets_dir)
+        if campaign_assets_dir is not None
+        else resolved_base / "data" / "campaign_assets"
+    ).resolve()
+    resolved_drafts_dir = (
+        Path(ai_drafts_dir)
+        if ai_drafts_dir is not None
+        else (
+            active_settings.ai_drafts_dir
+            if active_settings.ai_drafts_dir != AI_DRAFTS_DIR
+            else resolved_base / "data" / "tmp" / "ai_drafts"
+        )
+    )
+    effective_templates_dir = (
+        Path(templates_dir)
+        if templates_dir is not None
+        and (Path(templates_dir) / "agency_poster_post" / "art_direction_presets.json").is_file()
+        else None
+    )
+
+    art_preset = str(effective_shared.get("art_preset") or "royal_blue_doodle").strip()
+    theme = "light" if art_preset in _LIGHT_ART_PRESETS else "navy"
+    raw_lock = effective_shared.get("lock_brand_palette", True)
+    lock_brand_palette = (
+        raw_lock
+        if isinstance(raw_lock, bool)
+        else str(raw_lock).strip().lower() not in ("false", "0", "no", "off")
+    )
+    ref_ids = _normalize_style_ref_id_list(effective_shared.get("style_reference_ids"))
+    valid_ref_items = _load_valid_style_ref_items(
+        ref_ids,
+        style_references_dir=style_references_dir,
+    )
+    valid_ref_ids = [str(item["id"]) for item in valid_ref_items if item.get("id")]
+
+    text_fields = (
+        job.generated_props.get("text_fields")
+        if isinstance(job.generated_props.get("text_fields"), Mapping)
+        else job.text_fields
+    )
+    custom_entries, custom_headline_hint, custom_subtext_hint = _extract_custom_campaign_content(
+        template, manifest, effective_shared
+    )
+    branch_headline = str(
+        (text_fields.get("headline") if isinstance(text_fields, Mapping) else "") or ""
+    ).strip()
+    branch_subheadline = str(
+        (text_fields.get("subheadline") if isinstance(text_fields, Mapping) else "") or ""
+    ).strip()
+
+    headline_tr = (
+        branch_headline
+        or str(effective_shared.get("shared_headline") or "").strip()
+        or (custom_headline_hint or "")
+    ).strip() or None
+    subtext_tr = (
+        branch_subheadline
+        or str(effective_shared.get("shared_subtext") or "").strip()
+        or (custom_subtext_hint or "")
+    ).strip() or None
+
+    user_idea_tr = _build_agency_generation_brief(template, manifest, effective_shared)
+    if agency_mode == "ai_full_art" and custom_entries:
+        extra_copy_notes = [
+            f"{label}: {val}"
+            for _k, label, val in custom_entries
+            if val not in (headline_tr or "") and val not in (subtext_tr or "")
+        ]
+        if extra_copy_notes and "Kampanya İçeriği:" not in user_idea_tr:
+            user_idea_tr = f"{user_idea_tr} | Kampanya İçeriği: {' · '.join(extra_copy_notes)}"
+    brand_colors = (
+        None
+        if lock_brand_palette
+        else [c for c in (branch.primary_color, branch.secondary_color) if c]
+    )
+
+    candidates = google_ai_service.generate_background_candidates(
+        concept_code=batch.concept_code,
+        layout="top_hero",
+        theme=theme,
+        user_idea_tr=user_idea_tr,
+        count=1,
+        agency_mode="ai_full_art" if agency_mode == "ai_full_art" else "vision_layout",
+        art_preset=art_preset,
+        headline_tr=headline_tr,
+        subtext_tr=subtext_tr,
+        brand_colors=brand_colors,
+        lock_brand_palette=lock_brand_palette,
+        style_reference_ids=valid_ref_ids or None,
+        style_reference_items=valid_ref_items if valid_ref_items else None,
+        style_references_dir=style_references_dir,
+        media_type=MediaType.POST,
+        aspect_ratio="4:5",
+        db_path=None,
+        conn=conn,
+        settings=active_settings,
+        client=genai_client,
+        drafts_dir=resolved_drafts_dir,
+        templates_dir=effective_templates_dir,
+    )
+    if not candidates:
+        raise RenderError("AI görsel üretimi boş sonuç döndürdü.")
+
+    draft_id = str(candidates[0]["draft_id"])
+    draft_path = google_ai_service.resolve_draft_path(
+        draft_id,
+        drafts_dir=resolved_drafts_dir,
+        settings=active_settings,
+        must_exist=True,
+    )
+
+    target_dir = resolved_campaign_dir / "agency_generated"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_code = re.sub(r"[^a-z0-9_]+", "_", batch.concept_code.lower()).strip("_") or "agency"
+    target_path = target_dir / f"{safe_code}_job_{job_id}_{uuid4().hex[:8]}.png"
+    tmp_path = target_dir / f".tmp_bg_{job_id}_{uuid4().hex[:8]}.png"
+    try:
+        shutil.copy2(draft_path, tmp_path)
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    draft_path.unlink(missing_ok=True)
+
+    stored_bg = (
+        target_path.relative_to(resolved_base).as_posix()
+        if target_path.is_relative_to(resolved_base)
+        else str(target_path)
+    )
+
+    updated_overrides_json = job.layout_overrides_json
+    generated_free_layout: dict[str, Any] | None = None
+    if engine_mode == "vision_layout":
+        try:
+            ov_obj: dict[str, Any] = {}
+            if isinstance(job.layout_overrides_json, str) and job.layout_overrides_json.strip():
+                loaded = json.loads(job.layout_overrides_json)
+                if isinstance(loaded, dict):
+                    ov_obj = dict(loaded)
+            if force_regenerate or not isinstance(ov_obj.get("freeLayout"), dict):
+                free_layout = vision_layout_service.analyze_image_for_layout(
+                    target_path,
+                    headline=headline_tr or "",
+                    subtext=subtext_tr,
+                    lock_brand_palette=lock_brand_palette,
+                    primary_color=branch.primary_color,
+                    secondary_color=branch.secondary_color,
+                    settings=active_settings,
+                )
+                generated_free_layout = free_layout
+                ov_obj["version"] = 1
+                ov_obj.setdefault("agencyMode", agency_mode)
+                ov_obj.setdefault("artPreset", art_preset)
+                if effective_shared.get("footer_style"):
+                    ov_obj.setdefault("footerStyle", str(effective_shared["footer_style"]))
+                ov_obj["freeLayout"] = free_layout
+                validated_ov = parse_layout_overrides(ov_obj)
+                updated_overrides_json = json.dumps(
+                    validated_ov.model_dump(mode="json", exclude_none=True)
+                    if validated_ov is not None
+                    else ov_obj,
+                    ensure_ascii=False,
+                )
+            elif isinstance(ov_obj.get("freeLayout"), dict):
+                generated_free_layout = ov_obj["freeLayout"]
+        except Exception as exc:  # noqa: BLE001 - analiz hatası üretilmiş görseli çöpe atmaz
+            logger.warning("Vision yerleşim analizi atlandı (job_id=%s): %s", job_id, exc)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cleaned_props = dict(job.generated_props or {})
+    cleaned_props.pop("_force_regenerate_background", None)
+    cleaned_props.pop("_skip_batch_bg_sync", None)
+    with conn:
+        conn.execute(
+            """
+            UPDATE content_jobs
+            SET background_image_path = ?,
+                layout_overrides_json = ?,
+                generated_props_json = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                stored_bg,
+                updated_overrides_json,
+                json.dumps(cleaned_props, ensure_ascii=False),
+                now_iso,
+                job_id,
+            ),
+        )
+    if is_logo_only and batch.id and not skip_batch_bg_sync:
+        _share_background_with_batch_siblings(
+            conn,
+            batch_id=batch.id,
+            source_job_id=job_id,
+            background_path=stored_bg,
+            free_layout=generated_free_layout,
+            agency_mode=agency_mode,
+            art_preset=art_preset,
+            footer_style=footer_style_default,
+            overwrite_existing=force_regenerate,
+            base_dir=resolved_base,
+        )
+    return stored_bg
 
 
 def _build_mock_jpeg_bytes(width: int, height: int) -> bytes:
@@ -754,12 +1687,30 @@ class RenderWorker:
         exports_dir: Path | None = None,
         publisher: LocalPanelPublisher | None = None,
         output_validator: Callable[[Path, MediaType], None] | None = None,
+        settings: Settings | None = None,
+        base_dir: Path = BASE_DIR,
+        campaign_assets_dir: Path | None = None,
+        backgrounds_dir: Path | None = None,
+        style_references_dir: Path | None = STYLE_REFERENCES_DIR,
+        templates_dir: Path | None = TEMPLATES_DIR,
+        ai_drafts_dir: Path | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.renderer = renderer
         self.exports_dir = Path(exports_dir) if exports_dir is not None else EXPORTS_DIR
         self.publisher = publisher or LocalPanelPublisher(exports_dir=self.exports_dir)
         self.output_validator = output_validator
+        self.settings = settings
+        self.base_dir = Path(base_dir)
+        self.campaign_assets_dir = (
+            Path(campaign_assets_dir)
+            if campaign_assets_dir is not None
+            else DATA_DIR / "campaign_assets"
+        )
+        self.backgrounds_dir = Path(backgrounds_dir) if backgrounds_dir is not None else None
+        self.style_references_dir = style_references_dir
+        self.templates_dir = templates_dir
+        self.ai_drafts_dir = ai_drafts_dir
         self._queue: queue.Queue[int | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -937,11 +1888,10 @@ class RenderWorker:
         job = ContentJob.from_row(row)
         variant = _extract_explicit_design_variant(job.layout_overrides_json)
         agency_mode: str | None = None
+        engine_mode: str | None = None
         free_layout: dict[str, Any] | None = None
-        if (
-            batch.concept_code == "agency_poster_post"
-            or getattr(manifest, "renderer_composition_id", None) == "AgencyPosterPost"
-        ):
+        effective_bg_path: str | None = job.background_image_path
+        if is_agency_poster_template(batch.concept_code, manifest, template):
             ov_obj: dict[str, Any] = {}
             try:
                 loaded_ov = json.loads(job.layout_overrides_json or "{}")
@@ -949,24 +1899,142 @@ class RenderWorker:
                     ov_obj = loaded_ov
             except json.JSONDecodeError:
                 ov_obj = {}
-            effective_shared = (
+            base_shared = (
                 job.generated_props.get("shared_params")
                 if isinstance(job.generated_props.get("shared_params"), dict)
                 else batch.shared_params
             )
-            raw_mode = ov_obj.get("agencyMode") or effective_shared.get("agency_mode") or "vision_layout"
-            agency_mode = raw_mode if raw_mode in ("vision_layout", "ai_full_art") else "vision_layout"
+            effective_shared = _merge_recipe_defaults_into_shared_params(
+                base_shared,
+                getattr(template, "recipe", None),
+                render_engine=getattr(template, "render_engine", None),
+                media_type=getattr(template, "media_type", None),
+            )
+            engine_mode, agency_mode = resolve_agency_modes(
+                effective_shared,
+                ov_obj,
+                recipe=getattr(template, "recipe", None),
+            )
             if isinstance(ov_obj.get("freeLayout"), dict):
                 free_layout = ov_obj["freeLayout"]
+            if not (effective_bg_path or "").strip():
+                effective_bg_path = extract_manual_background_value(
+                    effective_shared, job.generated_props
+                )
 
+        if template.media_type in (MediaType.REELS, MediaType.VIDEO_STORY):
+            reels_frames: list[tuple[str, Path]] = []
+            tmp_frames_dir: Path | None = None
+            report = check_job_media(target_path, template.media_type.value, None)
+            if report["status"] == "FAIL" and any(
+                i.get("code") == "REELS_FRAME_EXTRACTION_FAILED"
+                for i in report.get("issues") or []
+            ):
+                # ffmpeg yoksa veya çözümleyemediyse Remotion render_still_frame ile orta & outro karesi üret
+                try:
+                    tmp_frames_dir = Path(tempfile.mkdtemp(prefix=f"reels_qa_{job_id}_"))
+                    overrides = parse_layout_overrides(job.layout_overrides_json)
+                    still_props = _build_render_props(
+                        job,
+                        batch,
+                        branch,
+                        background_image_path=job.background_image_path,
+                        layout_overrides=overrides,
+                        template=template,
+                    )
+                    total_frames = int(
+                        (still_props.get("shared_params") or {}).get("duration_frames")
+                        or getattr(manifest, "duration_frames", 180)
+                        or 180
+                    )
+                    mid_frame = max(1, int(total_frames * 0.45))
+                    outro_frame = max(mid_frame + 1, int(total_frames * 0.88))
+                    for lbl, frm in (("reels_mid", mid_frame), ("reels_outro", outro_frame)):
+                        out_jpg = tmp_frames_dir / f"{lbl}.jpg"
+                        self.renderer.render_still_frame(
+                            job=job,
+                            template=template,
+                            props=still_props,
+                            output_path=out_jpg,
+                            frame=frm,
+                        )
+                        if out_jpg.is_file() and out_jpg.stat().st_size > 0:
+                            reels_frames.append((lbl, out_jpg))
+                    if reels_frames:
+                        report = check_job_media(
+                            target_path,
+                            template.media_type.value,
+                            None,
+                            reels_frames=reels_frames,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Reels still QA karesi üretilemedi (job_id=%s): %s", job_id, exc)
+                finally:
+                    if tmp_frames_dir is not None:
+                        shutil.rmtree(tmp_frames_dir, ignore_errors=True)
+            persist_report(conn, job_id, report)
+            return
+
+        require_background = engine_mode in ("ai_full_art", "vision_layout")
         report = check_job_media(
             target_path,
             template.media_type.value,
             variant,
-            background_path=job.background_image_path,
+            background_path=effective_bg_path,
             agency_mode=agency_mode,
             free_layout=free_layout,
+            require_background=require_background,
+            engine_mode=engine_mode,
+            base_dir=self.base_dir,
         )
+
+        # Canlı Gemini sağlayıcısında ai_full_art çıktısı için render sonrası 1 hafif otomatik Vision QA çalıştır
+        # logo_only modunda aynı ana görseli paylaşan kardeş işler ilk Vision QA raporunu yeniden kullanır
+        active_settings = self.settings or get_settings()
+        is_logo_only = getattr(batch, "branch_mode", "branch_varied") == "logo_only"
+        if (
+            agency_mode == "ai_full_art"
+            and active_settings.llm_provider == "gemini"
+            and report.get("status") != "FAIL"
+        ):
+            try:
+                pixel_report = report
+                cached_hit = (
+                    find_cached_batch_vision_report(
+                        conn,
+                        batch_id=batch.id,
+                        background_image_path=effective_bg_path,
+                        exclude_job_id=job_id,
+                    )
+                    if (is_logo_only and batch.id and effective_bg_path)
+                    else None
+                )
+                if cached_hit is not None:
+                    cached_job_id, cached_report = cached_hit
+                    report = build_reused_vision_report(
+                        cached_report,
+                        pixel_report,
+                        source_job_id=cached_job_id,
+                    )
+                else:
+                    expected_headline = str(
+                        (job.text_fields or {}).get("headline")
+                        or (batch.shared_params or {}).get("shared_headline")
+                        or ""
+                    ).strip() or None
+                    vision_report = run_vision_check(
+                        target_path,
+                        variant,
+                        agency_mode="ai_full_art",
+                        expected_headline=expected_headline,
+                        settings=active_settings,
+                    )
+                    vision_report["local_pixel_status"] = pixel_report.get("status")
+                    vision_report["local_pixel_metrics"] = dict(pixel_report.get("metrics") or {})
+                    report = vision_report
+            except Exception as v_exc:  # noqa: BLE001 - Vision hatası render'ı çökertmez
+                logger.warning("Otomatik ai_full_art Vision QA atlandı (job_id=%s): %s", job_id, v_exc)
+
         persist_report(conn, job_id, report)
 
         if report["status"] != "FAIL" or job.visual_qa_retry_count != 0:
@@ -1065,19 +2133,108 @@ class RenderWorker:
                         f"Geçersiz layout_overrides_json verisi; render iptal edildi: {exc}"
                     ) from exc
 
-                explicit_bg = (
-                    job.background_image_path.strip()
-                    if isinstance(job.background_image_path, str)
-                    and job.background_image_path.strip()
-                    else None
-                )
-                background_image_path = explicit_bg or assign_background_for_job(
-                    conn,
-                    job_id=job.id or job_id,
-                    concept_code=batch.concept_code,
-                    shared_params=batch.shared_params,
-                    generated_props=job.generated_props,
-                )
+                if is_agency_poster_template(batch.concept_code, manifest, template):
+                    base_shared = (
+                        job.generated_props.get("shared_params")
+                        if isinstance(job.generated_props.get("shared_params"), Mapping)
+                        else batch.shared_params
+                    )
+                    effective_shared = _merge_recipe_defaults_into_shared_params(
+                        base_shared,
+                        getattr(template, "recipe", None),
+                        render_engine=getattr(template, "render_engine", None),
+                        media_type=getattr(template, "media_type", None),
+                    )
+                    agency_engine_mode, _ = resolve_agency_modes(
+                        effective_shared,
+                        job.layout_overrides_json,
+                        recipe=getattr(template, "recipe", None),
+                    )
+                    if agency_engine_mode in ("ai_full_art", "vision_layout"):
+                        background_image_path = ensure_agency_job_background(
+                            conn,
+                            job=job,
+                            batch=batch,
+                            branch=branch,
+                            template=template,
+                            manifest=manifest,
+                            settings=self.settings,
+                            base_dir=self.base_dir,
+                            campaign_assets_dir=self.campaign_assets_dir,
+                            backgrounds_dir=self.backgrounds_dir,
+                            style_references_dir=self.style_references_dir,
+                            templates_dir=self.templates_dir,
+                            ai_drafts_dir=self.ai_drafts_dir,
+                        )
+                        if not background_image_path or not _is_valid_background_ref(
+                            background_image_path, base_dir=self.base_dir
+                        ):
+                            raise RenderError(
+                                f"Arka plan/afiş görseli eksik veya yüklenemedi (mod: {agency_engine_mode}). "
+                                "Düz lacivert ekranla sessiz render engellendi; lütfen AI görsel üretimini "
+                                "kontrol edin veya hazır bir arka plan/afiş görseli yükleyin."
+                            )
+                        # ensure_agency_job_background layout_overrides_json/background_image_path güncellemiş olabilir
+                        refreshed_job_row = conn.execute(
+                            "SELECT * FROM content_jobs WHERE id = ?",
+                            (job.id or job_id,),
+                        ).fetchone()
+                        if refreshed_job_row is not None:
+                            job = ContentJob.from_row(refreshed_job_row)
+                            layout_overrides = parse_layout_overrides(job.layout_overrides_json)
+                    else:
+                        explicit_bg = (
+                            job.background_image_path.strip()
+                            if isinstance(job.background_image_path, str)
+                            and job.background_image_path.strip()
+                            else None
+                        )
+                        background_image_path = explicit_bg or assign_background_for_job(
+                            conn,
+                            job_id=job.id or job_id,
+                            concept_code=batch.concept_code,
+                            shared_params=batch.shared_params,
+                            generated_props=job.generated_props,
+                            backgrounds_dir=self.backgrounds_dir,
+                        )
+                else:
+                    explicit_bg = (
+                        job.background_image_path.strip()
+                        if isinstance(job.background_image_path, str)
+                        and job.background_image_path.strip()
+                        else None
+                    )
+                    shared_bg: str | None = None
+                    if (
+                        not explicit_bg
+                        and getattr(batch, "branch_mode", "branch_varied") == "logo_only"
+                        and batch.id
+                    ):
+                        shared_hit = _find_shared_batch_background(
+                            conn,
+                            batch_id=batch.id,
+                            exclude_job_id=job.id or job_id,
+                            base_dir=self.base_dir,
+                        )
+                        if shared_hit is not None:
+                            shared_bg = shared_hit[0]
+                            with conn:
+                                conn.execute(
+                                    "UPDATE content_jobs SET background_image_path = ? WHERE id = ?",
+                                    (shared_bg, job.id or job_id),
+                                )
+                    background_image_path = (
+                        explicit_bg
+                        or shared_bg
+                        or assign_background_for_job(
+                            conn,
+                            job_id=job.id or job_id,
+                            concept_code=batch.concept_code,
+                            shared_params=batch.shared_params,
+                            generated_props=job.generated_props,
+                            backgrounds_dir=self.backgrounds_dir,
+                        )
+                    )
                 job_export_dir = build_job_export_dir(
                     self.exports_dir,
                     batch.target_date,
@@ -1169,7 +2326,7 @@ class RenderWorker:
                     conn=conn,
                     now=timestamp,
                 )
-                if template.media_type == MediaType.POST and getattr(
+                if template.media_type in (MediaType.POST, MediaType.REELS, MediaType.VIDEO_STORY) and getattr(
                     self.renderer, "produces_real_media", True
                 ):
                     try:
@@ -1324,16 +2481,7 @@ def _build_render_props(
     elif isinstance(background_image_path, str) and background_image_path.strip():
         result["background_image"] = background_image_path.strip()
     else:
-        manual_bg = None
-        for candidate in (
-            shared_params.get("background_image")
-            if isinstance(shared_params, Mapping)
-            else None,
-            base_props.get("background_image"),
-        ):
-            if isinstance(candidate, str) and candidate.strip():
-                manual_bg = candidate.strip()
-                break
+        manual_bg = extract_manual_background_value(shared_params, base_props)
         if manual_bg:
             result["background_image"] = manual_bg
 
