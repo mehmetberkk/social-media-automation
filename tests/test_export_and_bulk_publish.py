@@ -619,3 +619,23 @@ def test_bulk_mark_published_all_state_machine(tmp_path: Path) -> None:
         # Nonexistent batch -> 404
         resp_404 = client.post("/api/v1/batches/999999/mark-published-all")
         assert resp_404.status_code == 404
+
+
+def test_format_caption_text_does_not_duplicate_embedded_hashtags() -> None:
+    from app.services.export_service import format_caption_text
+
+    caption_with_tags = (
+        "Bursluluk sınavı başvuruları başladı.\n\n"
+        "#bursluluksinavi #egitimbursu #finalvip"
+    )
+    rendered = format_caption_text(
+        caption=caption_with_tags,
+        hashtags=["#bursluluksinavi", "#egitimbursu", "finalvip", "#yenietiket"],
+        text_fields={},
+        branch_handle="natavegafinalvip",
+    )
+    assert rendered.count("#bursluluksinavi") == 1
+    assert rendered.count("#egitimbursu") == 1
+    assert rendered.count("#finalvip") == 1
+    assert rendered.count("#yenietiket") == 1
+    assert "@natavegafinalvip" in rendered

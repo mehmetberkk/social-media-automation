@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronDown,
   Crosshair,
   Eraser,
   Image as ImageIcon,
@@ -86,21 +87,119 @@ const POST_ENGINE_OPTIONS: Array<{
   desc: string
 }> = [
   {
-    value: 'vision_layout',
-    label: 'Görsel Analiz Yerleşimi (vision_layout)',
-    desc: 'Arka plandaki boş alanları analiz eder ve net Türkçe tipografi yerleştirir.',
+    value: 'ai_full_art',
+    label: 'Hazır Afiş (AI Tasarımı)',
+    desc: 'Bilet, rozet, duyuru ve bol yazılı tüm afişler için önerilen',
   },
   {
-    value: 'ai_full_art',
-    label: 'Tam Sanat Afişi (ai_full_art)',
-    desc: 'Komple sanatsal afiş kompozisyonu; alt %14 şube imza bandını temiz tutar.',
+    value: 'vision_layout',
+    label: 'Fotoğraf Üstü Net Yazı',
+    desc: 'Temiz fotoğraf üstüne yalnızca net başlık ve alt bilgi',
   },
   {
     value: 'structured_card',
-    label: 'Yapılandırılmış Kart (structured_card)',
-    desc: 'Program, takvim veya madde listelerini yüksek kontrastlı kart şeritleriyle sunar.',
+    label: 'Liste / Program Kartı',
+    desc: 'Ders programı, takvim veya madde madde kartlar',
   },
 ]
+
+const LEGACY_PRESET_ALIASES: Record<string, string> = {
+  paper_collage: 'white_notebook_collage',
+  editorial_magazine: 'royal_blue_doodle',
+  minimal_3d: 'conceptual_flatlay',
+  cinematic_photo: 'conceptual_flatlay',
+}
+
+const PRESET_VISUAL_META: Record<string, { shortDesc: string; colors: string[] }> = {
+  royal_blue_doodle: {
+    shortDesc: 'Elektrik mavi zemin, sarı-kırmızı şeritler ve enerjik çizimler.',
+    colors: ['#001CA8', '#FFDE00', '#E30613', '#FFFFFF'],
+  },
+  white_notebook_collage: {
+    shortDesc: 'Beyaz defter zemini, kesik fotoğraf ve canlı renk blokları.',
+    colors: ['#FFFFFF', '#001CA8', '#FFDE00', '#E30613'],
+  },
+  red_yellow_campaign: {
+    shortDesc: 'Bursluluk, bilet ve kampanya duyuruları için güçlü kontrast.',
+    colors: ['#E30613', '#FFDE00', '#001CA8', '#FFFFFF'],
+  },
+  conceptual_flatlay: {
+    shortDesc: 'Masaüstü/obje odaklı sade stüdyo kompozisyonu ve şerit başlık.',
+    colors: ['#0022B8', '#FFFFFF', '#FFDE00', '#E30613'],
+  },
+  special_day: {
+    shortDesc: 'Anma ve bayram günleri için beyaz-kırmızı ağırlıklı sade afiş.',
+    colors: ['#FFFFFF', '#E30613', '#001CA8', '#FFDE00'],
+  },
+  custom_free: {
+    shortDesc: 'Hazır kalıp olmadan yalnızca yazdığınız tarife göre özgün stil.',
+    colors: ['#001CA8', '#FFFFFF', '#E30613', '#FFDE00'],
+  },
+}
+
+const FALLBACK_PRIMARY_PRESETS: Array<{ id: string; label_tr: string; description_tr: string }> = [
+  {
+    id: 'royal_blue_doodle',
+    label_tr: 'Elektrik Mavi & Doodle',
+    description_tr: PRESET_VISUAL_META.royal_blue_doodle.shortDesc,
+  },
+  {
+    id: 'white_notebook_collage',
+    label_tr: 'Beyaz Defter & Dekupe Kolaj',
+    description_tr: PRESET_VISUAL_META.white_notebook_collage.shortDesc,
+  },
+  {
+    id: 'red_yellow_campaign',
+    label_tr: 'Kırmızı–Sarı Duyuru & Kampanya',
+    description_tr: PRESET_VISUAL_META.red_yellow_campaign.shortDesc,
+  },
+  {
+    id: 'conceptual_flatlay',
+    label_tr: 'Konsept Masa & Flatlay',
+    description_tr: PRESET_VISUAL_META.conceptual_flatlay.shortDesc,
+  },
+  {
+    id: 'special_day',
+    label_tr: 'Özel Gün & Anma',
+    description_tr: PRESET_VISUAL_META.special_day.shortDesc,
+  },
+  {
+    id: 'custom_free',
+    label_tr: 'Tam Serbest Prompt',
+    description_tr: PRESET_VISUAL_META.custom_free.shortDesc,
+  },
+]
+
+function normalizeClientArtPreset(
+  rawPreset: string | null | undefined,
+  validIds: Set<string>,
+  hintText = '',
+): string {
+  const pool = validIds.size > 0 ? validIds : new Set(FALLBACK_PRIMARY_PRESETS.map((p) => p.id))
+  const cleaned = String(rawPreset ?? '').trim().toLowerCase()
+  if (cleaned && pool.has(cleaned)) return cleaned
+  const alias = LEGACY_PRESET_ALIASES[cleaned]
+  if (alias && pool.has(alias)) return alias
+
+  const combined = `${cleaned} ${hintText}`.toLowerCase()
+  if (/(special|ozel|özel|anma|bayram|kasim|kasım|nisan|agustos|ağustos|mayis|mayıs)/.test(combined)) {
+    if (pool.has('special_day')) return 'special_day'
+  }
+  if (/(notebook|collage|paper|defter|kolaj|kagit|kağıt)/.test(combined)) {
+    if (pool.has('white_notebook_collage')) return 'white_notebook_collage'
+  }
+  if (/(scholarship|coupon|ticket|banner|promo|campaign|announcement|award|burs|kupon|bilet|kampanya|duyuru|odul|ödül|rozet)/.test(combined)) {
+    if (pool.has('red_yellow_campaign')) return 'red_yellow_campaign'
+  }
+  if (/(flatlay|desk|minimal|3d|masa|pusula|obje)/.test(combined)) {
+    if (pool.has('conceptual_flatlay')) return 'conceptual_flatlay'
+  }
+  if (/(royal_blue|doodle|mavi|blue|kraliyet)/.test(combined)) {
+    if (pool.has('royal_blue_doodle')) return 'royal_blue_doodle'
+  }
+  if (pool.has('custom_free')) return 'custom_free'
+  return Array.from(pool)[0] ?? 'royal_blue_doodle'
+}
 
 const FOOTER_STYLE_OPTIONS: Array<{ value: FooterStyle; label: string }> = [
   { value: 'centered_emblem', label: 'Ortalı Amblem (Varsayılan)' },
@@ -120,29 +219,29 @@ const HEADLINE_HIGHLIGHT_OPTIONS: Array<{
 ]
 
 const FIELD_TYPE_OPTIONS: Array<{ value: CustomFieldType; label: string; defaultMax: number }> = [
-  { value: 'text', label: 'Kısa Metin (text)', defaultMax: 80 },
-  { value: 'textarea', label: 'Çok Satırlı Metin (textarea)', defaultMax: 240 },
-  { value: 'list', label: 'Madde Listesi (list)', defaultMax: 400 },
-  { value: 'number', label: 'Sayı (number)', defaultMax: 20 },
-  { value: 'date', label: 'Tarih (date)', defaultMax: 32 },
+  { value: 'text', label: 'Kısa Metin', defaultMax: 80 },
+  { value: 'textarea', label: 'Çok Satırlı Metin', defaultMax: 240 },
+  { value: 'list', label: 'Madde Listesi', defaultMax: 400 },
+  { value: 'number', label: 'Sayı', defaultMax: 20 },
+  { value: 'date', label: 'Tarih', defaultMax: 32 },
 ]
 
 const ENGINE_LABELS: Record<string, string> = {
-  auto: 'AI Önersin',
-  ai_full_art: 'Tam Sanat Afişi',
-  vision_layout: 'Görsel Analiz Yerleşimi',
-  structured_card: 'Yapılandırılmış Kart',
+  auto: 'Otomatik Seç (Önerilen)',
+  ai_full_art: 'Hazır Afiş (AI Tasarımı)',
+  vision_layout: 'Fotoğraf Üstü Net Yazı',
+  structured_card: 'Liste / Program Kartı',
   video_overlay: 'Reels Video Giydirme',
 }
 
 const PROOF_SOURCE_LABELS: Record<string, string> = {
-  live_gemini: 'Canlı AI Prova',
-  local_mock: 'Yerel Mock Prova ($0)',
-  local_deterministic: 'Yerel Deterministik Prova ($0)',
-  local_fallback: 'Yerel Yedek Prova',
-  ai_edit: 'Bölgesel AI Düzenleme',
-  mock_edit: 'Mock Düzenleme ($0)',
-  local_reframe: 'Anlık Kadraj ($0)',
+  live_gemini: 'Canlı Önizleme',
+  local_mock: 'Hızlı Önizleme',
+  local_deterministic: 'Hızlı Önizleme',
+  local_fallback: 'Hızlı Yedek',
+  ai_edit: 'Bölgesel Düzenleme',
+  mock_edit: 'Hızlı Düzenleme',
+  local_reframe: 'Anlık Kadraj',
 }
 
 interface ProofHistoryEntry {
@@ -151,6 +250,7 @@ interface ProofHistoryEntry {
   previewUrl: string
   rawPreviewUrl: string | null
   proofSource: string | null
+  previewRenderer: 'remotion' | 'pillow_fallback' | null
   previewToken: number
 }
 
@@ -272,9 +372,11 @@ export function CustomTemplateWizard({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [rawPreviewUrl, setRawPreviewUrl] = useState<string | null>(null)
   const [proofSource, setProofSource] = useState<string | null>(null)
+  const [previewRenderer, setPreviewRenderer] = useState<'remotion' | 'pillow_fallback' | null>(null)
   const [previewToken, setPreviewToken] = useState<number>(0)
   const [proofHistory, setProofHistory] = useState<ProofHistoryEntry[]>([])
   const [revisionNote, setRevisionNote] = useState('')
+  const [advancedOpen, setAdvancedOpen] = useState(false)
 
   const [lightboxOpen, setLightboxOpen] = useState(false)
   const [stylePickerOverlayOpen, setStylePickerOverlayOpen] = useState(false)
@@ -325,16 +427,28 @@ export function CustomTemplateWizard({
     ]).then(([refRes, presetRes]) => {
       if (!active) return
       const loadedRefs = refRes.references ?? []
+      const loadedPresets = presetRes.presets ?? []
       setStyleRefs(loadedRefs)
-      setAgencyPresets(presetRes.presets ?? [])
+      setAgencyPresets(loadedPresets)
 
-      // Filter out any deleted/missing style_reference_ids from edit initial state
+      const primaryPresetIds = new Set(
+        (loadedPresets.length > 0
+          ? loadedPresets.filter((p) => p.is_primary !== false).map((p) => p.id)
+          : FALLBACK_PRIMARY_PRESETS.map((p) => p.id)),
+      )
+
+      // Filter out any deleted/missing style_reference_ids and normalize unknown art_preset
       const validIds = new Set(loadedRefs.map((r) => r.id))
       setSelectedStyleRefIds((prev) => prev.filter((id) => validIds.has(id)).slice(0, 3))
       setRecipe((prev) =>
         prev
           ? {
               ...prev,
+              art_preset: normalizeClientArtPreset(
+                prev.art_preset,
+                primaryPresetIds,
+                prev.art_direction_tr,
+              ),
               style_reference_ids: prev.style_reference_ids
                 .filter((id) => validIds.has(id))
                 .slice(0, 3),
@@ -356,9 +470,11 @@ export function CustomTemplateWizard({
     }
     setStep(1)
     setRevisionNote('')
+    setAdvancedOpen(false)
     setDesignProvider('mock')
     setFallbackUsed(false)
     setFallbackReason(null)
+    setPreviewRenderer(null)
     setPreviewToken(Date.now())
     setStyleRefCategory('all')
     setProofHistory([])
@@ -531,6 +647,23 @@ export function CustomTemplateWizard({
     return true
   }
 
+  const primaryPresets = useMemo(() => {
+    const fromApi = agencyPresets.filter((p) => p.is_primary !== false)
+    if (fromApi.length > 0) return fromApi
+    return FALLBACK_PRIMARY_PRESETS.map((p) => ({
+      ...p,
+      prompt_directive_en: '',
+      default_footer_style: 'centered_emblem' as FooterStyle,
+      recommended_modes: ['vision_layout', 'ai_full_art'] as Array<'vision_layout' | 'ai_full_art'>,
+      is_primary: true,
+    }))
+  }, [agencyPresets])
+
+  const primaryPresetIdSet = useMemo(
+    () => new Set(primaryPresets.map((p) => p.id)),
+    [primaryPresets],
+  )
+
   const handleDesignFromBrief = async () => {
     if (busy) return
     if (!(await validateStep1())) return
@@ -550,7 +683,13 @@ export function CustomTemplateWizard({
         footer_style: footerStyle,
         style_reference_ids: safeRefs,
       })
-      setRecipe(cloneRecipe(res.recipe))
+      const nextRecipe = cloneRecipe(res.recipe)
+      nextRecipe.art_preset = normalizeClientArtPreset(
+        nextRecipe.art_preset,
+        primaryPresetIdSet,
+        `${name} ${briefTr}`,
+      )
+      setRecipe(nextRecipe)
       setDesignProvider(res.provider)
       setFallbackUsed(Boolean(res.fallback_used))
       setFallbackReason(res.fallback_reason ?? null)
@@ -559,6 +698,7 @@ export function CustomTemplateWizard({
       setPreviewUrl(mode === 'edit' ? previewUrl : null)
       setRawPreviewUrl(null)
       setProofSource(null)
+      setPreviewRenderer(null)
       setProofHistory([])
       setStep(2)
     } catch (err) {
@@ -610,6 +750,7 @@ export function CustomTemplateWizard({
       previewUrl,
       rawPreviewUrl,
       proofSource,
+      previewRenderer,
       previewToken,
     }
     setProofHistory((prev) => [...prev, snapshot].slice(-5))
@@ -624,6 +765,7 @@ export function CustomTemplateWizard({
     setPreviewUrl(previous.previewUrl)
     setRawPreviewUrl(previous.rawPreviewUrl)
     setProofSource(previous.proofSource)
+    setPreviewRenderer(previous.previewRenderer)
     setPreviewToken(previous.previewToken || Date.now())
     setRegionBox(null)
     setDraftRegionBox(null)
@@ -656,12 +798,25 @@ export function CustomTemplateWizard({
       if (previewUrl) {
         pushCurrentProofToHistory()
       }
-      setRecipe(cloneRecipe(res.recipe))
+      const nextRecipe = cloneRecipe(res.recipe)
+      nextRecipe.art_preset = normalizeClientArtPreset(
+        nextRecipe.art_preset,
+        primaryPresetIdSet,
+        `${name} ${briefTr}`,
+      )
+      setRecipe(nextRecipe)
       setPreviewFilename(res.preview_filename)
       setPreviewImagePath(res.preview_image_path ?? res.preview_filename)
       setPreviewUrl(res.preview_url)
       setRawPreviewUrl(res.raw_preview_url ?? null)
       setProofSource(res.proof_source)
+      setPreviewRenderer(
+        res.preview_renderer === 'remotion'
+          ? 'remotion'
+          : res.preview_renderer === 'pillow_fallback' || res.proof_renderer === 'pillow'
+            ? 'pillow_fallback'
+            : null,
+      )
       setPreviewToken(Date.now())
       setFallbackUsed(Boolean(res.fallback_used))
       setFallbackReason(res.fallback_reason ?? null)
@@ -742,6 +897,13 @@ export function CustomTemplateWizard({
       setPreviewUrl(res.preview_url)
       setRawPreviewUrl(res.raw_preview_url ?? null)
       setProofSource(res.preview_source)
+      setPreviewRenderer(
+        res.preview_renderer === 'remotion'
+          ? 'remotion'
+          : res.preview_renderer === 'pillow_fallback' || res.proof_renderer === 'pillow'
+            ? 'pillow_fallback'
+            : null,
+      )
       setPreviewToken(Date.now())
       setRegionBox(null)
       setDraftRegionBox(null)
@@ -795,6 +957,13 @@ export function CustomTemplateWizard({
       setPreviewUrl(res.preview_url)
       setRawPreviewUrl(res.raw_preview_url ?? null)
       setProofSource(res.preview_source)
+      setPreviewRenderer(
+        res.preview_renderer === 'remotion'
+          ? 'remotion'
+          : res.preview_renderer === 'pillow_fallback' || res.proof_renderer === 'pillow'
+            ? 'pillow_fallback'
+            : null,
+      )
       setPreviewToken(Date.now())
       setReframeScale(1.0)
       setReframeOffsetX(0)
@@ -1136,10 +1305,48 @@ export function CustomTemplateWizard({
     onClose()
   }
 
-  const primaryPresets = useMemo(
-    () => agencyPresets.filter((p) => p.is_primary !== false),
-    [agencyPresets],
+  const activePresetId = useMemo(
+    () =>
+      normalizeClientArtPreset(
+        recipe?.art_preset,
+        primaryPresetIdSet,
+        `${name} ${briefTr}`,
+      ),
+    [recipe?.art_preset, primaryPresetIdSet, name, briefTr],
   )
+
+  const activePresetVisual = useMemo(() => {
+    const meta = PRESET_VISUAL_META[activePresetId]
+    const presetObj = primaryPresets.find((p) => p.id === activePresetId)
+    return {
+      shortDesc: meta?.shortDesc ?? presetObj?.description_tr ?? '',
+      colors: meta?.colors ?? ['#001CA8', '#E30613', '#FFDE00', '#FFFFFF'],
+    }
+  }, [activePresetId, primaryPresets])
+
+  const handleUpdateSampleValue = (fieldName: string, rawVal: string, fieldType: CustomFieldType) => {
+    if (!recipe) return
+    let nextVal: string | number | string[] = rawVal
+    if (fieldType === 'list') {
+      nextVal = rawVal.split('\n').map((s) => s.trim()).filter(Boolean)
+    } else if (fieldType === 'number') {
+      const parsed = Number(rawVal)
+      nextVal = rawVal.trim() !== '' && Number.isFinite(parsed) ? parsed : rawVal
+    }
+    setRecipe({
+      ...recipe,
+      sample_values: {
+        ...recipe.sample_values,
+        [fieldName]: nextVal,
+      },
+    })
+  }
+
+  const formatSampleValue = (val: unknown): string => {
+    if (val === null || val === undefined) return ''
+    if (Array.isArray(val)) return val.map((item) => String(item)).join('\n')
+    return String(val)
+  }
 
   const activeLightboxUrl = useMemo(() => {
     if (!previewUrl) return null
@@ -1392,7 +1599,7 @@ export function CustomTemplateWizard({
             {/* Engine preference */}
             <div className="space-y-1.5">
               <label htmlFor="wizard-engine-pref" className="text-xs font-medium text-foreground">
-                Üretim Motoru Tercihi
+                Tasarım Tipi
               </label>
               <Select
                 id="wizard-engine-pref"
@@ -1402,15 +1609,15 @@ export function CustomTemplateWizard({
                   setEnginePreference(e.target.value as CustomEnginePreference)
                 }
               >
-                <option value="auto">AI Önersin (Otomatik)</option>
+                <option value="auto">Otomatik Seç (Önerilen)</option>
                 {format === 'POST' ? (
                   <>
-                    <option value="vision_layout">Görsel Analiz Yerleşimi (vision_layout)</option>
-                    <option value="ai_full_art">Tam Sanat Afişi (ai_full_art)</option>
-                    <option value="structured_card">Yapılandırılmış Kart (structured_card)</option>
+                    <option value="ai_full_art">Hazır Afiş (AI Tasarımı)</option>
+                    <option value="vision_layout">Fotoğraf Üstü Net Yazı</option>
+                    <option value="structured_card">Liste / Program Kartı</option>
                   </>
                 ) : (
-                  <option value="video_overlay">Reels Video Giydirme (video_overlay)</option>
+                  <option value="video_overlay">Reels Video Giydirme</option>
                 )}
               </Select>
             </div>
@@ -1513,24 +1720,14 @@ export function CustomTemplateWizard({
 
       {/* STEP 2: REÇETE & PROVA */}
       {step === 2 && recipe && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_240px]">
-          {/* Left: Editable Recipe */}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+          {/* Left: Clean, Calm Controls */}
           <div className="space-y-5">
-            {/* Engine Mode & Rationale */}
-            <div className="space-y-2.5 rounded-lg border border-border bg-elevated/35 p-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-medium text-foreground">
-                  Seçilen Üretim Motoru
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <Badge tone="neutral">{designProvider === 'gemini' ? 'Gemini AI' : 'Mock ($0)'}</Badge>
-                  {fallbackUsed && (
-                    <Badge tone="amber" title={fallbackReason ?? undefined}>
-                      Yerel Yedek
-                    </Badge>
-                  )}
-                </div>
-              </div>
+            {/* Design Type */}
+            <div className="space-y-2.5 rounded-lg border border-border bg-elevated/35 p-4">
+              <span className="block text-xs font-medium text-foreground">
+                Tasarım Tipi
+              </span>
 
               {recipe.format === 'POST' ? (
                 <div className="grid grid-cols-1 gap-2">
@@ -1545,13 +1742,13 @@ export function CustomTemplateWizard({
                           setRecipe({ ...recipe, engine_mode: opt.value })
                         }
                         className={cn(
-                          'cursor-pointer rounded-md border px-3 py-2 text-left transition-colors',
+                          'cursor-pointer rounded-md border px-3.5 py-2.5 text-left transition-colors',
                           active
                             ? 'border-foreground bg-surface'
                             : 'border-border bg-surface/50 hover:border-border-strong',
                         )}
                       >
-                        <p className="text-xs font-medium text-foreground">{opt.label}</p>
+                        <p className="text-xs font-semibold text-foreground">{opt.label}</p>
                         <p className="mt-0.5 text-[11px] text-muted-foreground">{opt.desc}</p>
                       </button>
                     )
@@ -1559,22 +1756,17 @@ export function CustomTemplateWizard({
                 </div>
               ) : (
                 <div className="rounded-md border border-border bg-surface px-3 py-2 text-xs text-foreground">
-                  Reels Video Giydirme (<code className="font-mono">video_overlay</code>)
+                  Reels Video Giydirme
                 </div>
               )}
-
-              <p className="rounded-md border border-border/70 bg-surface/60 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
-                <strong className="text-foreground">Mimar Gerekçesi:</strong>{' '}
-                {recipe.engine_rationale_tr}
-              </p>
             </div>
 
-            {/* Headline Highlight & Art Preset (POST) OR Overlay Defaults (REELS) */}
+            {/* Headline Color & Style Preset (POST) OR Overlay Defaults (REELS) */}
             {recipe.format === 'POST' ? (
-              <div className="space-y-3 rounded-lg border border-border bg-elevated/35 p-3.5">
+              <div className="space-y-4 rounded-lg border border-border bg-elevated/35 p-4">
                 <div className="space-y-1.5">
                   <span className="block text-xs font-medium text-foreground">
-                    Başlık Vurgu Şeridi
+                    Başlık Rengi
                   </span>
                   <div className="grid grid-cols-3 gap-2">
                     {HEADLINE_HIGHLIGHT_OPTIONS.map((opt) => {
@@ -1605,35 +1797,51 @@ export function CustomTemplateWizard({
                   </div>
                 </div>
 
-                {primaryPresets.length > 0 && (
-                  <div className="space-y-1.5">
-                    <label htmlFor="wizard-art-preset" className="text-xs font-medium text-foreground">
-                      Sanat Stili Önayar
-                    </label>
-                    <Select
-                      id="wizard-art-preset"
-                      value={recipe.art_preset}
-                      disabled={busy}
-                      onChange={(e) =>
-                        setRecipe({ ...recipe, art_preset: e.target.value })
-                      }
-                    >
-                      {!primaryPresets.some((p) => p.id === recipe.art_preset) && (
-                        <option value={recipe.art_preset}>{recipe.art_preset}</option>
-                      )}
-                      {primaryPresets.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.label_tr}
-                        </option>
+                <div className="space-y-2">
+                  <label htmlFor="wizard-art-preset" className="text-xs font-medium text-foreground">
+                    Stil Önayar
+                  </label>
+                  <Select
+                    id="wizard-art-preset"
+                    value={activePresetId}
+                    disabled={busy}
+                    onChange={(e) =>
+                      setRecipe({
+                        ...recipe,
+                        art_preset: normalizeClientArtPreset(
+                          e.target.value,
+                          primaryPresetIdSet,
+                          `${name} ${briefTr}`,
+                        ),
+                      })
+                    }
+                  >
+                    {primaryPresets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label_tr}
+                      </option>
+                    ))}
+                  </Select>
+                  <div className="flex items-start gap-2.5 px-0.5">
+                    <div className="mt-1 flex shrink-0 items-center gap-1" aria-hidden="true">
+                      {activePresetVisual.colors.slice(0, 4).map((hex, cIdx) => (
+                        <span
+                          key={`${activePresetId}-${hex}-${cIdx}`}
+                          className="h-2.5 w-2.5 rounded-full border border-border-strong"
+                          style={{ backgroundColor: hex }}
+                        />
                       ))}
-                    </Select>
+                    </div>
+                    <p className="text-[11px] leading-snug text-muted-foreground">
+                      {activePresetVisual.shortDesc}
+                    </p>
                   </div>
-                )}
+                </div>
               </div>
             ) : (
-              <div className="space-y-3 rounded-lg border border-border bg-elevated/35 p-3.5">
+              <div className="space-y-3 rounded-lg border border-border bg-elevated/35 p-4">
                 <p className="text-xs font-medium text-foreground">
-                  Reels Giydirme Varsayılanları
+                  Reels Giydirme Ayarları
                 </p>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
@@ -1722,32 +1930,15 @@ export function CustomTemplateWizard({
               </div>
             )}
 
-            {/* Art Direction TR */}
-            <div className="space-y-1.5">
-              <label htmlFor="wizard-art-dir-tr" className="text-xs font-medium text-foreground">
-                Sanat Yönetmenliği Tarifi
-              </label>
-              <Textarea
-                id="wizard-art-dir-tr"
-                rows={2}
-                value={recipe.art_direction_tr}
-                disabled={busy}
-                maxLength={1200}
-                onChange={(e) =>
-                  setRecipe({ ...recipe, art_direction_tr: e.target.value })
-                }
-              />
-            </div>
-
-            {/* Dynamic Form Fields Editor */}
-            <div className="space-y-3 rounded-lg border border-border bg-elevated/35 p-3.5">
+            {/* Simple Form Fields (Turkish Label + Sample Text only) */}
+            <div className="space-y-3 rounded-lg border border-border bg-elevated/35 p-4">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-medium text-foreground">
-                    Değişken Kampanya Form Alanları ({recipe.fields.length}/12)
+                    Form Alanları ({recipe.fields.length}/12)
                   </h3>
                   <p className="text-[11px] text-muted-foreground">
-                    Yeni Kampanya ekranında operatöre tek kez sorulacak alanları ekleyin veya düzenleyin.
+                    Kampanya oluştururken sorulacak alan adları ve örnek yazılar.
                   </p>
                 </div>
                 <Button
@@ -1762,145 +1953,229 @@ export function CustomTemplateWizard({
                 </Button>
               </div>
 
-              <div className="space-y-2.5">
+              <div className="space-y-2">
                 {recipe.fields.map((field, idx) => (
                   <div
                     key={`${idx}-${field.name}`}
-                    className="space-y-2 rounded-md border border-border bg-surface p-3"
+                    className="grid grid-cols-1 gap-2 rounded-md border border-border bg-surface p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[11px] text-muted-foreground">
-                        #{idx + 1} · {field.name}
-                      </span>
-                      <div className="flex items-center gap-3">
-                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-foreground">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(field.required)}
-                            disabled={busy}
-                            onChange={(e) =>
-                              handleUpdateField(idx, { required: e.target.checked })
-                            }
-                            className="h-3.5 w-3.5 accent-foreground"
-                          />
-                          Zorunlu
-                        </label>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleRemoveField(idx)}
-                          aria-label={`${field.label} alanını sil`}
-                          className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded border border-border text-muted-foreground hover:border-status-rose/40 hover:text-status-rose disabled:opacity-45"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </div>
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-medium text-muted-foreground">
+                        Etiket
+                      </label>
+                      <Input
+                        value={field.label}
+                        disabled={busy}
+                        maxLength={80}
+                        onChange={(e) =>
+                          handleUpdateField(idx, { label: e.target.value })
+                        }
+                        placeholder="Örn: Sınav Tarihi"
+                      />
                     </div>
 
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                      <div className="space-y-1">
-                        <label className="text-[10px] text-muted-foreground">
-                          Alan Etiketi (TR)
-                        </label>
-                        <Input
-                          value={field.label}
-                          disabled={busy}
-                          maxLength={80}
-                          onChange={(e) =>
-                            handleUpdateField(idx, { label: e.target.value })
-                          }
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="text-[10px] text-muted-foreground">
-                          Alan Tipi
-                        </label>
-                        <Select
-                          value={field.type}
-                          disabled={busy}
-                          onChange={(e) =>
-                            handleUpdateField(idx, {
-                              type: e.target.value as CustomFieldType,
-                            })
-                          }
-                        >
-                          {FIELD_TYPE_OPTIONS.map((t) => (
-                            <option key={t.value} value={t.value}>
-                              {t.label}
-                            </option>
-                          ))}
-                        </Select>
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="text-[10px] text-muted-foreground">
-                          Alan Anahtarı
-                        </label>
-                        <Input
-                          value={field.name}
-                          disabled={busy}
-                          maxLength={48}
-                          className="font-mono text-xs"
-                          onChange={(e) =>
-                            handleUpdateField(idx, {
-                              name: e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''),
-                            })
-                          }
-                        />
-                      </div>
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-medium text-muted-foreground">
+                        Örnek Yazı
+                      </label>
+                      <Input
+                        value={
+                          Object.prototype.hasOwnProperty.call(recipe.sample_values, field.name)
+                            ? formatSampleValue(recipe.sample_values[field.name])
+                            : ''
+                        }
+                        disabled={busy}
+                        maxLength={240}
+                        onChange={(e) =>
+                          handleUpdateSampleValue(field.name, e.target.value, field.type)
+                        }
+                        placeholder={field.placeholder || 'Örnek metin'}
+                      />
                     </div>
 
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_100px]">
-                      <div className="space-y-1">
-                        <label className="text-[10px] text-muted-foreground">
-                          Yardımcı Yer Tutucu (Placeholder)
-                        </label>
-                        <Input
-                          value={field.placeholder ?? ''}
+                    <div className="flex items-center justify-end gap-2 pb-1">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-foreground">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(field.required)}
                           disabled={busy}
-                          maxLength={160}
                           onChange={(e) =>
-                            handleUpdateField(idx, { placeholder: e.target.value })
+                            handleUpdateField(idx, { required: e.target.checked })
                           }
+                          className="h-3.5 w-3.5 accent-foreground"
                         />
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="text-[10px] text-muted-foreground">
-                          Maks. Karakter
-                        </label>
-                        <Input
-                          type="number"
-                          min={1}
-                          max={600}
-                          value={field.max_chars ?? 80}
-                          disabled={busy}
-                          onChange={(e) => {
-                            const val = Number(e.target.value)
-                            handleUpdateField(idx, {
-                              max_chars: Number.isFinite(val)
-                                ? Math.max(1, Math.min(600, Math.round(val)))
-                                : 80,
-                            })
-                          }}
-                        />
-                      </div>
+                        Zorunlu
+                      </label>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleRemoveField(idx)}
+                        aria-label={`${field.label} alanını sil`}
+                        className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded border border-border text-muted-foreground hover:border-status-rose/40 hover:text-status-rose disabled:opacity-45"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   </div>
                 ))}
               </div>
             </div>
+
+            {/* Collapsed-by-default Advanced Settings */}
+            <div className="rounded-lg border border-border bg-elevated/25">
+              <button
+                type="button"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((prev) => !prev)}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 px-4 py-3 text-left text-xs font-medium text-foreground transition-colors hover:bg-elevated/40"
+              >
+                <span>Gelişmiş Ayarlar</span>
+                <ChevronDown
+                  className={cn(
+                    'h-4 w-4 text-muted-foreground transition-transform duration-150',
+                    advancedOpen && 'rotate-180',
+                  )}
+                />
+              </button>
+
+              {advancedOpen && (
+                <div className="space-y-4 border-t border-border p-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone="neutral">
+                      {designProvider === 'gemini' ? 'Gemini AI' : 'Yerel Mod'}
+                    </Badge>
+                    {fallbackUsed && (
+                      <Badge tone="amber" title={fallbackReason ?? undefined}>
+                        Yerel Yedek
+                      </Badge>
+                    )}
+                  </div>
+
+                  <p className="rounded-md border border-border/70 bg-surface/60 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                    <strong className="text-foreground">Mimar Gerekçesi:</strong>{' '}
+                    {recipe.engine_rationale_tr}
+                  </p>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="wizard-art-dir-tr" className="text-xs font-medium text-foreground">
+                      Sanat Yönetmenliği Tarifi
+                    </label>
+                    <Textarea
+                      id="wizard-art-dir-tr"
+                      rows={3}
+                      value={recipe.art_direction_tr}
+                      disabled={busy}
+                      maxLength={1200}
+                      onChange={(e) =>
+                        setRecipe({ ...recipe, art_direction_tr: e.target.value })
+                      }
+                    />
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <span className="block text-xs font-medium text-foreground">
+                      Teknik Alan Detayları
+                    </span>
+                    {recipe.fields.map((field, idx) => (
+                      <div
+                        key={`adv-${idx}-${field.name}`}
+                        className="space-y-2 rounded-md border border-border bg-surface p-3"
+                      >
+                        <div className="text-[11px] font-medium text-foreground">
+                          #{idx + 1} · {field.label}
+                        </div>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <label className="text-[10px] text-muted-foreground">
+                              Alan Anahtarı
+                            </label>
+                            <Input
+                              value={field.name}
+                              disabled={busy}
+                              maxLength={48}
+                              className="font-mono text-xs"
+                              onChange={(e) =>
+                                handleUpdateField(idx, {
+                                  name: e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''),
+                                })
+                              }
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] text-muted-foreground">
+                              Alan Tipi
+                            </label>
+                            <Select
+                              value={field.type}
+                              disabled={busy}
+                              onChange={(e) =>
+                                handleUpdateField(idx, {
+                                  type: e.target.value as CustomFieldType,
+                                })
+                              }
+                            >
+                              {FIELD_TYPE_OPTIONS.map((t) => (
+                                <option key={t.value} value={t.value}>
+                                  {t.label}
+                                </option>
+                              ))}
+                            </Select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] text-muted-foreground">
+                              Yer Tutucu (Placeholder)
+                            </label>
+                            <Input
+                              value={field.placeholder ?? ''}
+                              disabled={busy}
+                              maxLength={160}
+                              onChange={(e) =>
+                                handleUpdateField(idx, { placeholder: e.target.value })
+                              }
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] text-muted-foreground">
+                              Maks. Karakter
+                            </label>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={600}
+                              value={field.max_chars ?? 80}
+                              disabled={busy}
+                              onChange={(e) => {
+                                const val = Number(e.target.value)
+                                handleUpdateField(idx, {
+                                  max_chars: Number.isFinite(val)
+                                    ? Math.max(1, Math.min(600, Math.round(val)))
+                                    : 80,
+                                })
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* Right: Proof Preview & Single-Sentence Revision */}
+          {/* Right: Large Proof Preview & Single-Sentence Revision */}
           <aside className="space-y-3">
-            <div className="rounded-lg border border-border bg-elevated/35 p-3 space-y-3">
+            <div className="space-y-3 rounded-lg border border-border bg-elevated/35 p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-foreground">Örnek Prova</span>
                 {proofSource && (
-                  <Badge tone={proofSource === 'live_gemini' ? 'emerald' : 'neutral'}>
-                    {PROOF_SOURCE_LABELS[proofSource] ?? proofSource}
+                  <Badge tone={previewRenderer === 'remotion' ? 'emerald' : 'neutral'}>
+                    {previewRenderer === 'remotion'
+                      ? 'Gerçek Çıktı'
+                      : PROOF_SOURCE_LABELS[proofSource] ?? proofSource}
                   </Badge>
                 )}
               </div>
@@ -1945,7 +2220,13 @@ export function CustomTemplateWizard({
                 )}
               </div>
 
-              {previewUrl && !previewing && (
+              {previewUrl && !previewing && previewRenderer === 'pillow_fallback' && (
+                <p className="text-center text-[11px] leading-snug text-muted-foreground">
+                  Hızlı önizleme modu — gerçek VIP logo kampanya çıktısında basılır.
+                </p>
+              )}
+
+              {previewUrl && !previewing && previewRenderer !== 'pillow_fallback' && (
                 <p className="text-center text-[10px] text-muted-foreground">
                   Tam ekran inceleme ve düzenleme stüdyosu için görsele tıklayın.
                 </p>
@@ -2457,7 +2738,7 @@ export function CustomTemplateWizard({
                         <div className="space-y-4">
                           {recipe.engine_mode === 'ai_full_art' && (
                             <p className="rounded-md border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-[11px] leading-relaxed text-zinc-300">
-                              Tam Sanat Afişi modunda başlık görsele gömülü olduğu için kaydırma başlığı da taşır; yalnızca nesneyi taşımak için Bölgesel AI Düzenle sekmesini kullanın.
+                              Hazır Afiş (AI Tasarımı) tipinde başlık görsele gömülü olduğu için kaydırma başlığı da taşır; yalnızca nesneyi taşımak için Bölgesel AI Düzenle sekmesini kullanın.
                             </p>
                           )}
 
@@ -2593,17 +2874,15 @@ export function CustomTemplateWizard({
                     </p>
                     <p className="text-xs leading-relaxed text-zinc-400">
                       Bu şablon{' '}
-                      <code className="font-mono text-zinc-200">
-                        {recipe.engine_mode}
-                      </code>{' '}
-                      motorunu kullandığı için tam ekran yakınlaştırma ve{' '}
+                      <span className="font-medium text-zinc-200">
+                        {ENGINE_LABELS[recipe.engine_mode] ?? recipe.engine_mode}
+                      </span>{' '}
+                      tipini kullandığı için tam ekran yakınlaştırma ve{' '}
                       <span className="text-zinc-200">Alt %14 Logo Güvenli Alan</span>{' '}
                       kontrolü etkindir.
                     </p>
                     <p className="text-[11px] leading-relaxed text-zinc-500">
-                      Bölgesel AI görsel düzenleme ve anlık kadraj araçları{' '}
-                      <code className="font-mono">ai_full_art</code> ve{' '}
-                      <code className="font-mono">vision_layout</code> görsel modlarında kullanılır.
+                      Bölgesel AI görsel düzenleme ve anlık kadraj araçları Hazır Afiş (AI Tasarımı) ve Fotoğraf Üstü Net Yazı tiplerinde kullanılır.
                     </p>
                   </div>
                 )}

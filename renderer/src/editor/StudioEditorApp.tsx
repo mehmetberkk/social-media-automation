@@ -494,7 +494,36 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
       .then((data) => {
         if (cancelled) return;
         setContext(data);
-        setLayoutOverrides(sanitizeOverrides(data.job.layout_overrides));
+        const sanitized = sanitizeOverrides(data.job.layout_overrides);
+        if (data.concept.composition_id === "AgencyPosterPost") {
+          const resolvedEngine = resolveEngineMode(
+            sanitized,
+            data.render_props.shared_params,
+          );
+          const resolvedHighlight = resolveHeadlineHighlight(
+            sanitized,
+            data.render_props.shared_params,
+          );
+          sanitized.engineMode = resolvedEngine;
+          sanitized.agencyMode =
+            resolvedEngine === "ai_full_art" ? "ai_full_art" : "vision_layout";
+          sanitized.headlineHighlight = resolvedHighlight;
+          if (
+            !sanitized.artPreset &&
+            typeof data.render_props.shared_params?.art_preset === "string" &&
+            data.render_props.shared_params.art_preset.trim()
+          ) {
+            sanitized.artPreset = data.render_props.shared_params.art_preset.trim();
+          }
+          if (
+            !sanitized.footerStyle &&
+            typeof data.render_props.shared_params?.footer_style === "string" &&
+            data.render_props.shared_params.footer_style.trim()
+          ) {
+            sanitized.footerStyle = data.render_props.shared_params.footer_style.trim() as FooterStyle;
+          }
+        }
+        setLayoutOverrides(sanitized);
         setLayoutErrorNotice(data.job.layout_overrides_error ?? null);
         setTextValues({ ...(data.job.text_fields || {}) });
         setCaptionValue(data.job.caption || "");
@@ -891,13 +920,24 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
 
         const isFullCanvasMediaBlock =
           rawId === "media_block" &&
-          (context.concept.composition_id === "BrandOverlayPost" ||
+          (context.concept.composition_id === "AgencyPosterPost" ||
+            context.concept.composition_id === "BrandOverlayPost" ||
             context.concept.composition_id === "EditorialCardPost" ||
             context.concept.composition_id === "ExamSchedulePost" ||
             context.concept.composition_id === "ScholarshipExamPost");
 
+        const footerTransform = layoutOverrides.blocks?.footer_logo;
+        const isAgencyFullWidthFooter =
+          rawId === "footer_logo" &&
+          context.concept.composition_id === "AgencyPosterPost" &&
+          (!footerTransform ||
+            (Math.abs(footerTransform.dx ?? 0) < 0.5 &&
+              Math.abs(footerTransform.dy ?? 0) < 0.5 &&
+              Math.abs((footerTransform.scale ?? 1) - 1) < 0.01));
+
         const outOfSafeZone =
           !isFullCanvasMediaBlock &&
+          !isAgencyFullWidthFooter &&
           (left < safeZone.left - SAFE_ZONE_TOLERANCE_PX ||
             top < safeZone.top - SAFE_ZONE_TOLERANCE_PX ||
             right > REFERENCE_WIDTH - safeZone.right + SAFE_ZONE_TOLERANCE_PX ||
@@ -1386,6 +1426,11 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
     setLayoutOverrides((prev) => ({
       ...createDefaultOverrides(),
       ...(prev.themeVariant ? { themeVariant: prev.themeVariant } : {}),
+      ...(prev.engineMode ? { engineMode: prev.engineMode } : {}),
+      ...(prev.agencyMode ? { agencyMode: prev.agencyMode } : {}),
+      ...(prev.headlineHighlight ? { headlineHighlight: prev.headlineHighlight } : {}),
+      ...(prev.artPreset ? { artPreset: prev.artPreset } : {}),
+      ...(prev.footerStyle ? { footerStyle: prev.footerStyle } : {}),
     }));
     setLayoutErrorNotice(null);
     setSelectedBlock(null);
@@ -2343,6 +2388,46 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                             );
                           })}
                         </div>
+                        <div style={{ marginTop: 12 }}>
+                          <span className="editor-field-label">Başlık Vurgu Şeridi</span>
+                          <div
+                            className="editor-segmented"
+                            role="group"
+                            aria-label="Başlık Vurgu Şeridi"
+                            style={{ marginTop: 4 }}
+                          >
+                            {(
+                              [
+                                { value: "none", label: "Vurgusuz" },
+                                { value: "red_strip", label: "Kırmızı Şerit" },
+                                { value: "yellow_strip", label: "Sarı Şerit" },
+                              ] as const
+                            ).map((opt) => {
+                              const active = currentHeadlineHighlight === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  className={`editor-seg-btn ${active ? "is-active" : ""}`}
+                                  disabled={readOnly}
+                                  aria-pressed={active}
+                                  onClick={() => {
+                                    setLayoutOverrides((prev) => ({
+                                      ...prev,
+                                      version: 1,
+                                      engineMode: currentEngineMode,
+                                      agencyMode: currentAgencyMode,
+                                      headlineHighlight: opt.value,
+                                    }));
+                                    setIsDirty(true);
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                         {currentEngineMode !== "structured_card" ? (
                           <button
                             type="button"
@@ -2373,39 +2458,6 @@ export const StudioEditorApp: React.FC<StudioEditorAppProps> = ({
                             </h2>
                           </div>
                           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                            <div>
-                              <span className="editor-field-label">Başlık Vurgu Şeridi</span>
-                              <div className="editor-segmented" role="group" aria-label="Başlık Vurgu Şeridi" style={{ marginTop: 4 }}>
-                                {(
-                                  [
-                                    { value: "none", label: "Vurgusuz" },
-                                    { value: "red_strip", label: "Kırmızı Şerit" },
-                                    { value: "yellow_strip", label: "Sarı Şerit" },
-                                  ] as const
-                                ).map((opt) => {
-                                  const active = currentHeadlineHighlight === opt.value;
-                                  return (
-                                    <button
-                                      key={opt.value}
-                                      type="button"
-                                      className={`editor-seg-btn ${active ? "is-active" : ""}`}
-                                      disabled={readOnly}
-                                      aria-pressed={active}
-                                      onClick={() => {
-                                        setLayoutOverrides((prev) => ({
-                                          ...prev,
-                                          version: 1,
-                                          headlineHighlight: opt.value,
-                                        }));
-                                        setIsDirty(true);
-                                      }}
-                                    >
-                                      {opt.label}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
                             <label className="editor-field-label">
                               Yatay Konum (X%): <strong>{Math.round(currentFree.text_box.x_pct)}%</strong>
                               <input

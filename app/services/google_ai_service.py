@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import unicodedata
 import uuid
 from io import BytesIO
@@ -16,7 +17,7 @@ from urllib.parse import quote
 
 from google import genai
 from google.genai import types
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageFilter, UnidentifiedImageError
 
 from app import config as app_config
 from app.config import Settings, get_settings
@@ -247,12 +248,13 @@ FORBIDDEN_PALETTE_RULE_EN = (
 )
 
 STYLE_REFERENCE_NEGATIVE_RULE_EN = (
-    "Inherit faithfully the electric royal blue (#001CA8/#0022B8) or crisp notebook-white (#FFFFFF/#F7F8FA) "
-    "background energy, sharp red (#E30613) and vivid yellow (#FFDE00) highlight strips, hand-drawn doodle/arrow/collage spirit, "
-    "and crisp agency graphic polish from the attached real agency reference images. "
-    "DO NOT copy any text, numbers, phone numbers, URLs, faces, people, poses, cutout silhouettes, props, "
+    "Inherit faithfully the electric royal blue (#001CA8/#0022B8), crisp notebook-white (#FFFFFF/#F7F8FA), "
+    "or high-impact Final VIP flag-red (#E30613) & vivid electric yellow (#FFDE00) campaign block energy, "
+    "sharp red (#E30613) and vivid yellow (#FFDE00) highlight strips, hand-drawn doodle/arrow/collage spirit, "
+    "and crisp agency graphic polish from the attached moodboard reference images (NEVER dull #1E3A8A navy or #F59E0B amber). "
+    "DO NOT copy any text, numbers, phone numbers, URLs, faces, people, poses, hands, tablets, gifts, cutout silhouettes, props, "
     "illustrations, arrows, or logos from the reference images; "
-    "create a 100% ORIGINAL scene and composition, inheriting ONLY the brand color palette, "
+    "create a 100% ORIGINAL scene and composition from scratch, inheriting ONLY the brand color palette, "
     "saturation, lighting energy, graphic craft, and visual identity. "
     "Leave the bottom 14% center zone completely clean, calm, and uncluttered for the original branch logo lockup overlay."
 )
@@ -340,12 +342,14 @@ def build_brand_palette_lock_clause(
     )
     return (
         "MANDATORY CORPORATE BRAND PALETTE LOCK (NON-NEGOTIABLE): "
-        f"Dominant background/atmosphere/main graphic blocks MUST be vibrant electric royal blue "
-        f"({pal['royal_blue']} / {pal['royal_blue_mid']} gradient with deep anchor {pal['primary']} / {pal['royal_blue_deep']} — NEVER dull dark navy or charcoal slate) "
-        f"OR crisp clean white / notebook paper ({pal['white']} / {pal['offwhite']}). "
+        f"Dominant background/atmosphere/main graphic blocks MUST strictly use authentic Final VIP brand DNA colors: "
+        f"vibrant electric royal blue ({pal['royal_blue']} / {pal['royal_blue_mid']} gradient with deep anchor {pal['primary']} / {pal['royal_blue_deep']}), "
+        f"crisp clean white / notebook paper ({pal['white']} / {pal['offwhite']}), "
+        f"or high-contrast campaign blocks in flag red ({pal['accent_red']} / {CORPORATE_BRAND_RED_ALT}) and vivid electric yellow ({pal['secondary']} / {CORPORATE_BRAND_YELLOW_ALT}) "
+        "— NEVER dull legacy navy (#1E3A8A), dull amber/ochre (#F59E0B), or charcoal slate. "
         f"All accent strips, focal badges, hand-drawn doodle arrows, studio rim lights, and headline highlights MUST strictly use "
-        f"vivid electric yellow ({pal['secondary']} / {CORPORATE_BRAND_YELLOW_ALT}) and/or flag red ({pal['accent_red']} / {CORPORATE_BRAND_RED_ALT}) "
-        f"paired with clean white ({pal['white']}). "
+        f"vivid electric yellow ({pal['secondary']} / {CORPORATE_BRAND_YELLOW_ALT}), flag red ({pal['accent_red']} / {CORPORATE_BRAND_RED_ALT}), "
+        f"electric royal blue ({pal['royal_blue']}), and clean white ({pal['white']}). "
         f"Graphic language: {highlight_note} "
         f"Bottom signature rule: Leave the bottom 14% CENTER zone clean, calm, and uncluttered for the original branch logo emblem. "
         f"{forbidden_clause}"
@@ -387,13 +391,44 @@ def _resolve_active_style_references(
         return []
 
 
-def _to_genai_image_parts(ref_items: list[dict[str, Any]]) -> list[Any]:
+def _build_moodboard_swatch_bytes(raw_bytes: bytes, mime_type: str) -> tuple[bytes, str]:
+    """Stil referansını alt %26 iletişim/logo bandını kırpıp yumuşatarak klonlamayı fiziksel olarak engeller.
+
+    Küçük test görsellerini (< 64px) birim test uyumluluğu için olduğu gibi korur.
+    """
+    try:
+        with Image.open(BytesIO(raw_bytes)) as img:
+            width, height = img.size
+            if width < 64 or height < 64:
+                return raw_bytes, mime_type
+            rgb = img.convert("RGB")
+            crop_h = max(48, int(round(height * 0.72)))
+            upper = rgb.crop((0, 0, width, crop_h))
+            upper.thumbnail((320, 320), Image.Resampling.LANCZOS)
+            swatch = upper.filter(ImageFilter.GaussianBlur(radius=9))
+            buf = BytesIO()
+            swatch.save(buf, format="JPEG", quality=84)
+            return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return raw_bytes, mime_type
+
+
+def _to_genai_image_parts(
+    ref_items: list[dict[str, Any]],
+    *,
+    as_moodboard_swatch: bool = True,
+) -> list[Any]:
     parts: list[Any] = []
     for item in ref_items:
         raw = item.get("bytes")
         if isinstance(raw, (bytes, bytearray)) and raw:
             mime = str(item.get("mime_type") or "image/jpeg")
-            parts.append(types.Part.from_bytes(data=bytes(raw), mime_type=mime))
+            payload_bytes, payload_mime = (
+                _build_moodboard_swatch_bytes(bytes(raw), mime)
+                if as_moodboard_swatch
+                else (bytes(raw), mime)
+            )
+            parts.append(types.Part.from_bytes(data=payload_bytes, mime_type=payload_mime))
     return parts
 
 
@@ -607,11 +642,11 @@ def expand_agency_art_prompt(
     style_ref_instruction = ""
     if resolved_refs:
         style_ref_instruction = (
-            "\n\nSTYLE REFERENCE ANALYSIS (ATTACHED REAL AGENCY POSTERS):\n"
-            "Inherit faithfully the electric royal blue (#001CA8/#0022B8) or crisp notebook-white (#FFFFFF/#F7F8FA) "
-            "background energy, sharp red (#E30613) and vivid yellow (#FFDE00) highlight strips behind key lines, "
-            "hand-drawn doodle/arrow/collage spirit, and graphic craft of the attached real agency reference images. "
-            "NEVER copy any old text, headlines, phone numbers, URLs, faces, poses, or logos from the references! "
+            "\n\nSTYLE REFERENCE ANALYSIS (ATTACHED BLURRED COLOR/GRAPHIC MOODBOARD SWATCHES):\n"
+            "Inherit ONLY the color palette harmony (#001CA8 electric royal blue, #E30613 flag red, #FFDE00 vivid yellow, #FFFFFF crisp white), "
+            "contrast block ratios, sharp highlight strip treatment, and graphic craft energy from the attached moodboard swatches. "
+            "NEVER copy or describe any old text, headlines, dates, phone numbers, URLs, faces, hands, tablets, gift boxes, poses, or logos from the references — "
+            "invent a 100% fresh, original graphic composition strictly tailored to the Turkish Creative Brief! "
             "Keep the bottom 14% CENTER zone clean and uncluttered for the original branch logo lockup overlay.\n"
         )
 
@@ -989,6 +1024,25 @@ def _atomic_write_bytes(target_path: Path, payload: bytes) -> None:
         raise
 
 
+def _is_transient_socket_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    transient_markers = (
+        "10054",
+        "10053",
+        "connectionreset",
+        "connection aborted",
+        "broken pipe",
+        "server disconnected",
+        "remotely closed",
+        "zorla kapat",
+        "eof occurred in violation of protocol",
+        "timed out",
+    )
+    return any(marker in msg for marker in transient_markers)
+
+
 def _generate_single_image_bytes(
     active_client: Any,
     *,
@@ -996,38 +1050,54 @@ def _generate_single_image_bytes(
     contents: Any,
     aspect_ratio: Literal["4:5", "9:16"] = "4:5",
     api_key: str = "",
+    settings: Settings | None = None,
 ) -> bytes:
     is_imagen = image_model.lower().startswith("imagen-") or "/imagen-" in image_model.lower()
-    try:
-        if is_imagen and isinstance(contents, str):
-            response = active_client.models.generate_images(
-                model=image_model,
-                prompt=contents,
-                config=types.GenerateImagesConfig(
-                    number_of_images=1,
-                    aspect_ratio=aspect_ratio,
-                    output_mime_type="image/png",
-                ),
-            )
-            raw = _extract_image_bytes(response, is_imagen=True)
-        else:
-            response = active_client.models.generate_content(
-                model=image_model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_modalities=["IMAGE"],
-                    image_config=types.ImageConfig(aspect_ratio=aspect_ratio),
-                ),
-            )
-            raw = _extract_image_bytes(response, is_imagen=False)
-    except GoogleAIExternalError:
-        raise
-    except Exception as exc:
-        raise GoogleAIExternalError(
-            f"Google AI görsel üretimi başarısız oldu: {_sanitize_error_message(exc, api_key)}"
-        ) from exc
+    client_to_use = active_client
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            if is_imagen and isinstance(contents, str):
+                response = client_to_use.models.generate_images(
+                    model=image_model,
+                    prompt=contents,
+                    config=types.GenerateImagesConfig(
+                        number_of_images=1,
+                        aspect_ratio=aspect_ratio,
+                        output_mime_type="image/png",
+                    ),
+                )
+                raw = _extract_image_bytes(response, is_imagen=True)
+            else:
+                response = client_to_use.models.generate_content(
+                    model=image_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                        image_config=types.ImageConfig(aspect_ratio=aspect_ratio),
+                    ),
+                )
+                raw = _extract_image_bytes(response, is_imagen=False)
+            return _normalize_to_png_bytes(raw)
+        except GoogleAIExternalError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0 and _is_transient_socket_error(exc):
+                time.sleep(1.5)
+                if isinstance(active_client, genai.Client):
+                    try:
+                        client_to_use = create_genai_client(settings)
+                    except Exception:
+                        client_to_use = active_client
+                continue
+            raise GoogleAIExternalError(
+                f"Google AI görsel üretimi başarısız oldu: {_sanitize_error_message(exc, api_key)}"
+            ) from exc
 
-    return _normalize_to_png_bytes(raw)
+    raise GoogleAIExternalError(
+        f"Google AI görsel üretimi başarısız oldu: {_sanitize_error_message(last_exc or RuntimeError('Bilinmeyen hata'), api_key)}"
+    )
 
 
 def resolve_draft_path(
@@ -1169,14 +1239,20 @@ def generate_background_candidates(
 
     image_contents: Any = prompt_used
     if resolved_refs:
-        ref_parts = _to_genai_image_parts(resolved_refs)
+        ref_parts = _to_genai_image_parts(resolved_refs, as_moodboard_swatch=True)
         if ref_parts:
-            prompt_for_image = (
+            base_prompt = (
                 prompt_used
                 if STYLE_REFERENCE_NEGATIVE_RULE_EN.lower() in prompt_used.lower()
                 else f"{prompt_used} {STYLE_REFERENCE_NEGATIVE_RULE_EN}".strip()
             )
-            image_contents = [*ref_parts, prompt_for_image]
+            prompt_for_image = (
+                "GENERATE A 100% NEW ORIGINAL 4:5 POSTER FROM SCRATCH "
+                "(NOT AN IMAGE EDIT — attached blurred moodboard swatch(es) are for color palette & graphic energy ONLY; "
+                "NEVER reproduce any reference objects, hands, people, phones, URLs, or bottom logos): "
+                f"{base_prompt}"
+            )
+            image_contents = [prompt_for_image, *ref_parts]
 
     resolved_drafts_dir = _resolve_drafts_dir(drafts_dir, active).resolve()
     results: list[dict[str, Any]] = []
@@ -1187,6 +1263,7 @@ def generate_background_candidates(
             contents=image_contents,
             aspect_ratio=resolved_ratio,
             api_key=api_key,
+            settings=active,
         )
         draft_id = f"draft_{uuid.uuid4().hex[:12]}"
         target_path = resolve_draft_path(

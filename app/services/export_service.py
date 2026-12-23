@@ -144,6 +144,11 @@ def format_caption_text(
     if caption_clean:
         sections.append(caption_clean)
 
+    existing_caption_tags = {
+        m.group(0).casefold()
+        for m in re.finditer(r"#[^\s#]+", caption_clean)
+    }
+
     normalized_tags: list[str] = []
     seen_tags: set[str] = set()
     for tag in hashtags or []:
@@ -152,7 +157,7 @@ def format_caption_text(
             continue
         formatted = f"#{t.lstrip('#')}"
         key = formatted.casefold()
-        if key not in seen_tags:
+        if key not in seen_tags and key not in existing_caption_tags:
             seen_tags.add(key)
             normalized_tags.append(formatted)
 

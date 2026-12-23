@@ -846,6 +846,9 @@ def _ensure_agency_job_background_locked(
     branch_subheadline = str(
         (text_fields.get("subheadline") if isinstance(text_fields, Mapping) else "") or ""
     ).strip()
+    branch_badge = str(
+        (text_fields.get("badge_text") if isinstance(text_fields, Mapping) else "") or ""
+    ).strip()
 
     headline_tr = (
         branch_headline
@@ -857,6 +860,34 @@ def _ensure_agency_job_background_locked(
         or str(effective_shared.get("shared_subtext") or "").strip()
         or (custom_subtext_hint or "")
     ).strip() or None
+
+    if agency_mode == "ai_full_art" and (custom_entries or branch_badge):
+        covered_fold = f"{headline_tr or ''} {subtext_tr or ''}".casefold()
+        prominent_callouts: list[str] = []
+        for c_key, c_label, c_val in custom_entries:
+            val_clean = c_val.strip()
+            if not val_clean:
+                continue
+            is_date_field = any(
+                tok in f"{c_key} {c_label}".casefold()
+                for tok in ("tarih", "date", "gün", "gun", "saat")
+            )
+            # Tarih/bilet vurgusunu büyük harf formuyla veya henüz kapsanmamış özel değerleri öne çıkar
+            if is_date_field and val_clean not in f"{headline_tr or ''} {subtext_tr or ''}":
+                prominent_callouts.append(val_clean)
+                covered_fold += f" {val_clean.casefold()}"
+            elif val_clean.casefold() not in covered_fold:
+                prominent_callouts.append(val_clean)
+                covered_fold += f" {val_clean.casefold()}"
+        if branch_badge and branch_badge.casefold() not in covered_fold:
+            prominent_callouts.append(branch_badge)
+        if prominent_callouts:
+            callout_prefix = " · ".join(prominent_callouts[:3])
+            subtext_tr = (
+                f"{callout_prefix} — {subtext_tr}"[:240]
+                if subtext_tr
+                else callout_prefix[:240]
+            )
 
     user_idea_tr = _build_agency_generation_brief(template, manifest, effective_shared)
     if agency_mode == "ai_full_art" and custom_entries:
@@ -2251,6 +2282,7 @@ class RenderWorker:
                     background_image_path=background_image_path,
                     layout_overrides=layout_overrides,
                     template=template,
+                    base_dir=self.base_dir,
                 )
                 overflow_errors = validate_job_text_fit(
                     manifest,
@@ -2445,6 +2477,39 @@ def _merge_recipe_defaults_into_shared_params(
     return merged
 
 
+def _detect_agency_footer_is_light(
+    bg_ref: str | None,
+    *,
+    base_dir: Path = BASE_DIR,
+) -> bool | None:
+    """Yerel arka plan/afiş görselinin alt %14 imza bölgesinin açık/parlak (ör. sarı/beyaz) olup olmadığını ölçer."""
+    if not bg_ref or not isinstance(bg_ref, str):
+        return None
+    local_path = _resolve_readable_local_image(bg_ref, base_dir=base_dir)
+    if local_path is None:
+        return None
+    try:
+        from PIL import Image, ImageStat
+
+        with Image.open(local_path) as img:
+            width, height = img.size
+            if width <= 0 or height <= 0:
+                return None
+            left = int(width * 0.08)
+            right = max(left + 1, int(width * 0.92))
+            top = int(height * 0.86)
+            bottom = max(top + 1, height)
+            footer_gray = img.crop((left, top, right, bottom)).convert("L")
+            mean_luma = float(ImageStat.Stat(footer_gray).mean[0])
+            if mean_luma >= 145.0:
+                return True
+            if mean_luma <= 115.0:
+                return False
+    except Exception:
+        return None
+    return None
+
+
 def _build_render_props(
     job: ContentJob,
     batch: CampaignBatch,
@@ -2453,9 +2518,10 @@ def _build_render_props(
     background_image_path: str | None = None,
     layout_overrides: LayoutOverrides | None = None,
     template: ConceptTemplateRecord | None = None,
+    base_dir: Path = BASE_DIR,
 ) -> dict[str, Any]:
     base_props = copy.deepcopy(job.generated_props) if job.generated_props else {}
-    shared_params = base_props.get("shared_params") or dict(batch.shared_params)
+    shared_params = dict(base_props.get("shared_params") or dict(batch.shared_params))
     if template is not None and getattr(template, "recipe", None):
         shared_params = _merge_recipe_defaults_into_shared_params(
             shared_params,
@@ -2464,12 +2530,8 @@ def _build_render_props(
             media_type=getattr(template, "media_type", None),
         )
     text_fields = base_props.get("text_fields") or dict(job.text_fields)
-    brand_props = build_brand_props(branch, shared_params=shared_params)
-    result: dict[str, Any] = {
-        "shared_params": dict(shared_params),
-        "text_fields": dict(text_fields),
-        "brand_props": brand_props,
-    }
+
+    resolved_bg: str | None = None
     job_bg = (
         job.background_image_path.strip()
         if isinstance(job.background_image_path, str)
@@ -2477,13 +2539,32 @@ def _build_render_props(
         else None
     )
     if job_bg:
-        result["background_image"] = job_bg
+        resolved_bg = job_bg
     elif isinstance(background_image_path, str) and background_image_path.strip():
-        result["background_image"] = background_image_path.strip()
+        resolved_bg = background_image_path.strip()
     else:
         manual_bg = extract_manual_background_value(shared_params, base_props)
         if manual_bg:
-            result["background_image"] = manual_bg
+            resolved_bg = manual_bg
+
+    is_agency_tpl = bool(
+        batch.concept_code == "agency_poster_post"
+        or (template is not None and getattr(template, "render_engine", None) == "AgencyPosterPost")
+    )
+    detected_light_footer: bool | None = None
+    if is_agency_tpl and resolved_bg:
+        detected_light_footer = _detect_agency_footer_is_light(resolved_bg, base_dir=base_dir)
+        if detected_light_footer is not None and not shared_params.get("background_tone"):
+            shared_params["background_tone"] = "light" if detected_light_footer else "navy"
+
+    brand_props = build_brand_props(branch, shared_params=shared_params)
+    result: dict[str, Any] = {
+        "shared_params": dict(shared_params),
+        "text_fields": dict(text_fields),
+        "brand_props": brand_props,
+    }
+    if resolved_bg:
+        result["background_image"] = resolved_bg
 
     raw_ov_keys: set[str] = set()
     if job.layout_overrides_json:
@@ -2514,6 +2595,14 @@ def _build_render_props(
             ):
                 ov_dict.setdefault("version", 1)
                 ov_dict["themeVariant"] = theme_default
+
+    if (
+        is_agency_tpl
+        and detected_light_footer is not None
+        and ov_dict.get("logoTone", "auto") == "auto"
+    ):
+        ov_dict.setdefault("version", 1)
+        ov_dict["logoTone"] = "dark" if detected_light_footer else "light"
 
     if ov_dict:
         result["layout_overrides"] = ov_dict

@@ -176,6 +176,8 @@ export interface PreviewDraftResponse {
   sample_values: Record<string, unknown>
   provider: string
   proof_source: string
+  proof_renderer?: 'remotion' | 'pillow' | string
+  preview_renderer?: 'remotion' | 'pillow_fallback' | string
   fallback_used: boolean
   fallback_reason: string | null
 }
@@ -214,6 +216,9 @@ export interface PreviewMutationResponse {
   preview_url: string
   raw_preview_url: string | null
   preview_source: 'ai_edit' | 'mock_edit' | 'local_reframe' | string
+  proof_renderer?: 'remotion' | 'pillow' | string
+  preview_renderer?: 'remotion' | 'pillow_fallback' | string
+  fallback_reason?: string | null
   width?: number
   height?: number
 }

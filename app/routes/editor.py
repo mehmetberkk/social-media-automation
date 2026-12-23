@@ -302,8 +302,17 @@ def reset_editor_layout(job_id: int, request: Request) -> JSONResponse:
         if job.layout_overrides_json:
             try:
                 existing = json.loads(job.layout_overrides_json)
-                if isinstance(existing, dict) and existing.get("themeVariant"):
-                    preserved["themeVariant"] = existing["themeVariant"]
+                if isinstance(existing, dict):
+                    for keep_key in (
+                        "themeVariant",
+                        "engineMode",
+                        "agencyMode",
+                        "headlineHighlight",
+                        "artPreset",
+                        "footerStyle",
+                    ):
+                        if existing.get(keep_key):
+                            preserved[keep_key] = existing[keep_key]
             except json.JSONDecodeError:
                 pass
         reset_json = json.dumps(preserved)
@@ -341,6 +350,7 @@ def approve_render(
             layout_overrides=payload.layout_overrides,
         )
         full_canvas_compositions = {
+            "AgencyPosterPost",
             "BrandOverlayPost",
             "EditorialCardPost",
             "ScholarshipExamPost",
@@ -349,8 +359,14 @@ def approve_render(
             block_id
             for block_id in payload.out_of_safe_zone_blocks
             if not (
-                block_id == "media_block"
-                and manifest.renderer_composition_id in full_canvas_compositions
+                manifest.renderer_composition_id in full_canvas_compositions
+                and (
+                    block_id == "media_block"
+                    or (
+                        block_id == "footer_logo"
+                        and manifest.renderer_composition_id == "AgencyPosterPost"
+                    )
+                )
             )
         ]
         if effective_out_of_safe_zone and payload.confirm_safe_zone_overflow is not True:
@@ -690,6 +706,49 @@ def get_editor_context(job_id: int, request: Request) -> JSONResponse:
                 render_engine=getattr(template, "render_engine", None),
                 media_type=getattr(template, "media_type", None),
             )
+        if manifest.renderer_composition_id == "AgencyPosterPost":
+            raw_eng = str(
+                layout_overrides_payload.get("engineMode")
+                or shared_params.get("engine_mode")
+                or shared_params.get("agency_mode")
+                or ""
+            ).strip()
+            if raw_eng in ("ai_full_art", "vision_layout", "structured_card"):
+                layout_overrides_payload.setdefault("engineMode", raw_eng)
+                layout_overrides_payload.setdefault(
+                    "agencyMode",
+                    "ai_full_art" if raw_eng == "ai_full_art" else "vision_layout",
+                )
+            raw_hl = str(
+                layout_overrides_payload.get("headlineHighlight")
+                or shared_params.get("headline_highlight")
+                or ""
+            ).strip()
+            if raw_hl in ("none", "red_strip", "yellow_strip"):
+                layout_overrides_payload.setdefault("headlineHighlight", raw_hl)
+            raw_preset = str(
+                layout_overrides_payload.get("artPreset")
+                or shared_params.get("art_preset")
+                or ""
+            ).strip()
+            if raw_preset:
+                layout_overrides_payload.setdefault("artPreset", raw_preset)
+            raw_footer = str(
+                layout_overrides_payload.get("footerStyle")
+                or shared_params.get("footer_style")
+                or ""
+            ).strip()
+            if raw_footer in ("centered_emblem", "solid_bar", "floating_pill", "minimal_transparent"):
+                layout_overrides_payload.setdefault("footerStyle", raw_footer)
+            if job.background_image_path and job.background_image_path.strip():
+                from app.services.render_worker import _detect_agency_footer_is_light
+
+                detected_light = _detect_agency_footer_is_light(
+                    job.background_image_path.strip(),
+                    base_dir=ctx.base_dir,
+                )
+                if detected_light is not None and not shared_params.get("background_tone"):
+                    shared_params["background_tone"] = "light" if detected_light else "navy"
         text_fields = dict(job.text_fields or job.generated_props.get("text_fields") or {})
         raw_brand_props = build_brand_props(branch, shared_params=shared_params)
         tone = shared_params.get("background_tone")

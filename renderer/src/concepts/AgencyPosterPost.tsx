@@ -701,10 +701,18 @@ export const AgencyPosterPost: React.FC<ConceptRenderProps> = ({
   };
 
   // Logo kontrast tonu (BranchLogoLockup: "light" = koyu zeminde beyaz yazı, "dark" = açık zeminde koyu lacivert yazı)
+  const sharedBgTone = getStringParam(shared_params, "background_tone").trim().toLowerCase();
+  const fallbackFooterTone: "light" | "dark" =
+    rawFreeLayout?.palette?.footer_tone === "dark" ||
+    rawFreeLayout?.palette?.footer_tone === "light"
+      ? rawFreeLayout.palette.footer_tone
+      : sharedBgTone === "light" || sharedBgTone === "yellow"
+        ? "dark"
+        : freeLayout.palette.footer_tone;
   const effectiveFooterTone: "light" | "dark" =
     overrides?.logoTone === "light" || overrides?.logoTone === "dark"
       ? overrides.logoTone
-      : freeLayout.palette.footer_tone;
+      : fallbackFooterTone;
   const isLightLogoText = effectiveFooterTone === "light";
 
   // Görsel kaynağı

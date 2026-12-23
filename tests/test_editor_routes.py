@@ -598,3 +598,78 @@ def test_a11_editor_draft_and_context_preserve_engine_mode_and_headline_highligh
     assert ctx_lo["engineMode"] == "structured_card"
     assert ctx_lo["headlineHighlight"] == "red_strip"
 
+    reset_resp = client.post(f"/api/jobs/{job_id}/editor-reset")
+    assert reset_resp.status_code == 200, reset_resp.text
+    reset_lo = reset_resp.json()["layout_overrides"]
+    assert reset_lo["engineMode"] == "structured_card"
+    assert reset_lo["headlineHighlight"] == "red_strip"
+
+
+def test_agency_poster_yellow_footer_auto_detects_dark_logo_tone(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from PIL import Image
+    from app.db.models import BranchAccount, CampaignBatch, ConceptTemplateRecord, ContentJob, MediaType
+    from app.services.render_worker import _build_render_props
+
+    yellow_bg = tmp_path / "yellow_poster.png"
+    Image.new("RGB", (1080, 1350), (255, 222, 0)).save(yellow_bg, format="PNG")
+    now = datetime.now(timezone.utc)
+    branch = BranchAccount(
+        id=1,
+        slug="natavega-final-vip",
+        handle="natavegafinalvip",
+        display_name="Natavega Final VIP Kurs",
+        city="Ankara",
+        district="Mamak",
+        logo_path="data/logos/light.png",
+        logo_dark_path="data/logos/dark.png",
+        primary_color="#001CA8",
+        secondary_color="#FFDE00",
+        font_family="Inter",
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    batch = CampaignBatch(
+        id=1,
+        concept_code="custom_bursluluk",
+        concept_version="1.0.0",
+        target_date=now.date(),
+        shared_params={"engine_mode": "ai_full_art", "agency_mode": "ai_full_art"},
+        branch_mode="logo_only",
+        created_at=now,
+    )
+    job = ContentJob(
+        id=1,
+        batch_id=1,
+        branch_id=1,
+        status=JobStatus.METIN_HAZIR,
+        text_fields={"headline": "Bursluluk Sınavı"},
+        background_image_path="yellow_poster.png",
+        created_at=now,
+        updated_at=now,
+    )
+    tpl = ConceptTemplateRecord(
+        id=1,
+        code="custom_bursluluk",
+        name="Özel Bursluluk",
+        version="1.0.0",
+        media_type=MediaType.POST,
+        width=1080,
+        height=1350,
+        duration_seconds=0.0,
+        fps=30,
+        manifest={},
+        origin="custom",
+        render_engine="AgencyPosterPost",
+        is_active=True,
+        overflow_validated=True,
+        visual_approved=True,
+        created_at=now,
+        updated_at=now,
+    )
+    props = _build_render_props(job, batch, branch, template=tpl, base_dir=tmp_path)
+    assert props["shared_params"]["background_tone"] == "light"
+    assert props["brand_props"]["effective_logo_path"] == "data/logos/dark.png"
+    assert props["layout_overrides"]["logoTone"] == "dark"
+

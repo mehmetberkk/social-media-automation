@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -38,6 +39,216 @@ from app.services.template_registry import (
     validate_template_layout_constraints,
 )
 from app.services.variation_agent import _sanitize_gemini_schema
+
+logger = logging.getLogger(__name__)
+
+_FALLBACK_PRIMARY_PRESETS: frozenset[str] = frozenset(
+    {
+        "royal_blue_doodle",
+        "white_notebook_collage",
+        "red_yellow_campaign",
+        "conceptual_flatlay",
+        "special_day",
+        "custom_free",
+    }
+)
+_FALLBACK_PRESET_ALIASES: dict[str, str] = dict(
+    art_direction_service.LEGACY_PRESET_ALIASES
+)
+_FALLBACK_REF_CATEGORY_MAP: dict[str, str] = {
+    "royal_blue_doodle": "royal_blue_doodle",
+    "white_notebook_collage": "white_notebook_collage",
+    "red_yellow_announcement": "red_yellow_campaign",
+    "red_yellow_campaign": "red_yellow_campaign",
+    "conceptual_flatlay": "conceptual_flatlay",
+    "special_day": "special_day",
+}
+
+
+def _load_valid_art_presets(
+    templates_dir: Path | None = None,
+) -> tuple[set[str], dict[str, str], dict[str, str]]:
+    """`art_direction_presets.json` içinden birincil anahtar, alias ve referans kategori eşlemelerini yükler."""
+    presets = None
+    for candidate_dir in (templates_dir, None):
+        try:
+            presets = art_direction_service.load_art_direction_presets(
+                templates_dir=candidate_dir
+            )
+            break
+        except art_direction_service.ArtDirectionRegistryError:
+            continue
+        if candidate_dir is None:
+            break
+
+    if not presets:
+        return (
+            set(_FALLBACK_PRIMARY_PRESETS),
+            dict(_FALLBACK_PRESET_ALIASES),
+            dict(_FALLBACK_REF_CATEGORY_MAP),
+        )
+
+    primary_ids = {p.id for p in presets if p.is_primary} or {p.id for p in presets}
+    alias_map: dict[str, str] = {}
+    for k, v in _FALLBACK_PRESET_ALIASES.items():
+        if v in primary_ids:
+            alias_map[k] = v
+    for p in presets:
+        if not p.is_primary and p.alias_of and p.alias_of in primary_ids:
+            alias_map[p.id] = p.alias_of
+
+    cat_map: dict[str, str] = {}
+    for p in presets:
+        if not p.is_primary:
+            continue
+        for cat in p.reference_categories:
+            clean_cat = str(cat or "").strip().lower()
+            if clean_cat and clean_cat not in cat_map:
+                cat_map[clean_cat] = p.id
+    for k, v in _FALLBACK_REF_CATEGORY_MAP.items():
+        if v in primary_ids and k not in cat_map:
+            cat_map[k] = v
+
+    return primary_ids, alias_map, cat_map
+
+
+def _normalize_art_preset(
+    raw_preset: Any,
+    *,
+    brief_tr: str = "",
+    name: str = "",
+    ref_items: Sequence[Mapping[str, Any]] = (),
+    templates_dir: Path | None = None,
+) -> str:
+    """`art_preset` değerini her zaman `art_direction_presets.json` içindeki geçerli bir anahtara eşler."""
+    primary_ids, alias_map, cat_map = _load_valid_art_presets(templates_dir)
+    fallback_id = (
+        "custom_free"
+        if "custom_free" in primary_ids
+        else ("royal_blue_doodle" if "royal_blue_doodle" in primary_ids else sorted(primary_ids)[0])
+    )
+
+    cleaned = str(raw_preset or "").strip().lower()
+    if cleaned in primary_ids:
+        return cleaned
+    if cleaned in alias_map:
+        return alias_map[cleaned]
+
+    combined = _tr_lower(f"{cleaned} {name} {brief_tr}")
+    folded = combined.translate(_TR_FOLD_ASCII_MAP)
+
+    keyword_groups: tuple[tuple[str, tuple[str, ...]], ...] = (
+        (
+            "special_day",
+            (
+                "special_day",
+                "special day",
+                "ozel gun",
+                "24 kasim",
+                "23 nisan",
+                "30 agustos",
+                "10 kasim",
+                "19 mayis",
+                "1 mayis",
+                "anma",
+                "bayram",
+                "ogretmenler",
+                "ataturk",
+            ),
+        ),
+        (
+            "white_notebook_collage",
+            (
+                "white_notebook",
+                "notebook",
+                "collage",
+                "paper",
+                "defter",
+                "beyaz zemin",
+                "kolaj",
+                "kagit",
+            ),
+        ),
+        (
+            "red_yellow_campaign",
+            (
+                "red_yellow",
+                "scholarship",
+                "coupon",
+                "ticket",
+                "banner",
+                "promo",
+                "campaign",
+                "announcement",
+                "award",
+                "reward",
+                "prize",
+                "gift",
+                "badge",
+                "bursluluk",
+                "burs",
+                "kupon",
+                "bilet",
+                "kampanya",
+                "erken kayit",
+                "duyuru",
+                "kirmizi",
+                "indirim",
+                "odul",
+                "hediye",
+                "rozet",
+                "tablet",
+                "basvuru",
+            ),
+        ),
+        (
+            "conceptual_flatlay",
+            (
+                "flatlay",
+                "desk",
+                "minimal_3d",
+                "3d",
+                "masa",
+                "pusula",
+                "obje",
+                "kronometre",
+            ),
+        ),
+        (
+            "royal_blue_doodle",
+            (
+                "royal_blue",
+                "doodle",
+                "elektrik mavi",
+                "kraliyet",
+                "electric blue",
+            ),
+        ),
+    )
+    for target_id, keywords in keyword_groups:
+        if target_id in primary_ids and any(kw in folded for kw in keywords):
+            return target_id
+
+    for item in ref_items:
+        rec_presets = item.get("recommended_presets")
+        if isinstance(rec_presets, (list, tuple)):
+            for rec in rec_presets:
+                rc = str(rec or "").strip().lower()
+                if rc in primary_ids:
+                    return rc
+                if rc in alias_map:
+                    return alias_map[rc]
+        raw_cat = str(item.get("category") or "").strip().lower()
+        if raw_cat in cat_map:
+            return cat_map[raw_cat]
+
+    if cleaned and cleaned not in primary_ids:
+        logger.info(
+            "Geçersiz art_preset '%s' algılandı; '%s' olarak normalize edildi.",
+            cleaned,
+            fallback_id,
+        )
+    return fallback_id
 
 CustomFormat = Literal["POST", "REELS"]
 CustomEngineMode = Literal["ai_full_art", "vision_layout", "structured_card", "video_overlay"]
@@ -509,6 +720,11 @@ class CustomTemplateRecipe(BaseModel):
             if field.name in seen_names:
                 raise ValueError(f"Reçetede yinelenen alan adı tespit edildi: '{field.name}'.")
             seen_names.add(field.name)
+
+        self.art_preset = _normalize_art_preset(
+            self.art_preset,
+            brief_tr=self.art_direction_tr,
+        )
         return self
 
 
@@ -649,14 +865,32 @@ def _choose_engine_mode_from_brief(
         "dergi kapagi",
         "gömülü tipografi",
         "gomulu tipografi",
+        "yoğun tipografi",
+        "yogun tipografi",
         "full art",
         "sanatsal afiş",
         "sanatsal afis",
+        "bilet",
+        "kupon",
+        "rozet",
+        "ödül",
+        "odul",
+        "hediye",
+        "kolaj",
+        "bursluluk",
+        "karmaşık",
+        "karmasik",
+        "grafik",
+        "ticket",
+        "coupon",
+        "badge",
+        "collage",
+        "banner",
     )
     if any(kw in combined for kw in full_art_keywords):
         return (
             "ai_full_art",
-            "Tarifte sanatsal bütünlük veya dergi/illüstrasyon kompozisyonu vurgulandığı için tam sanat motoru (ai_full_art) seçildi.",
+            "Bilet, rozet, kolaj veya yoğun tipografi içeren afiş yapısı nedeniyle tam sanat motoru (ai_full_art) önerildi.",
         )
 
     return (
@@ -674,20 +908,47 @@ def _infer_headline_highlight(brief_tr: str) -> HeadlineHighlight:
     return "none"
 
 
-def _infer_art_preset(brief_tr: str, name: str) -> str:
+def _infer_art_preset(
+    brief_tr: str,
+    name: str,
+    *,
+    ref_items: Sequence[Mapping[str, Any]] = (),
+    templates_dir: Path | None = None,
+) -> str:
     combined = _tr_lower(f"{name} {brief_tr}")
+    folded = combined.translate(_TR_FOLD_ASCII_MAP)
     if any(
-        kw in combined
-        for kw in ("özel gün", "ozel gun", "24 kasım", "23 nisan", "30 ağustos", "10 kasım", "19 mayıs", "anma", "bayram")
+        kw in folded
+        for kw in (
+            "ozel gun",
+            "24 kasim",
+            "23 nisan",
+            "30 agustos",
+            "10 kasim",
+            "19 mayis",
+            "anma",
+            "bayram",
+        )
     ):
-        return "special_day"
-    if any(kw in combined for kw in ("defter", "beyaz zemin", "kolaj", "kağıt", "kagit")):
-        return "white_notebook_collage"
-    if any(kw in combined for kw in ("bursluluk", "kampanya", "erken kayıt", "duyuru", "kırmızı")):
-        return "red_yellow_campaign"
-    if any(kw in combined for kw in ("masa", "flatlay", "pusula", "obje", "kronometre")):
-        return "conceptual_flatlay"
-    return "royal_blue_doodle"
+        return _normalize_art_preset("special_day", templates_dir=templates_dir)
+    if any(kw in folded for kw in ("defter", "beyaz zemin", "kolaj", "kagit")):
+        return _normalize_art_preset("white_notebook_collage", templates_dir=templates_dir)
+    if any(
+        kw in folded
+        for kw in ("bursluluk", "kampanya", "erken kayit", "duyuru", "kirmizi", "kupon", "bilet", "rozet", "odul", "hediye")
+    ):
+        return _normalize_art_preset("red_yellow_campaign", templates_dir=templates_dir)
+    if any(kw in folded for kw in ("masa", "flatlay", "pusula", "obje", "kronometre")):
+        return _normalize_art_preset("conceptual_flatlay", templates_dir=templates_dir)
+    if ref_items:
+        return _normalize_art_preset(
+            "",
+            brief_tr=brief_tr,
+            name=name,
+            ref_items=ref_items,
+            templates_dir=templates_dir,
+        )
+    return _normalize_art_preset("royal_blue_doodle", templates_dir=templates_dir)
 
 
 def _infer_fields_and_samples(
@@ -1080,6 +1341,8 @@ def _design_with_gemini(
     allowed_modes = (
         sorted(_REELS_ENGINE_MODES) if fmt == "REELS" else sorted(_POST_ENGINE_MODES)
     )
+    primary_preset_ids, _alias_map, _cat_map = _load_valid_art_presets(templates_dir)
+    allowed_presets = sorted(primary_preset_ids)
     anti_clone_instruction = (
         "REFERANS KLONLAMA YASAĞI (KESİN KURAL): Ekli stil referansı görselleri YALNIZCA "
         "renk paleti, ışık enerjisi, vurgu şeridi ve grafik işçiliği (doodle/kolaj ruhu) ilhamı içindir. "
@@ -1088,10 +1351,23 @@ def _design_with_gemini(
         "veya `art_direction_en` içine kopyalama. Tüm form alanlarını, örnek metinleri ve görsel sahne "
         "kurgusunu %100 kullanıcının `brief_tr` ve `template_name` girdisinden sıfırdan özgün tasarla. "
     )
+    engine_guidance_instruction = (
+        "MOTOR SEÇİM KURALI: Bilet, kupon, rozet, ödül, kolaj, bursluluk duyurusu, karmaşık grafik "
+        "veya yoğun tipografi içeren afişlerde `engine_mode` varsayılan olarak `'ai_full_art'` seç. "
+        "Sadece sade/temiz fotoğraf üstüne kısa başlık ve alt bilgi isteniyorsa `'vision_layout'`, "
+        "madde listesi/ders programı/takvim satırları gerekiyorsa `'structured_card'` seç. "
+    ) if fmt == "POST" else ""
+    preset_whitelist_instruction = (
+        f"GEÇERLİ `art_preset` ANAHTARLARI (KESİN WHITELIST): Yalnızca {allowed_presets} listesinden "
+        "birebir bir anahtar seç; ASLA bu listede olmayan yeni İngilizce anahtar uydurma. "
+        "Hiçbiri tam uymuyorsa `'custom_free'` seç. "
+    )
     system_instruction = (
         "Sen Final VIP Eğitim Kurumları için sosyal medya şablon mimarısın. "
         "Görevin kullanıcının Türkçe tarifinden yapılandırılmış `CustomTemplateRecipe` JSON üretmektir. "
         f"Format: '{fmt}'. İzin verilen engine_mode değerleri: {allowed_modes}. "
+        f"{engine_guidance_instruction}"
+        f"{preset_whitelist_instruction}"
         "Sabit marka alanları (display_name, phone, phone_primary, logo_path, primary_color, secondary_color, "
         "address, application_url, brand_tagline vb.) ASLA `fields` içine konulmaz; bunlar SQLite'tan gelir. "
         "Desteklenen alan tipleri: text, textarea, list, number, date. "
@@ -1176,6 +1452,13 @@ def _design_with_gemini(
         brief_tr=brief_tr,
         name=name,
     )
+    decoded["art_preset"] = _normalize_art_preset(
+        decoded.get("art_preset"),
+        brief_tr=brief_tr,
+        name=name,
+        ref_items=ref_items,
+        templates_dir=templates_dir,
+    )
 
     return CustomTemplateRecipe.model_validate(decoded)
 
@@ -1211,6 +1494,16 @@ def design_template_draft(
                 if isinstance(current_recipe, CustomTemplateRecipe)
                 else CustomTemplateRecipe.model_validate(dict(current_recipe))
             )
+            normalized_curr_preset = _normalize_art_preset(
+                parsed_current.art_preset,
+                brief_tr=clean_brief,
+                name=clean_name,
+                templates_dir=templates_dir,
+            )
+            if normalized_curr_preset != parsed_current.art_preset:
+                parsed_current = parsed_current.model_copy(
+                    update={"art_preset": normalized_curr_preset}
+                )
         except ValidationError as exc:
             raise CustomTemplateValidationError(f"Mevcut reçete geçersiz: {exc}") from exc
 
@@ -1259,6 +1552,22 @@ def design_template_draft(
             fallback_used = True
             fallback_reason = str(exc)[:280]
             final_recipe = deterministic_recipe
+
+    ref_items_for_norm = _load_existing_style_references_safe(
+        clean_refs,
+        style_references_dir=style_references_dir,
+    )
+    normalized_final_preset = _normalize_art_preset(
+        final_recipe.art_preset,
+        brief_tr=clean_brief,
+        name=clean_name,
+        ref_items=ref_items_for_norm,
+        templates_dir=templates_dir,
+    )
+    if normalized_final_preset != final_recipe.art_preset:
+        final_recipe = final_recipe.model_copy(
+            update={"art_preset": normalized_final_preset}
+        )
 
     suggested_code = slugify_custom_code(clean_name, existing_codes=existing_codes)
     render_engine = "BrandedReelVideo" if final_recipe.format == "REELS" else "AgencyPosterPost"
@@ -1498,20 +1807,27 @@ def _pick_sample_branch_for_proof(conn: sqlite3.Connection | None) -> BranchAcco
     )
 
 
-def _extract_proof_copy(
+def _extract_proof_hierarchy(
     recipe: CustomTemplateRecipe,
     sample_values: Mapping[str, Any],
     name: str,
-) -> tuple[str, str, list[str]]:
+) -> dict[str, Any]:
+    """Reçetedeki tüm anlamlı alanları (başlık, rozet, alt mesaj, meta satırlar, CTA, liste) hiyerarşik çıkarır."""
     merged: dict[str, Any] = {**dict(recipe.sample_values), **dict(sample_values)}
     headline_text = ""
+    badge_text = ""
     subtext_text = ""
+    cta_text = ""
+    date_parts: list[str] = []
+    meta_parts: list[str] = []
     list_items: list[str] = []
+    used_keys: set[str] = set()
 
     for key in ("headline", "shared_headline", "campaign_topic", "campaign_title", "overlay_title"):
         raw = merged.get(key)
         if isinstance(raw, str) and raw.strip():
             headline_text = raw.strip()
+            used_keys.add(key)
             break
 
     headline_parts: list[str] = []
@@ -1521,8 +1837,18 @@ def _extract_proof_copy(
                 val = merged.get(field.name)
                 if val is not None and str(val).strip():
                     headline_parts.append(str(val).strip())
+                    used_keys.add(field.name)
         if headline_parts:
             headline_text = " ".join(headline_parts)
+
+    def _field_str(val: Any) -> str:
+        if isinstance(val, (int, float)):
+            return str(val)
+        return re.sub(r"\s+", " ", str(val or "")).strip()
+
+    def _matches_any(text: str, terms: tuple[str, ...]) -> bool:
+        folded = _tr_lower(text).translate(_TR_FOLD_ASCII_MAP)
+        return any(t in folded for t in terms)
 
     for field in recipe.fields:
         val = merged.get(field.name)
@@ -1533,31 +1859,109 @@ def _extract_proof_copy(
                 list_items.extend(str(item).strip() for item in val if str(item).strip())
             elif isinstance(val, str):
                 list_items.extend(line.strip() for line in val.splitlines() if line.strip())
-        elif not headline_text and field.type == "text" and str(val).strip():
-            headline_text = str(val).strip()
-        elif not subtext_text and field.type == "textarea" and str(val).strip():
-            cand = str(val).strip()
-            if cand != headline_text:
-                subtext_text = cand
-        elif not subtext_text and field.type == "text" and str(val).strip():
-            cand = str(val).strip()
-            if cand != headline_text and cand not in headline_parts:
-                subtext_text = cand
+            used_keys.add(field.name)
+            continue
 
-    for extra_key in ("bullet_list", "rows"):
-        if list_items:
-            break
-        raw = merged.get(extra_key)
-        if isinstance(raw, list):
-            list_items.extend(str(item).strip() for item in raw if str(item).strip())
-        elif isinstance(raw, str) and raw.strip():
-            list_items.extend(line.strip() for line in raw.splitlines() if line.strip())
+        text_val = _field_str(val)
+        if not text_val:
+            continue
+        if field.name in used_keys or text_val == headline_text:
+            used_keys.add(field.name)
+            continue
+
+        hint = f"{field.name} {field.label}"
+        if not headline_text and field.type == "text":
+            headline_text = text_val
+            used_keys.add(field.name)
+        elif not badge_text and _matches_any(hint, ("badge", "rozet", "odul", "prize", "reward", "hediye", "vurgu")):
+            badge_text = text_val
+            used_keys.add(field.name)
+        elif not cta_text and _matches_any(hint, ("cta", "cagri", "basvuru", "hemen", "ara")):
+            cta_text = text_val
+            used_keys.add(field.name)
+        elif field.type == "date" or _matches_any(hint, ("date", "tarih", "day", "gun", "saat", "donem")):
+            if text_val not in date_parts:
+                date_parts.append(text_val)
+            used_keys.add(field.name)
+        elif not subtext_text and field.type == "textarea":
+            subtext_text = text_val
+            used_keys.add(field.name)
+        else:
+            if text_val not in meta_parts:
+                meta_parts.append(text_val)
+            used_keys.add(field.name)
+
+    # Reçete alan listesi dışında sample_values içinde kalmış önemli anahtarları da koru
+    for extra_key, raw_val in merged.items():
+        if extra_key in used_keys or extra_key in _DESIGN_CONFIG_FIELD_NAMES:
+            continue
+        if extra_key in ("bullet_list", "rows"):
+            if not list_items:
+                if isinstance(raw_val, list):
+                    list_items.extend(str(item).strip() for item in raw_val if str(item).strip())
+                elif isinstance(raw_val, str) and raw_val.strip():
+                    list_items.extend(line.strip() for line in raw_val.splitlines() if line.strip())
+            continue
+        if isinstance(raw_val, (bool, dict, list)):
+            continue
+        extra_str = _field_str(raw_val)
+        if not extra_str or extra_str == headline_text:
+            continue
+        if not badge_text and _matches_any(extra_key, ("badge", "rozet", "odul", "prize", "reward")):
+            badge_text = extra_str
+        elif not cta_text and _matches_any(extra_key, ("cta", "cagri")):
+            cta_text = extra_str
+        elif not subtext_text and extra_key in ("subheadline", "subtext", "campaign_detail"):
+            subtext_text = extra_str
+        elif _matches_any(extra_key, ("date", "tarih", "day", "gun")) and extra_str not in date_parts:
+            date_parts.append(extra_str)
 
     if not headline_text:
         headline_text = name.strip() or "Özel Şablon Örneği"
+
+    meta_lines: list[str] = []
+    if date_parts:
+        meta_lines.append(" · ".join(date_parts[:2]))
+    for part in meta_parts:
+        if part not in meta_lines and part != subtext_text:
+            meta_lines.append(part)
+
     if not subtext_text:
-        subtext_text = "Birebir rehberlik ve planlı çalışma sistemiyle hedeflerine ulaş."
-    return headline_text, subtext_text, list_items[:6]
+        if meta_lines:
+            subtext_text = meta_lines.pop(0)
+        elif cta_text:
+            subtext_text = cta_text
+        else:
+            subtext_text = "Birebir rehberlik ve planlı çalışma sistemiyle hedeflerine ulaş."
+
+    return {
+        "headline": headline_text,
+        "badge": badge_text,
+        "subtext": subtext_text,
+        "meta_lines": meta_lines[:4],
+        "cta": cta_text,
+        "list_items": list_items[:6],
+    }
+
+
+def _extract_proof_copy(
+    recipe: CustomTemplateRecipe,
+    sample_values: Mapping[str, Any],
+    name: str,
+) -> tuple[str, str, list[str]]:
+    hierarchy = _extract_proof_hierarchy(recipe, sample_values, name)
+    sub_parts: list[str] = []
+    for line in hierarchy["meta_lines"]:
+        if line and line not in sub_parts:
+            sub_parts.append(line)
+    if hierarchy["subtext"] and hierarchy["subtext"] not in sub_parts:
+        sub_parts.insert(0, hierarchy["subtext"])
+    if hierarchy.get("badge") and hierarchy["badge"] not in sub_parts and hierarchy["badge"] != hierarchy["headline"]:
+        sub_parts.append(str(hierarchy["badge"]))
+    if hierarchy["cta"] and hierarchy["cta"] not in sub_parts:
+        sub_parts.append(hierarchy["cta"])
+    combined_subtext = " · ".join(p for p in sub_parts if p)[:220]
+    return hierarchy["headline"], combined_subtext, hierarchy["list_items"]
 
 
 _LIGHT_ART_PRESETS: frozenset[str] = frozenset(
@@ -1599,7 +2003,7 @@ def detect_light_footer_background(
         return preset_light
 
 
-def _render_remotion_proof_image(
+def _render_remotion_proof_with_reason(
     raw_img: Image.Image | None,
     recipe: CustomTemplateRecipe,
     *,
@@ -1611,14 +2015,14 @@ def _render_remotion_proof_image(
     renderer: Any | None = None,
     custom_previews_dir: Path | None = None,
     base_dir: Path | None = None,
-) -> Image.Image | None:
+) -> tuple[Image.Image | None, str | None]:
     """Canlı modda (`llm_provider=='gemini'`) Post provalarını gerçek Remotion `AgencyPosterPost` ile üretir.
 
-    Remotion çalışamazsa `None` döner ve çağıran dinamik açık/koyu Pillow kompozitine güvenli düşer.
+    Hata durumunda nedeni loglar ve `(None, reason)` döndürür.
     """
     active_settings = settings or get_settings()
     if active_settings.llm_provider != "gemini" or recipe.format != "POST":
-        return None
+        return None, None
 
     from app.db.models import ConceptTemplateRecord, ContentJob, JobStatus
     from app.services import vision_layout_service
@@ -1633,7 +2037,9 @@ def _render_remotion_proof_image(
             base_dir=resolved_base,
         )
 
+    hierarchy = _extract_proof_hierarchy(recipe, sample_values, name)
     headline_text, subtext_text, list_items = _extract_proof_copy(recipe, sample_values, name)
+    badge_text = str(hierarchy.get("badge") or "").strip()
     now = datetime.now(timezone.utc)
     proof_code = slugify_custom_code(name)
     manifest = build_manifest_from_recipe(
@@ -1665,12 +2071,19 @@ def _render_remotion_proof_image(
         created_at=now,
         updated_at=now,
     )
+    text_fields_payload: dict[str, str] = {
+        "headline": headline_text,
+        "subheadline": subtext_text,
+    }
+    if badge_text:
+        text_fields_payload["badge_text"] = badge_text
+
     dummy_job = ContentJob(
         id=0,
         batch_id=0,
         branch_id=branch.id or 0,
         status=JobStatus.METIN_HAZIR,
-        text_fields={"headline": headline_text, "subheadline": subtext_text},
+        text_fields=text_fields_payload,
         created_at=now,
         updated_at=now,
     )
@@ -1693,15 +2106,29 @@ def _render_remotion_proof_image(
                 raw_img.convert("RGB").save(tmp_raw, format="PNG")
             bg_path_str = str(tmp_raw_path)
             if recipe.engine_mode == "vision_layout":
-                free_layout = vision_layout_service.analyze_image_for_layout(
-                    tmp_raw_path,
-                    headline=headline_text,
-                    subtext=subtext_text,
-                    lock_brand_palette=recipe.lock_brand_palette,
-                    primary_color=branch.primary_color,
-                    secondary_color=branch.secondary_color,
-                    settings=active_settings,
-                )
+                try:
+                    free_layout = vision_layout_service.analyze_image_for_layout(
+                        tmp_raw_path,
+                        headline=headline_text,
+                        subtext=subtext_text,
+                        lock_brand_palette=recipe.lock_brand_palette,
+                        primary_color=branch.primary_color,
+                        secondary_color=branch.secondary_color,
+                        settings=active_settings,
+                    )
+                except Exception as layout_exc:
+                    logger.warning(
+                        "Vision layout analizi başarısız; yerel yerleşim yedeği ile Remotion devam ediyor: %s",
+                        layout_exc,
+                    )
+                    free_layout = vision_layout_service.analyze_image_locally(
+                        tmp_raw_path,
+                        headline=headline_text,
+                        subtext=subtext_text,
+                        lock_brand_palette=recipe.lock_brand_palette,
+                        primary_color=branch.primary_color,
+                        secondary_color=branch.secondary_color,
+                    )
 
         shared_params: dict[str, Any] = {
             **dict(recipe.sample_values),
@@ -1732,7 +2159,7 @@ def _render_remotion_proof_image(
 
         props: dict[str, Any] = {
             "shared_params": shared_params,
-            "text_fields": {"headline": headline_text, "subheadline": subtext_text},
+            "text_fields": text_fields_payload,
             "brand_props": build_brand_props(branch, shared_params=shared_params),
             "layout_overrides": layout_overrides,
         }
@@ -1748,16 +2175,57 @@ def _render_remotion_proof_image(
             frame=0,
         )
         if not tmp_out_path.is_file() or tmp_out_path.stat().st_size == 0:
-            return None
+            logger.warning(
+                "Remotion prova çıktısı oluşturulamadı veya boş (engine=%s, path=%s)",
+                recipe.engine_mode,
+                tmp_out_path,
+            )
+            return None, "Remotion boş çıktı üretti."
         with Image.open(tmp_out_path) as rendered:
-            return rendered.convert("RGB").copy()
-    except Exception:
-        return None
+            return rendered.convert("RGB").copy(), None
+    except Exception as exc:
+        reason = str(exc)[:280]
+        logger.warning(
+            "Remotion prova render hatası; Pillow yedeğine düşülüyor (engine=%s): %s",
+            recipe.engine_mode,
+            reason,
+            exc_info=True,
+        )
+        return None, reason
     finally:
         if tmp_raw_path is not None and tmp_raw_path.exists():
             tmp_raw_path.unlink(missing_ok=True)
         if tmp_out_path is not None and tmp_out_path.exists():
             tmp_out_path.unlink(missing_ok=True)
+
+
+def _render_remotion_proof_image(
+    raw_img: Image.Image | None,
+    recipe: CustomTemplateRecipe,
+    *,
+    name: str,
+    sample_values: Mapping[str, Any],
+    branch: BranchAccount,
+    is_light_bg: bool,
+    settings: Settings | None = None,
+    renderer: Any | None = None,
+    custom_previews_dir: Path | None = None,
+    base_dir: Path | None = None,
+) -> Image.Image | None:
+    """Canlı modda (`llm_provider=='gemini'`) Post provalarını gerçek Remotion `AgencyPosterPost` ile üretir."""
+    rendered_img, _reason = _render_remotion_proof_with_reason(
+        raw_img,
+        recipe,
+        name=name,
+        sample_values=sample_values,
+        branch=branch,
+        is_light_bg=is_light_bg,
+        settings=settings,
+        renderer=renderer,
+        custom_previews_dir=custom_previews_dir,
+        base_dir=base_dir,
+    )
+    return rendered_img
 
 
 def _composite_branch_footer(
@@ -1967,42 +2435,104 @@ def _composite_vision_text_overlay(
     sample_values: Mapping[str, Any],
     is_light_bg: bool = False,
 ) -> Image.Image:
-    """`vision_layout` modu için sabit konumlu üst scrim + Türkçe tipografi katmanını basar."""
+    """`vision_layout` modu için sabit konumlu üst scrim + hiyerarşik Türkçe tipografi katmanını basar."""
     width, height = canvas.size
-    headline_text, subtext_text, _ = _extract_proof_copy(recipe, sample_values, name)
+    hierarchy = _extract_proof_hierarchy(recipe, sample_values, name)
+    headline_text = str(hierarchy["headline"])
+    badge_text = str(hierarchy["badge"])
+    subtext_text = str(hierarchy["subtext"])
+    meta_lines: list[str] = list(hierarchy["meta_lines"])
+    cta_text = str(hierarchy["cta"])
+
     rgba = canvas.convert("RGBA")
     scrim = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     scrim_draw = ImageDraw.Draw(scrim)
-    scrim_h = min(640, int(height * 0.42))
+    scrim_h = min(700, int(height * 0.46))
     scrim_rgb = (248, 250, 252) if is_light_bg else (4, 14, 52)
     for y in range(0, scrim_h):
-        alpha = int(165 * (1.0 - y / max(1, scrim_h)))
+        alpha = int(175 * (1.0 - y / max(1, scrim_h)))
         scrim_draw.line([(0, y), (width, y)], fill=(*scrim_rgb, alpha))
     composited = Image.alpha_composite(rgba, scrim).convert("RGB")
     draw = ImageDraw.Draw(composited)
 
     margin_x = 76
     usable_w = width - (margin_x * 2)
-    head_y = 220 if height >= 1600 else 92
-    head_font = _load_tr_font(62 if height < 1600 else 56, bold=True)
+    curr_y = 220 if height >= 1600 else 72
+
+    if badge_text:
+        badge_font = _load_tr_font(22, bold=True)
+        b_label = badge_text[:44]
+        b_box = draw.textbbox((0, 0), b_label, font=badge_font)
+        b_w = min(usable_w, (b_box[2] - b_box[0]) + 34)
+        draw.rounded_rectangle(
+            [margin_x, curr_y, margin_x + b_w, curr_y + 44],
+            radius=8,
+            fill=(227, 6, 19),
+        )
+        draw.text(
+            (margin_x + 17, curr_y + 9),
+            b_label,
+            font=badge_font,
+            fill=(255, 255, 255),
+        )
+        curr_y += 58
+
+    head_font = _load_tr_font(58 if height < 1600 else 54, bold=True)
     head_lines = _wrap_text_to_width(draw, headline_text, head_font, usable_w - 28, max_lines=3)
     text_rgb = (0, 28, 168) if is_light_bg else (255, 255, 255)
     sub_rgb = (30, 41, 59) if is_light_bg else (241, 245, 249)
+    meta_rgb = (0, 28, 168) if is_light_bg else (255, 222, 0)
+
     next_y = _draw_headline_with_highlight(
         draw,
         head_lines,
         x=margin_x,
-        y=head_y,
+        y=curr_y,
         font=head_font,
         highlight=recipe.headline_highlight,
         default_text_color=text_rgb,
     )
-    sub_font = _load_tr_font(28, bold=False)
+
+    sub_font = _load_tr_font(28, bold=True if meta_lines else False)
     sub_lines = _wrap_text_to_width(draw, subtext_text, sub_font, usable_w, max_lines=2)
-    curr_y = next_y + 14
+    curr_y = next_y + 12
     for sline in sub_lines:
-        draw.text((margin_x, curr_y), sline, font=sub_font, fill=sub_rgb)
+        draw.text((margin_x, curr_y), sline, font=sub_font, fill=meta_rgb if meta_lines else sub_rgb)
         curr_y += 38
+
+    meta_font = _load_tr_font(24, bold=False)
+    max_top_area_y = int(height * 0.44)
+    for mline in meta_lines:
+        if curr_y + 32 > max_top_area_y:
+            break
+        wrapped = _wrap_text_to_width(draw, mline, meta_font, usable_w, max_lines=1)
+        if wrapped:
+            draw.text((margin_x, curr_y), wrapped[0], font=meta_font, fill=sub_rgb)
+            curr_y += 34
+
+    # CTA metni alt %14 imza bandının hemen üzerinde sade hap şerit olarak gösterilir
+    if cta_text and cta_text != subtext_text:
+        cta_font = _load_tr_font(23, bold=True)
+        c_label = cta_text[:52]
+        c_box = draw.textbbox((0, 0), c_label, font=cta_font)
+        c_w = min(usable_w, (c_box[2] - c_box[0]) + 44)
+        c_h = 46
+        c_x = (width - c_w) // 2
+        c_y = int(height * 0.835) - c_h - 10
+        pill_bg = (0, 28, 168) if is_light_bg else (255, 222, 0)
+        pill_fg = (255, 255, 255) if is_light_bg else (7, 26, 82)
+        draw.rounded_rectangle(
+            [c_x, c_y, c_x + c_w, c_y + c_h],
+            radius=23,
+            fill=pill_bg,
+        )
+        draw.text(
+            (c_x + 22, c_y + 10),
+            c_label,
+            font=cta_font,
+            fill=pill_fg,
+        )
+
     return composited
 
 
@@ -2384,6 +2914,14 @@ def generate_recipe_proof_preview(
     active_settings = settings or get_settings()
     clean_name = str(name or "").strip() or "Özel Şablon"
     clean_brief = str(brief_tr or "").strip() or active_recipe.art_direction_tr or clean_name
+    normalized_preset = _normalize_art_preset(
+        active_recipe.art_preset,
+        brief_tr=clean_brief,
+        name=clean_name,
+        templates_dir=templates_dir,
+    )
+    if normalized_preset != active_recipe.art_preset:
+        active_recipe = active_recipe.model_copy(update={"art_preset": normalized_preset})
     fallback_used = False
     fallback_reason: str | None = None
 
@@ -2482,7 +3020,7 @@ def generate_recipe_proof_preview(
                     method=Image.Resampling.LANCZOS,
                 )
             detected_light = detect_light_footer_background(raw_img, active_recipe)
-            remotion_img = _render_remotion_proof_image(
+            remotion_img, remotion_err = _render_remotion_proof_with_reason(
                 raw_img,
                 active_recipe,
                 name=clean_name,
@@ -2497,6 +3035,7 @@ def generate_recipe_proof_preview(
             if remotion_img is not None:
                 final_img = remotion_img
                 proof_renderer = "remotion"
+                preview_renderer = "remotion"
             else:
                 final_img = _composite_recipe_preview(
                     raw_img,
@@ -2508,6 +3047,9 @@ def generate_recipe_proof_preview(
                     base_dir=base_dir,
                 )
                 proof_renderer = "pillow"
+                preview_renderer = "pillow_fallback"
+                if remotion_err and not fallback_reason:
+                    fallback_reason = f"Remotion yedeğe düştü: {remotion_err}"[:280]
             proof_source = "live_gemini"
         except Exception as exc:
             fallback_used = True
@@ -2521,11 +3063,12 @@ def generate_recipe_proof_preview(
             )
             detected_light = detect_light_footer_background(raw_img, active_recipe)
             proof_renderer = "pillow"
+            preview_renderer = "pillow_fallback"
             proof_source = "local_fallback"
     else:
         detected_light = _is_light_recipe_background(active_recipe)
-        remotion_img = (
-            _render_remotion_proof_image(
+        remotion_img, remotion_err = (
+            _render_remotion_proof_with_reason(
                 None,
                 active_recipe,
                 name=clean_name,
@@ -2538,12 +3081,13 @@ def generate_recipe_proof_preview(
                 base_dir=base_dir,
             )
             if (active_settings.llm_provider == "gemini" and active_recipe.format == "POST")
-            else None
+            else (None, None)
         )
         if remotion_img is not None:
             raw_img = None
             final_img = remotion_img
             proof_renderer = "remotion"
+            preview_renderer = "remotion"
         else:
             raw_img, final_img, _, _ = _render_local_pillow_proof_layers(
                 active_recipe,
@@ -2554,6 +3098,9 @@ def generate_recipe_proof_preview(
             )
             detected_light = detect_light_footer_background(raw_img, active_recipe)
             proof_renderer = "pillow"
+            preview_renderer = "pillow_fallback"
+            if remotion_err and not fallback_reason:
+                fallback_reason = f"Remotion yedeğe düştü: {remotion_err}"[:280]
         proof_source = (
             "local_mock"
             if active_settings.llm_provider == "mock"
@@ -2575,6 +3122,7 @@ def generate_recipe_proof_preview(
         "provider": active_settings.llm_provider,
         "proof_source": proof_source,
         "proof_renderer": proof_renderer,
+        "preview_renderer": preview_renderer,
         "detected_light_bg": detected_light,
         "fallback_used": fallback_used,
         "fallback_reason": fallback_reason,
@@ -2764,7 +3312,7 @@ def edit_custom_template_preview(
         preview_source = "mock_edit"
 
     detected_light = detect_light_footer_background(edited_raw_img, active_recipe)
-    remotion_img = _render_remotion_proof_image(
+    remotion_img, remotion_err = _render_remotion_proof_with_reason(
         edited_raw_img,
         active_recipe,
         name=clean_name,
@@ -2779,6 +3327,7 @@ def edit_custom_template_preview(
     if remotion_img is not None:
         final_img = remotion_img
         proof_renderer = "remotion"
+        preview_renderer = "remotion"
     else:
         final_img = _composite_recipe_preview(
             edited_raw_img,
@@ -2790,6 +3339,7 @@ def edit_custom_template_preview(
             base_dir=base_dir,
         )
         proof_renderer = "pillow"
+        preview_renderer = "pillow_fallback"
     saved = _save_preview_pair(
         raw_img=edited_raw_img,
         final_img=final_img,
@@ -2801,6 +3351,8 @@ def edit_custom_template_preview(
         **saved,
         "preview_source": preview_source,
         "proof_renderer": proof_renderer,
+        "preview_renderer": preview_renderer,
+        "fallback_reason": f"Remotion yedeğe düştü: {remotion_err}"[:280] if remotion_err else None,
         "detected_light_bg": detected_light,
     }
 
@@ -2916,7 +3468,7 @@ def reframe_custom_template_preview(
 
     detected_light = detect_light_footer_background(reframed_raw, active_recipe)
     active_settings = settings or get_settings()
-    remotion_img = _render_remotion_proof_image(
+    remotion_img, remotion_err = _render_remotion_proof_with_reason(
         reframed_raw,
         active_recipe,
         name=clean_name,
@@ -2931,6 +3483,7 @@ def reframe_custom_template_preview(
     if remotion_img is not None:
         final_img = remotion_img
         proof_renderer = "remotion"
+        preview_renderer = "remotion"
     else:
         final_img = _composite_recipe_preview(
             reframed_raw,
@@ -2942,6 +3495,7 @@ def reframe_custom_template_preview(
             base_dir=base_dir,
         )
         proof_renderer = "pillow"
+        preview_renderer = "pillow_fallback"
     saved = _save_preview_pair(
         raw_img=reframed_raw,
         final_img=final_img,
@@ -2953,6 +3507,8 @@ def reframe_custom_template_preview(
         **saved,
         "preview_source": "local_reframe",
         "proof_renderer": proof_renderer,
+        "preview_renderer": preview_renderer,
+        "fallback_reason": f"Remotion yedeğe düştü: {remotion_err}"[:280] if remotion_err else None,
         "detected_light_bg": detected_light,
         "scale": float(scale),
         "offset_x": float(offset_x),
@@ -3613,6 +4169,41 @@ def _resolve_duplicate_name(
         idx += 1
 
 
+_BUILTIN_FRIENDLY_SUMMARIES: dict[str, str] = {
+    "scholarship_exam_post": "Bursluluk ve kabul sınavı duyuru afişi; sınav tarihi, hedef sınıflar, ödül rozeti ve başvuru çağrısı.",
+    "agency_poster_post": "Kurumsal marka renkleriyle güçlü başlık ve alt bilgi içeren duyuru afişi.",
+    "exam_schedule_post": "Deneme ve sınav tarihlerini düzenli satırlar halinde gösteren program kartı.",
+    "editorial_card_post": "Başlık, alt metin ve vurgu alanlı düzenli bilgi kartı.",
+    "brand_overlay_post": "Temiz fotoğraf üzerine net başlık ve kurumsal alt bilgi eklenen paylaşım.",
+    "branded_reel_video": "Dikey video üzerine üst başlık ve kurumsal alt şube imzası eklenen Reels.",
+}
+
+
+def _friendly_builtin_summary(
+    source: RegisteredConceptTemplate,
+    manifest: ConceptManifest,
+) -> str:
+    if source.code in _BUILTIN_FRIENDLY_SUMMARIES:
+        return _BUILTIN_FRIENDLY_SUMMARIES[source.code]
+    raw = str(manifest.description or source.name or "").strip()
+    folded = _tr_lower(raw).translate(_TR_FOLD_ASCII_MAP)
+    if any(
+        tech in folded
+        for tech in (
+            "havuz gorseli uzerine",
+            "tasarim iskeletiyle",
+            "1080x1350",
+            "1080x1920",
+            "post sablonu",
+            "reels sablonu",
+            "basan ",
+        )
+    ):
+        clean_title = re.sub(r"\s*\(havuzlu\)\s*", "", source.name, flags=re.IGNORECASE).strip()
+        return f"{clean_title} için özelleştirilebilir kurumsal tasarım."
+    return raw[:300] or f"{source.name} için özelleştirilebilir kurumsal tasarım."
+
+
 def _derive_recipe_from_manifest(
     source: RegisteredConceptTemplate,
     manifest: ConceptManifest,
@@ -3622,17 +4213,24 @@ def _derive_recipe_from_manifest(
         if manifest.media_type in (MediaType.REELS, MediaType.VIDEO_STORY)
         else "POST"
     )
+    friendly_summary = _friendly_builtin_summary(source, manifest)
     if fmt == "REELS":
         engine_mode: CustomEngineMode = "video_overlay"
-        rationale = f"{source.name} Reels şablonundan çoğaltıldı (video giydirme motoru)."
-    elif source.code == "exam_schedule_post" or any(
+        rationale = f"{source.name} Reels şablonundan çoğaltıldı."
+    elif source.code == "exam_schedule_post" or source.code == "editorial_card_post" or any(
         f.name in ("schedule_rows", "sections_json") for f in manifest.shared_fields
     ):
         engine_mode = "structured_card"
-        rationale = f"{source.name} şablonundan çoğaltıldı (yapılandırılmış kart motoru)."
+        rationale = f"{source.name} şablonundan çoğaltıldı; düzenli liste kartı yapısı seçildi."
+    elif source.code in ("scholarship_exam_post", "agency_poster_post") or any(
+        kw in _tr_lower(f"{source.code} {source.name} {friendly_summary}")
+        for kw in ("bursluluk", "bilet", "kupon", "rozet", "ödül", "odul", "kolaj")
+    ):
+        engine_mode = "ai_full_art"
+        rationale = "Bilet, rozet ve duyuru tipografisi için hazır afiş (AI tasarımı) modu varsayılan olarak seçildi."
     else:
         engine_mode = "vision_layout"
-        rationale = f"{source.name} şablonundan çoğaltıldı (serbest tuval motoru)."
+        rationale = f"{source.name} şablonundan çoğaltıldı; fotoğraf üstü net yazı modu seçildi."
 
     fields: list[CustomTemplateFieldSpec] = []
     seen_names: set[str] = set()
@@ -3731,19 +4329,28 @@ def _derive_recipe_from_manifest(
         in ("centered_emblem", "minimal_transparent", "floating_pill", "solid_bar")
         else "centered_emblem"
     )
-    art_preset = str(shared_defaults.get("art_preset") or "royal_blue_doodle")[:64]
+    art_preset = _normalize_art_preset(
+        shared_defaults.get("art_preset"),
+        brief_tr=friendly_summary,
+        name=source.name,
+    )
+    headline_highlight: HeadlineHighlight = (
+        "yellow_strip"
+        if source.code == "scholarship_exam_post"
+        else "none"
+    )
 
     return CustomTemplateRecipe(
         schema_version=1,
         format=fmt,
         engine_mode=engine_mode,
         engine_rationale_tr=rationale[:400],
-        headline_highlight="none",
+        headline_highlight=headline_highlight,
         footer_style=footer_style,
         lock_brand_palette=bool(shared_defaults.get("lock_brand_palette", True)),
         style_reference_ids=[],
         art_preset=art_preset,
-        art_direction_tr=(manifest.description or source.name)[:1200],
+        art_direction_tr=friendly_summary[:1200],
         art_direction_en=f"Derived from builtin template '{source.code}'.",
         fields=fields,
         sample_values=samples,
@@ -3807,11 +4414,17 @@ def duplicate_template(
         cloned_recipe = _derive_recipe_from_manifest(source, source_manifest)
 
     dup_name = _resolve_duplicate_name(conn, source.name, name)
-    dup_brief = (
-        source.brief_tr
-        or source_manifest.description
-        or f"{source.name} şablonundan çoğaltılmış özel şablon."
-    )
+    if source.origin == "custom":
+        dup_brief = (
+            source.brief_tr
+            or cloned_recipe.art_direction_tr
+            or source_manifest.description
+            or f"{source.name} şablonundan çoğaltılmış özel şablon."
+        )
+    else:
+        dup_brief = cloned_recipe.art_direction_tr or _friendly_builtin_summary(
+            source, source_manifest
+        )
     if len(dup_brief.strip()) < 5:
         dup_brief = f"{dup_name} özel şablon tarifi"
 

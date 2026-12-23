@@ -2293,4 +2293,159 @@ def test_a02_dynamic_light_dark_luma_and_remotion_vs_mock_proof_parity(
         renderer=_FakeRemotionRenderer(should_fail=False),
     )
     assert reframed["proof_renderer"] == "remotion"
+    assert reframed["preview_renderer"] == "remotion"
     assert reframed["detected_light_bg"] is True
+    assert mock_res["preview_renderer"] == "pillow_fallback"
+    assert live_res["preview_renderer"] == "remotion"
+    assert fallback_res["preview_renderer"] == "pillow_fallback"
+
+
+def test_invalid_art_preset_normalized_and_never_leaks_to_ui_or_db(
+    tmp_path: Path,
+) -> None:
+    """Geçersiz AI art_preset anahtarları (ör. scholarship_coupon_banner) asla UI/DB yanıtına sızmamalı."""
+    from app.services import art_direction_service
+
+    valid_primary_ids = {
+        p["id"]
+        for p in art_direction_service.list_art_direction_presets()
+        if p.get("is_primary", True)
+    }
+
+    env = _build_custom_builder_env(tmp_path, copy_all_builtins=True)
+    gemini_settings = env["settings"].model_copy(
+        update={"llm_provider": "gemini", "gemini_api_key": "fake-key-for-unit-test"}
+    )
+
+    def _make_fake_client(preset_key: str) -> Any:
+        payload = {
+            "schema_version": 1,
+            "format": "POST",
+            "engine_mode": "ai_full_art",
+            "engine_rationale_tr": "Bilet ve rozet içerikli afiş için hazır afiş motoru seçildi.",
+            "headline_highlight": "yellow_strip",
+            "footer_style": "centered_emblem",
+            "lock_brand_palette": True,
+            "style_reference_ids": [],
+            "art_preset": preset_key,
+            "art_direction_tr": "Modern eğitim afişi.",
+            "art_direction_en": "Modern education poster.",
+            "fields": [
+                {
+                    "name": "headline",
+                    "label": "Başlık",
+                    "type": "text",
+                    "required": True,
+                    "max_chars": 60,
+                    "placeholder": "BURSLULUK SINAVI",
+                }
+            ],
+            "sample_values": json.dumps({"headline": "BURSLULUK SINAVI"}, ensure_ascii=False),
+            "overlay_defaults": {
+                "overlay_style": "top_title_and_bottom",
+                "include_outro": True,
+                "keep_original_audio": True,
+                "auto_hide_top_title": True,
+                "theme_variant": "navy",
+            },
+        }
+
+        class _Client:
+            class _Models:
+                @staticmethod
+                def generate_content(**kwargs: Any) -> Any:
+                    return SimpleNamespace(text=json.dumps(payload, ensure_ascii=False))
+
+            models = _Models()
+
+        return _Client()
+
+    # 1. scholarship_coupon_banner -> red_yellow_campaign (valid preset in JSON)
+    draft_coupon = custom_template_service.design_template_draft(
+        name="Bursluluk Kupon Afişi",
+        format="POST",
+        engine_preference="auto",
+        brief_tr="Bilet ve ödül rozeti olan bursluluk sınavı afişi.",
+        settings=gemini_settings,
+        client=_make_fake_client("scholarship_coupon_banner"),
+        templates_dir=env["templates_dir"],
+    )
+    returned_preset = draft_coupon["recipe"]["art_preset"]
+    assert returned_preset != "scholarship_coupon_banner"
+    assert returned_preset == "red_yellow_campaign"
+    assert returned_preset in valid_primary_ids
+
+    # 2. Tamamen alakasız anahtar -> custom_free
+    draft_unknown = custom_template_service.design_template_draft(
+        name="Genel Bilgilendirme",
+        format="POST",
+        engine_preference="auto",
+        brief_tr="Genel bilgilendirme görseli.",
+        settings=gemini_settings,
+        client=_make_fake_client("completely_invented_style_xyz"),
+        templates_dir=env["templates_dir"],
+    )
+    assert draft_unknown["recipe"]["art_preset"] == "custom_free"
+    assert draft_unknown["recipe"]["art_preset"] in valid_primary_ids
+
+    # 3. API preview-draft üzerinden de geçersiz art_preset normalize edilir ve preview_renderer döner
+    with TestClient(env["app"]) as client:
+        dirty_recipe = dict(draft_coupon["recipe"])
+        dirty_recipe["art_preset"] = "scholarship_coupon_banner"
+        prev_res = client.post(
+            "/api/v1/templates/preview-draft",
+            json={
+                "name": "Bursluluk Kupon Afişi",
+                "brief_tr": "Bilet ve ödül rozeti olan bursluluk sınavı afişi.",
+                "recipe": dirty_recipe,
+            },
+        )
+        assert prev_res.status_code == 200, prev_res.text
+        prev_body = prev_res.json()
+        assert prev_body["recipe"]["art_preset"] != "scholarship_coupon_banner"
+        assert prev_body["recipe"]["art_preset"] in valid_primary_ids
+        assert prev_body["preview_renderer"] == "pillow_fallback"
+
+        # 4. Bilet/kupon/rozet brief'inde deterministik mimar varsayılan olarak ai_full_art seçer
+        auto_coupon = client.post(
+            "/api/v1/templates/design-draft",
+            json={
+                "name": "Bursluluk Bilet Duyurusu",
+                "format": "POST",
+                "engine_preference": "auto",
+                "brief_tr": "Öğrencinin bilet tuttuğu, ödül rozeti ve kupon grafikli bursluluk afişi.",
+            },
+        )
+        assert auto_coupon.status_code == 200, auto_coupon.text
+        assert auto_coupon.json()["recipe"]["engine_mode"] == "ai_full_art"
+
+        # 5. scholarship_exam_post çoğaltıldığında teknik havuz metni yerine kullanıcı dostu özet ve ai_full_art gelir
+        dup_res = client.post("/api/v1/templates/scholarship_exam_post/duplicate")
+        assert dup_res.status_code == 201, dup_res.text
+        dup_tpl = dup_res.json()["template"]
+        assert "havuz görseli üzerine" not in (dup_tpl["brief_tr"] or "").lower()
+        assert "iskeletiyle" not in (dup_tpl["brief_tr"] or "").lower()
+        assert dup_tpl["recipe"]["engine_mode"] == "ai_full_art"
+        assert dup_tpl["recipe"]["art_preset"] in valid_primary_ids
+
+        # 6. vision_layout prova hiyerarşisi tüm 5 alanı (başlık, tarih, gün, sınıf, çağrı) özetler
+        vis_recipe = dict(dup_tpl["recipe"])
+        vis_recipe["engine_mode"] = "vision_layout"
+        vis_parsed = custom_template_service.CustomTemplateRecipe.model_validate(vis_recipe)
+        hierarchy = custom_template_service._extract_proof_hierarchy(
+            vis_parsed, vis_parsed.sample_values, dup_tpl["name"]
+        )
+        assert hierarchy["headline"] == "2027 Bursluluk ve Kabul Sınavı"
+        combined_text = " ".join(
+            [
+                hierarchy["headline"],
+                hierarchy["subtext"],
+                *hierarchy["meta_lines"],
+                hierarchy["cta"],
+            ]
+        )
+        assert "16 - 17 OCAK" in combined_text
+        assert "Cumartesi - Pazar" in combined_text
+        assert "4, 5, 6, 7, 9, 10 ve 11. Sınıflar" in combined_text
+        assert "Başvuru için Hemen Bizi Arayın!" in combined_text
+
